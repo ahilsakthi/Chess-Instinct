@@ -153,14 +153,23 @@ const occSquares = () => page.evaluate(() => [...document.querySelectorAll('cg-b
 /** The two clocks in milliseconds, read from the app's own clock elements. Game 1 is a local SPARRING game, which
  *  PlayScreen renders as LiveGame, and LiveGame's Clocks (Clocks.tsx) carry data-testid=clock-<side>. The Lichess bot
  *  screen (BotGame) prints its clocks as one line of text in .bot-clocks instead, so that is read too rather than
- *  reporting "no clock" on a screen that has one. "The clock is running down" is a number here, not an impression. */
+ *  reporting "no clock" on a screen that has one. "The clock is running down" is a number here, not an impression.
+ *
+ *  Both of formatClock's shapes are parsed: h:mm:ss above an hour, and m:ss (or m:ss.d under ten seconds) below it. A
+ *  parser that only knew m:ss read "1:30:00" as 1 min 30 s and then saw the next 59 seconds as no movement at all. */
 const clockMs = () => page.evaluate(() => {
-  const parse = (t) => { const m = (t || '').match(/(\d+):(\d\d)(?:\.(\d))?/); return m ? (+m[1]) * 60000 + (+m[2]) * 1000 + (m[3] ? (+m[3]) * 100 : 0) : null; };
+  // One source, two regexes: match() with a /g pattern returns the matched strings without their groups, which read as
+  // NaN here, so the single-clock read gets a fresh non-global pattern and the line read gets the global one.
+  const CLOCK_SRC = '\\b(\\d+):(\\d\\d)(?::(\\d\\d))?(?:\\.(\\d))?\\b';
+  const toMs = (m) => (m[3] !== undefined
+    ? (+m[1]) * 3600000 + (+m[2]) * 60000 + (+m[3]) * 1000
+    : (+m[1]) * 60000 + (+m[2]) * 1000 + (m[4] ? (+m[4]) * 100 : 0));
+  const parse = (t) => { const m = (t || '').match(new RegExp(CLOCK_SRC)); return m ? toMs(m) : null; };
   const byId = (side) => parse(document.querySelector(`[data-testid=clock-${side}]`)?.textContent);
   const white = byId('white'), black = byId('black');
   if (white !== null || black !== null) return { white, black };
   const line = document.querySelector('.bot-clocks')?.textContent || '';
-  const tokens = [...line.matchAll(/(\d+):(\d\d)(?:\.(\d))?/g)].map((m) => (+m[1]) * 60000 + (+m[2]) * 1000 + (m[3] ? (+m[3]) * 100 : 0));
+  const tokens = [...line.matchAll(new RegExp(CLOCK_SRC, 'g'))].map(toMs);
   return { white: tokens[0] ?? null, black: tokens[1] ?? null, text: line.replace(/\s+/g, ' ').trim().slice(0, 60) };
 }).catch(() => ({ white: null, black: null }));
 const turnStatus = () => page.evaluate(() => document.querySelector('[data-testid=turn-status]')?.textContent || '');
