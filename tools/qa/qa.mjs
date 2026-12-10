@@ -8,10 +8,13 @@ const OUT = process.env.QA_OUT || 'qa-out'; fs.mkdirSync(OUT, { recursive: true 
 setTimeout(() => { console.log(`WATCHDOG: stopping after ${Number(process.env.QA_WATCHDOG_MIN || 20)} min so the evidence is uploaded`); try { fs.writeFileSync(`${OUT}/report.json`, JSON.stringify(report, null, 2)); fs.writeFileSync(`${OUT}/watchdog.txt`, new Date().toISOString()); } catch {} process.exit(3); }, Number(process.env.QA_WATCHDOG_MIN || 20) * 60 * 1000);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sh = (c) => { try { return execSync(c, { timeout: 40000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }); } catch (e) { return String(e.stdout || '') + String(e.stderr || ''); } };
-const report = { checks: [], notes: [] };
+const report = { checks: [], notes: [], skipped: [] };
 const T_START = Date.now();
 // Every line carries the seconds since the script started, so two API levels can be compared on timing, not on impressions.
 const check = (name, ok, detail = '') => { const t = Math.round((Date.now() - T_START) / 1000); report.checks.push({ name, ok: !!ok, detail, atSeconds: t }); console.log(`${ok ? 'PASS' : 'FAIL'}  ${name} ${detail} (+${t}s)`); CURRENT = `check "${name}"`; assertDeviceAlive(name); };
+// A check the run could not make, said out loud instead of failed. It is never counted as a pass: finish() counts only
+// checks whose ok is true, and run.sh gates on the exit code, so a not-run check cannot turn a red run green.
+const notRun = (name, detail = '') => { const t = Math.round((Date.now() - T_START) / 1000); report.skipped.push({ name, detail, atSeconds: t }); console.log(`SKIP  ${name} ${detail} (+${t}s)`); }; 
 // Where the run is right now. A stall or a crash names this instead of printing a stack trace nobody can attribute.
 let CURRENT = 'start-up';
 const step = (name) => { CURRENT = name; };
@@ -35,7 +38,8 @@ let page; const errs = [];
 // Now the failure names the step, probes the device once, records it, and ends the run.
 const finish = (code, why) => {
   const failedNow = report.checks.filter((c) => !c.ok);
-  console.log(`\n${report.checks.length - failedNow.length}/${report.checks.length} checks passed`);
+  console.log(`\n${report.checks.filter((c) => c.ok).length}/${report.checks.length} checks passed` +
+    (report.skipped.length ? `, ${report.skipped.length} not run` : ''));
   for (const c of failedNow) console.log(`FAILED: ${c.name}${c.detail ? ' - ' + String(c.detail).slice(0, 200) : ''}`);
   if (why) console.log(`STOPPED: ${why}`);
   try { page?.close(); } catch { /* ignore */ }
@@ -146,6 +150,17 @@ const canMove = async (color = 'white') => {
   return false;
 };
 const occSquares = () => page.evaluate(() => [...document.querySelectorAll('cg-board piece')].map((e) => { const m = e.style.transform.match(/translate\(([-\d.]+)px,\s*([-\d.]+)px\)/); return m ? `${Math.round(+m[1])},${Math.round(+m[2])}` : null; }).filter(Boolean));
+/** The two clocks in milliseconds, read from the app's own clock elements (Clocks.tsx, data-testid=clock-<side>).
+ *  "The clock is running down" is a number here, not an impression: the game-1 check compares this before and after. */
+const clockMs = () => page.evaluate(() => {
+  const read = (side) => {
+    const t = (document.querySelector(`[data-testid=clock-${side}]`)?.textContent || '').trim();
+    const m = t.match(/(\d+):(\d\d)(?:\.(\d))?/);
+    if (!m) return null;
+    return (+m[1]) * 60000 + (+m[2]) * 1000 + (m[3] ? (+m[3]) * 100 : 0);
+  };
+  return { white: read('white'), black: read('black') };
+}).catch(() => ({ white: null, black: null }));
 const turnStatus = () => page.evaluate(() => document.querySelector('[data-testid=turn-status]')?.textContent || '');
 const destKeys = () => page.evaluate(() => [...document.querySelectorAll('cg-board square.move-dest')].map((e) => { const m = e.style.transform.match(/translate\(([-\d.]+)px,\s*([-\d.]+)px\)/); return m ? `${Math.round(+m[1])},${Math.round(+m[2])}` : null; }).filter(Boolean));
 /** Wait for the destination dots to belong to the piece we just tapped. A leftover selection from an earlier check
@@ -293,12 +308,22 @@ check('game 1 starts', await startGame('White')); await shot('04-game-start');
 // requiring either of them to have moved, so on run 48530518923 it passed while the 3000 board was still the untouched
 // start position: "different" was true for the wrong reason.
 const occStart = await occSquares();
-// API 34 and 35 play a long game, not a slow one: run 48552142383 played 407 moves in 265s with the app responsive
-// (0.65s a move) and simply ran out of a 4-minute loop. They get 8 minutes; API 36 finished the same check in 160 moves
-// and 139s, so it keeps 4. If a game cannot finish in 8 minutes on 34 or 35, that is an app finding, not a budget one.
-const apiLevel = Number(sh('adb shell getprop ro.build.version.sdk').trim()) || 0;
-const GAME1_BUDGET_MIN = apiLevel === 34 || apiLevel === 35 ? 8 : 4;
-report.notes.push(`API ${apiLevel}: game 1 budget ${GAME1_BUDGET_MIN} min`);
+// One budget for every image. API 34 reached checkmate at 218s and 310 moves; API 36 was cut off at 4 minutes with the game
+// still live, in check, and was playing faster than 34 (1.53 moves a second against 1.42). The shorter budget on 36 was the
+// red, not the app: a budget that changes per image makes a green on one image and a red on another incomparable.
+// The API level is read only to name the image. It used to pick the budget, so an empty getprop read fell back to 4 minutes
+// silently and turned a failed adb read into a shorter game and a red check that said nothing about the app. It is retried
+// once, and when it still cannot be read the budget is unchanged and the report says the level is unknown.
+let apiLevel = Number((sh('adb shell getprop ro.build.version.sdk') || '').trim());
+if (!(apiLevel > 0)) { await sleep(500); apiLevel = Number((sh('adb shell getprop ro.build.version.sdk') || '').trim()); }
+const API_LEVEL_READ = apiLevel > 0 ? apiLevel : 0;
+const GAME1_BUDGET_MIN = 8;
+// A result is only asserted where the budget can allow one. Every image runs 8 minutes today, so every image asserts it;
+// an image given less than this reports the check as not run instead of failing it, and the report says which.
+const RESULT_NEEDS_MIN = 8;
+report.notes.push(`API ${API_LEVEL_READ || 'unknown'}: game 1 budget ${GAME1_BUDGET_MIN} min` +
+  (API_LEVEL_READ ? '' : ' (the API level could not be read from the device; the budget does not depend on it)'));
+const clockAt = await clockMs();
 const t0 = Date.now(); let moves = 0, ended = false;
 let hangs = 0;
 while (Date.now() - t0 < GAME1_BUDGET_MIN * 60 * 1000 && hangs < 2) {
@@ -349,7 +374,25 @@ while (Date.now() - t0 < GAME1_BUDGET_MIN * 60 * 1000 && hangs < 2) {
   }
 }
 report.notes.push(`game1 moves=${moves} ended=${ended}`); await shot('06-game1-end'); const r1 = await txt(); console.log('G1', r1.slice(0, 300));
-check('game 1 reaches a result', ended, `moves=${moves}`);
+const clockAtEnd = await clockMs();
+const playedSec = Math.max(1, (Date.now() - t0) / 1000);
+const rate = moves / playedSec;
+// What every image can prove inside 4 minutes: the game is being played. Moves are accepted at a sane rate and the clock is
+// running down. A board that ignores taps, or clocks that never move, fails here - on that evidence, not on how long this
+// image happened to be given.
+const CLOCK_RAN_MS = 1000;
+const clockRan = (clockAt.white !== null && clockAtEnd.white !== null && clockAt.white - clockAtEnd.white >= CLOCK_RAN_MS) ||
+  (clockAt.black !== null && clockAtEnd.black !== null && clockAt.black - clockAtEnd.black >= CLOCK_RAN_MS);
+const played = (moves >= 10 && rate >= 0.1) || (ended && moves >= 4);
+check('game 1 is being played (moves accepted at a sane rate, the clock running down)', played && clockRan,
+  `moves=${moves} in ${Math.round(playedSec)}s (${rate.toFixed(2)} a second) ended=${ended} ` +
+  `clock ${JSON.stringify(clockAt)} -> ${JSON.stringify(clockAtEnd)} ran down=${clockRan}`);
+// Reaching a result is its own fact, and it is only asserted where the budget can allow it. A game cut off by a budget is
+// not evidence that the app cannot finish one; a game cut off by a stall is already failed as "page stays responsive".
+const stoppedOnStall = hangs > 0 && !ended;
+if (GAME1_BUDGET_MIN < RESULT_NEEDS_MIN) notRun('game 1 reaches a result', `the budget is ${GAME1_BUDGET_MIN} min and a game needs ${RESULT_NEEDS_MIN}`);
+else if (stoppedOnStall) notRun('game 1 reaches a result', `the loop stopped after ${hangs} stall(s), already failed as "page stays responsive"`);
+else check('game 1 reaches a result', ended, `moves=${moves} in ${Math.round(playedSec)}s of ${GAME1_BUDGET_MIN} min${ended ? '' : ' - the game was still live when the budget ran out'}`);
 if (ended) { check('result card is up with a way back', (await resultCard()) && /Review/.test(r1), r1.slice(0, 160)); await click('Done'); await sleep(1500); check('Done returns to Play setup', await onSetupScreen()); }
 else { await click('Resign'); await sleep(400); await click('Yes, resign'); await sleep(1500); await click('Done'); await sleep(1000); }
 

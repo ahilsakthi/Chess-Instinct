@@ -228,21 +228,35 @@ const liveGame = () => page.evaluate(() => {
   return shown(board) && shown(resign);
 });
 
-/** Leave a live game the way a player does - resign, confirm, Done - so the next screen opens on the real app. */
 /** Everything the live-game detector looks at, printed at the moment it fires. The detector is a guess about the screen;
  *  when the guess is wrong this is the only way to see why without a second run spent on the wrong theory. */
 const detectorSnapshot = () => page.evaluate(() => {
   const box = (el) => { if (!el) return ''; const r = el.getBoundingClientRect(); return `${Math.round(r.x)},${Math.round(r.y)} ${Math.round(r.width)}x${Math.round(r.height)}`; };
   const shown = (el) => { if (!el || el.offsetParent === null) return false; const r = el.getBoundingClientRect(); return r.width > 40 && r.height > 40; };
+  const clean = (s) => (s || '').replace(/\s+/g, ' ').trim().slice(0, 160);
   const boards = [...document.querySelectorAll('cg-board')];
   const resigns = [...document.querySelectorAll('button')].filter((b) => /^resign$/i.test((b.textContent || '').trim()));
+  const confirm = document.querySelector('.confirm');
+  const card = document.querySelector('[aria-label="Game result"]');
   return {
     boards: boards.length, boardShown: boards.map(shown), boardBox: boards.map(box),
     resigns: resigns.length, resignShown: resigns.map(shown), resignText: resigns.map((b) => b.textContent.trim()), resignBox: resigns.map(box),
-    turnStrip: !!document.querySelector('[data-testid=turn-status]'), resultCard: !!document.querySelector('[aria-label="Game result"]'),
+    turnStrip: !!document.querySelector('[data-testid=turn-status]'),
+    // DOM facts, not a prefix of the screen text. On a live game the actions row and the confirm dialog come after the board
+    // and the guidance line, so a 200-character slice of innerText ended inside "You go first. Move" and said nothing about
+    // whether the dialog had opened. These are exact, and they say which half broke: the crawl's click, or the app's answer.
+    confirm: {
+      present: !!confirm,
+      says: confirm ? clean(confirm.getAttribute('aria-label') || '') : '',
+      text: confirm ? clean(confirm.textContent) : '',
+      buttons: confirm ? [...confirm.querySelectorAll('button')].map((b) => clean(b.textContent)) : [],
+    },
+    status: [...document.querySelectorAll('[role=status]')].map((e) => clean(e.getAttribute('aria-label') || e.textContent)).filter(Boolean).slice(0, 4),
+    errors: [...document.querySelectorAll('.error')].map((e) => clean(e.textContent)).filter(Boolean).slice(0, 4),
+    resultCard: { present: !!card, says: card ? clean(card.textContent) : '' },
+    done: [...document.querySelectorAll('button')].some((b) => /^done$/i.test((b.textContent || '').trim())),
     headings: [...document.querySelectorAll('h1,h2,h3')].map((h) => (h.textContent || '').trim()).filter(Boolean).slice(0, 4),
     nav: [...document.querySelectorAll('nav.bottom-nav button')].map((b) => b.textContent.trim()),
-    text: (document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 200),
   };
 });
 
@@ -267,38 +281,63 @@ const livenessProbe = async () => {
   }
 };
 
-async function leaveGame() {
-  for (let i = 0; i < 4; i++) {
+/**
+ * Out of a live game without resigning.
+ *
+ * The crawl never starts a game (the Play setup screen's hero button is on the skip list), so a board here is a tap it did
+ * not expect to start one. It leaves with the system back key or a page reload: both land on a screen the crawl can read.
+ * Resigning needs the app to finish a game nobody asked it to finish, and qa.mjs check 59 already proves the resign flow
+ * works, so the crawl resigning only ever proved that a 39-line failure trail could be written.
+ *
+ * Returns true when no board is left. When it cannot leave, the caller stops the walk on one line: the run is already red.
+ */
+async function escapeGame(where) {
+  if (!(await liveGame())) return true;
+  console.log(`LEAVE-GAME: a game is live on ${where} and the crawl did not start one; leaving with the back key or a reload, not the resign flow :: ` + JSON.stringify(await detectorSnapshot()));
+  for (let i = 0; i < 3; i++) {
+    sh('adb shell input keyevent 4');
+    await sleep(900);
+    if (!(await appAlive()) && !(await relaunch())) return false;
     if (!(await liveGame())) return true;
-    // The fork that matters: a button that was not found is the crawl's problem, a button that was found and ignored is the
-    // app's. Print both halves of it rather than a bare "could not leave".
-    const clicked = await clickTextWaiting('^Resign$', 'Resign');
-    await sleep(400);
-    const screenAfterClick = (await txt()).slice(0, 240);
-    console.log(`LEAVE-GAME: Resign click ${JSON.stringify(clicked)}; confirm prompt 400ms later: ${/Resign this game\?/i.test(screenAfterClick)}; screen :: ${screenAfterClick}`);
-    if (!clicked.clicked) break;
-    await sleep(600);
-    const yes = await clickTextWaiting('^Yes, resign$', 'Yes, resign', 6);
-    await sleep(1500);
-    const afterYes = (await txt()).slice(0, 220);
-    const done = await clickTextWaiting('^Done$', 'Done', 4);
-    console.log(`LEAVE-GAME: resign=${clicked.clicked} yes=${yes.clicked} done=${done.clicked}; after Yes the screen reads :: ${afterYes}`);
-    await sleep(1000);
-    await dismiss();
+    // A back key the app swallows still ends with a reload: the page comes back on the screen the app opens on, which is a
+    // screen the crawl can read.
+    try { await page.evaluate(() => { location.reload(); return true; }); } catch { /* the reload destroys the context that asked for it */ }
+    await sleep(4000);
+    if (!(await appAlive()) && !(await relaunch())) return false;
+    if (!(await liveGame())) return true;
   }
-  const out = !(await liveGame());
-  if (!out) {
-    const live = await livenessProbe();
-    console.log('FAIL  harness: could not leave a live game; the crawl would be reading a board as if it were a screen :: detector sees ' + JSON.stringify(await detectorSnapshot()));
-    console.log('LEAVE-GAME liveness :: ' + JSON.stringify(live));
-    // A frozen clock with a live page is either a busy main thread or a backgrounded app: the CPU says which.
-    try { console.log('LEAVE-GAME cpu :: ' + sh('adb shell top -b -n 1 -m 6 | tail -8').replace(/\s+/g, ' ').trim().slice(0, 400)); } catch { /* device gone */ }
-  }
-  return out;
+  console.log('FAIL  harness: could not leave a live game with the back key or a reload; the crawl would be reading a board as if it were a screen :: detector sees ' + JSON.stringify(await detectorSnapshot()));
+  console.log('LEAVE-GAME liveness :: ' + JSON.stringify(await livenessProbe()));
+  return false;
 }
 
-// Never tapped: these either destroy the player's data or leave the app (system browser / sign-in).
-const SKIP = /delete|remove|reset|erase|wipe|clear all|start over|sign out|log out|uninstall|sign in|sign-in|log in|login|connect to lichess|delete everything/i;
+/** The walk cannot go on. One line, the report on disk, non-zero: thirty-nine identical lines hide the one fact that matters. */
+function stopWalk(why) {
+  console.log('FAIL  harness: the walk stopped early - ' + why);
+  notes.push('walk stopped: ' + why);
+  writeReport(false, why);
+  page?.close();
+  process.exit(1);
+}
+
+// Never tapped, each with the reason recorded on the line: a skip that says why is evidence, a bare one is a hole.
+const SKIP_RULES = [
+  // Destroys the player's data or leaves the app (system browser / sign-in).
+  { re: /delete|remove|reset|erase|wipe|clear all|start over|sign out|log out|uninstall|sign in|sign-in|log in|login|connect to lichess|delete everything/i,
+    why: 'destructive or leaves the app, checked by hand instead' },
+  // The Play setup screen's hero button starts a real game. This crawl exists to prove controls respond, not to play: qa.mjs
+  // starts games on purpose and check 59 already proves resign works, while a crawl-started game is what turned every later
+  // screen into a board. Structural (the button's own class), so a copy edit cannot put the start control back in the walk.
+  { hero: true, re: /^(play|resume|continue|play again)$/i, why: 'starts a game; the app suite already proves this button works' },
+];
+/** The reason this control is never tapped, or '' when it should be tapped. */
+const skipReason = (el) => {
+  for (const r of SKIP_RULES) {
+    if (r.hero && !/btn-hero/.test(el.cls || '')) continue;
+    if (r.re.test(el.label || '')) return r.why;
+  }
+  return '';
+};
 
 // ---------------------------------------------------------------- screens
 /** Back to a tab root. A tap that opens a sub-screen leaves the crawl with no bottom nav to navigate from, which is why
@@ -377,7 +416,7 @@ function judge(before, after, label) {
 
 // ---------------------------------------------------------------- the proof Main asked for: a thumb tap on a set card
 async function openingCardTap() {
-  await leaveGame();
+  if (!(await escapeGame('the opening-card proof'))) return stopWalk('a live game could not be left before the opening-card proof');
   await openOpenings();
   const rows = await page.evaluate(() => [...document.querySelectorAll('.arsenal-row')].map((e) => e.tagName.toLowerCase()));
   const inert = rows.length > 0 && rows.some((t) => t !== 'button');
@@ -417,12 +456,15 @@ async function openingCardTap() {
 // ---------------------------------------------------------------- crawl
 async function crawlScreen(sc) {
   // Never walk into a live game: it is the one state that makes every later screen look broken.
-  if (!(await leaveGame())) return;
+  if (!(await escapeGame(sc.name))) return stopWalk(`a live game could not be left before ${sc.name}`);
   // And always start from a tab root, or sc.open() has no bottom nav to work from.
   await backToTabs();
   const before = await snapshot();
   await sc.open();
-  if (await liveGame()) { await leaveGame(); await sc.open(); }
+  if (await liveGame()) {
+    if (!(await escapeGame(sc.name + ' (after its own navigation)'))) return stopWalk(`a live game appeared on ${sc.name} and could not be left`);
+    await sc.open();
+  }
   const here = await snapshot();
   // Navigation must have actually happened. A screen that did not change is the harness talking to itself, and it must
   // never be reported as a dead control on that screen.
@@ -444,9 +486,13 @@ async function crawlScreen(sc) {
     // Two controls with the same label cannot be told apart by a label-based re-find: tap the first, note the rest.
     if (seen.has(label)) { results.push({ screen: sc.name, label, verdict: 'skipped', detail: 'same label as a control already tapped on this screen' }); continue; }
     seen.add(label);
-    if (SKIP.test(label)) { results.push({ screen: sc.name, label, verdict: 'skipped', detail: 'destructive or leaves the app, checked by hand instead' }); continue; }
+    const whySkip = skipReason(els[i]);
+    if (whySkip) { results.push({ screen: sc.name, label, verdict: 'skipped', detail: whySkip }); continue; }
     await sc.open();
-    if (await liveGame()) { await leaveGame(); await backToTabs(); await sc.open(); }
+    if (await liveGame()) {
+      if (!(await escapeGame(`${sc.name} | ${label}`))) return stopWalk(`the tap on ${sc.name} | ${label} started a game that could not be left`);
+      await backToTabs(); await sc.open();
+    }
     const target = await locate(label);
     if (!target) { results.push({ screen: sc.name, label, verdict: 'gone', detail: 'not on the screen when re-opened' }); continue; }
     const before = await snapshot();
@@ -468,10 +514,14 @@ async function crawlScreen(sc) {
       why = judge(before, after, label);
       if (why) break;
     }
-    if (startedGame) { after = await snapshot(); why = why || 'started a game'; }
-    results.push({ screen: sc.name, label, verdict: why ? 'ok' : 'dead', detail: why || `no visible change: ${target.w}x${target.h} at ${target.x},${target.y}` });
+    if (startedGame) { after = await snapshot(); why = why || 'started a game (a tap that should not have started one)'; }
+    // A tap that changed nothing is the one place the DOM facts earn their keep: they say whether a confirm dialog opened, a
+    // status line or an error appeared, the result card is up, or a Done button is there - which is the difference between
+    // the crawl's tap not landing and the app not answering. Only paid for when the tap looked dead.
+    const facts = why ? null : await detectorSnapshot();
+    results.push({ screen: sc.name, label, verdict: why ? 'ok' : 'dead', detail: why || `no visible change: ${target.w}x${target.h} at ${target.x},${target.y}; DOM :: ${JSON.stringify(facts)}` });
     tapped++;
-    if (startedGame) await leaveGame();
+    if (startedGame && !(await escapeGame(`${sc.name} | ${label}`))) return stopWalk(`the tap on ${sc.name} | ${label} started a game that could not be left`);
     await dismiss();
   }
 }
