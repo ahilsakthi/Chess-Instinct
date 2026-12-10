@@ -266,8 +266,12 @@ sh('adb shell am start -n org.grandmasterforge.app/.MainActivity');
 check('app attaches over DevTools', await attach());
 await sleep(4000);
 try { const dg = await page.evaluate(async () => { const o = {}; for (const f of ['packs/puzzles.manifest.json', 'packs/puzzles.ndjson.bin']) { try { const r = await fetch('/' + f, { cache: 'no-store' }); const b = await r.arrayBuffer(); o[f] = r.status + ' ' + r.headers.get('content-type') + ' ' + b.byteLength + ' bytes'; } catch (e) { o[f] = 'ERR ' + e.message; } } o.ua = navigator.userAgent; return o; }); report.notes.push('pack fetch diag ' + JSON.stringify(dg)); console.log('DIAG', JSON.stringify(dg)); } catch (e) { console.log('DIAG failed', e.message); }
-for (let i = 0; i < 20 && !(await txt()).trim(); i++) await sleep(1500);
-let t = await txt(); await shot('01-home'); console.log(t.slice(0, 300));
+// Wait for the home screen itself, not for "any text at all". On run 48582157721 the API 36 image was still on a blank
+// frame at 8 seconds and the home check failed on timing alone. The wait is for exactly what the check asserts, so a home
+// screen that never appears still fails, with whatever was on screen at the time.
+let t = '';
+for (let i = 0; i < 40; i++) { t = await txt(); if (/Chess Instinct/.test(t) && /Play/.test(t)) break; await sleep(1500); }
+await shot('01-home'); console.log(t.slice(0, 300));
 // The in-app update gate is a blocking dialog. It must not be up while we test: the build now carries the version under
 // test, so this check catches a regression that would silently cover every screen.
 check('no blocking update dialog on the first screen', !/Update available/i.test(t), t.slice(0, 160));
@@ -391,13 +395,16 @@ const rate = moves / playedSec;
 // What every image can prove inside 4 minutes: the game is being played. Moves are accepted at a sane rate and the clock is
 // running down. A board that ignores taps, or clocks that never move, fails here - on that evidence, not on how long this
 // image happened to be given.
-const CLOCK_RAN_MS = 1000;
-const clockRan = (clockAt.white !== null && clockAtEnd.white !== null && clockAt.white - clockAtEnd.white >= CLOCK_RAN_MS) ||
-  (clockAt.black !== null && clockAtEnd.black !== null && clockAt.black - clockAtEnd.black >= CLOCK_RAN_MS);
+// The clock has to move, not fall. Game 1 is 15+10, so at about 0.6s a move the 10-second increment outruns the thinking
+// time and both clocks climb (run 48582157721, API 35: white 14:59 -> 15:22, black 15:00 -> 18:01). A decrease can never
+// hold on an increment preset. A frozen clock is still a failure: the requirement is that a clock changed by a second.
+const CLOCK_MOVED_MS = 1000;
+const moved = (a, b) => a !== null && b !== null && Math.abs(a - b) >= CLOCK_MOVED_MS;
+const clockRan = moved(clockAt.white, clockAtEnd.white) || moved(clockAt.black, clockAtEnd.black);
 const played = (moves >= 10 && rate >= 0.1) || (ended && moves >= 4);
-check('game 1 is being played (moves accepted at a sane rate, the clock running down)', played && clockRan,
+check('game 1 is being played (moves accepted at a sane rate, the clock moving)', played && clockRan,
   `moves=${moves} in ${Math.round(playedSec)}s (${rate.toFixed(2)} a second) ended=${ended} ` +
-  `clock ${JSON.stringify(clockAt)} -> ${JSON.stringify(clockAtEnd)} ran down=${clockRan}`);
+  `clock ${JSON.stringify(clockAt)} -> ${JSON.stringify(clockAtEnd)} moved=${clockRan}`);
 // Reaching a result is its own fact, and it is only asserted where the budget can allow it. A game cut off by a budget is
 // not evidence that the app cannot finish one; a game cut off by a stall is already failed as "page stays responsive".
 const stoppedOnStall = hangs > 0 && !ended;
