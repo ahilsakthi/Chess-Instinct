@@ -1,0 +1,32 @@
+# Changelog
+
+What changed in each version, in plain words, one line per change a player can see.
+
+The in-app update screen shows **only these bullets**, so this file is the release notes: `release.yml` publishes the
+section for the tag being released as the GitHub release body and **fails the release** if that section is missing,
+empty, longer than six bullets or not plain text. `android-floor: <minSdk>` is appended by the workflow below the
+bullets; the updater reads it, the screen never shows it.
+
+Add a section as part of the work, not on release day: a tag with no section here cannot ship.
+
+## v1.0.17
+
+- The update screen shows a short list of what is new, and nothing else.
+
+## v1.0.16
+
+- Review opens by saying what it is for.
+- After a loss, Review names the move that cost you the game, and what to play instead.
+- Every move gets a verdict: fine, inaccuracy, mistake or blunder, with the better move.
+- Profile is no longer a tab. Four tabs: Play, Today, Train, Progress.
+- Train's three cards say how many items are actually due.
+- Progress drops the duplicate numbers, and the trend box only shows measures that moved this month.
+
+## v1.0.15
+
+- A new look throughout: one text size scale, edge to edge, larger labelled controls.
+- Pick your own board and piece themes in Settings.
+- Today is a step list, and the game screen shows what to do next.
+- Profile says one short thing per idea, and what to do next.
+- Hint is offered in casual games only.
+- This version needs Android 14 or newer.

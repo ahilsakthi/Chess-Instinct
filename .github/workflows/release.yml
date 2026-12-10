@@ -6,6 +6,11 @@
 # In-app update (BRD D-26): the app reads the latest release, downloads the arm64-v8a APK and SHA256SUMS.txt, and installs it.
 # Contract with app/src/platform/appUpdate.ts: asset names chessboom-<tag>-arm64-v8a.apk and SHA256SUMS.txt (lists
 # that APK); versionCode = MAJOR*1000000+MINOR*1000+PATCH (identical to versionCodeFromTag); EVERY release is signed with the SAME keystore.
+#
+# Release body = the update screen. The in-app dialog shows only the bullets of the body, so the body is this version's
+# CHANGELOG.md section (the what-is-new list) plus the `android-floor:` line the updater parses. Sideload instructions,
+# the source link and the checksums are NOT in the body: they live in docs/SIDELOAD.md and SHA256SUMS.txt, and the app
+# must never show them. A tag with no CHANGELOG.md section fails the build in seconds (tools/changelog_section.mjs).
 name: release
 
 on:
@@ -72,6 +77,17 @@ jobs:
           echo "GMF_VERSION_CODE=$code" >> "$GITHUB_ENV"
           echo "versionCode=$code versionName=$GITHUB_REF_NAME"
 
+      - name: "What's new: CHANGELOG.md must have a section for this tag"
+        # The in-app update screen shows only this list. A release without it would put a heading in front of the person
+        # installing it and nothing else, so the release stops here - before the slow steps, in seconds. The script also
+        # rejects a section that is not a plain 1-6 bullet list (a URL, a heading or markdown would reach the screen).
+        run: |
+          set -euo pipefail
+          mkdir -p release-notes
+          node tools/changelog_section.mjs "$GITHUB_REF_NAME" > release-notes/whats-new.md
+          echo "What's new in $GITHUB_REF_NAME:" >> "$GITHUB_STEP_SUMMARY"
+          cat release-notes/whats-new.md >> "$GITHUB_STEP_SUMMARY"
+
       - name: Check release pins are filled in and well-formed (fail early with instructions)
         # Stockfish pins (docs/VERSIONS.md) and the puzzle-dump pin (tools/puzzle_pack.pin.json). Done before any slow step so a
         # missing value fails in seconds, not after the depth-24 content check.
@@ -111,6 +127,18 @@ jobs:
             exit 1
           fi
           echo "Android floor: $gradle_floor (Gradle and app agree)"
+
+      - name: Compose the release body (the what's-new bullets, then the Android floor)
+        # The bullets were validated above. The floor line is appended here because the updater reads it from the body
+        # (`releaseFloorSdk`) and the update screen drops it (`plainNotes`). Nothing else goes in the body.
+        run: |
+          set -euo pipefail
+          floor="$(sed -n 's/^export const ANDROID_FLOOR_SDK *= *\([0-9]\+\).*/\1/p' app/src/platform/appUpdate.ts | head -n1)"
+          if ! [[ "$floor" =~ ^[0-9]{2}$ ]]; then echo "::error::Could not read ANDROID_FLOOR_SDK from app/src/platform/appUpdate.ts, so the release body would carry no android-floor line."; exit 1; fi
+          [ -s release-notes/whats-new.md ] || { echo "::error::release-notes/whats-new.md is empty; the update screen would show no list."; exit 1; }
+          { cat release-notes/whats-new.md; echo; echo "android-floor: $floor"; } > release-notes/notes.md
+          echo "Release body ($(wc -l < release-notes/notes.md) lines):" >> "$GITHUB_STEP_SUMMARY"
+          cat release-notes/notes.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Check signing secrets are configured
         env:
@@ -306,6 +334,15 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Upload the release body for the publish job
+        # Built here, in the job that runs repository code, so the publish job only holds the token and writes the release.
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: release-notes
+          path: release-notes/notes.md
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     needs: build
     runs-on: ubuntu-24.04
@@ -313,17 +350,13 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Checkout (to read the app's Android floor for the release notes)
-        uses: actions/checkout@v5.0.0
+      # No checkout: this job holds contents:write and runs no repository code. The body (what's-new bullets plus the
+      # android-floor line) was composed and validated by the build job.
+      - name: Download the release body composed by the build job
+        uses: actions/download-artifact@v4.3.0
         with:
-          persist-credentials: false
-
-      - name: Read the Android floor
-        run: |
-          set -euo pipefail
-          floor="$(sed -n 's/^export const ANDROID_FLOOR_SDK *= *\([0-9]\+\).*/\1/p' app/src/platform/appUpdate.ts | head -n1)"
-          if ! [[ "$floor" =~ ^[0-9]{2}$ ]]; then echo "::error::Could not read ANDROID_FLOOR_SDK from app/src/platform/appUpdate.ts."; exit 1; fi
-          echo "FLOOR=$floor" >> "$GITHUB_ENV"
+          name: release-notes
+          path: release-notes
 
       - name: Download release assets
         uses: actions/download-artifact@v4.3.0
@@ -337,16 +370,17 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          cat > notes.md <<NOTES
-          Install the **arm64-v8a** APK on your phone (see docs/SIDELOAD.md), then run docs/SMOKE_TEST.md.
-          Source code (GPLv3, includes Stockfish): https://github.com/${GITHUB_REPOSITORY}/tree/${GITHUB_REF_NAME}
-          SHA-256 checksums are in SHA256SUMS.txt.
-          android-floor: ${FLOOR}
-          NOTES
+          # The body IS the update screen: bullets only, then the floor line. A body without bullets shows nothing, and a
+          # body without the floor line hides a release from the phones that cannot install it, so both are checked here.
+          [ -s release-notes/notes.md ] || { echo "::error::release-notes/notes.md is missing or empty, so the update screen would show no what-is-new list."; exit 1; }
+          grep -qE '^- ' release-notes/notes.md || { echo "::error::The release body has no '- ' bullets, so the update screen would show nothing."; exit 1; }
+          grep -qE '^android-floor: [0-9]{2}$' release-notes/notes.md || { echo "::error::The release body has no android-floor line, which the in-app updater parses."; exit 1; }
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" release-assets/* --clobber
+            # A re-run republishes the body too, so a release created before this rule cannot keep its old notes.
+            gh release edit "$GITHUB_REF_NAME" --notes-file release-notes/notes.md
           else
             # Pre-release BY DEFAULT: the in-app updater and /releases/latest ignore pre-releases, so a build reaches phones only
             # after QA passes and someone promotes it (gh release edit TAG --prerelease=false --latest).
-            gh release create "$GITHUB_REF_NAME" release-assets/* --verify-tag --prerelease --title "Chess Instinct $GITHUB_REF_NAME" --notes-file notes.md
+            gh release create "$GITHUB_REF_NAME" release-assets/* --verify-tag --prerelease --title "Chess Instinct $GITHUB_REF_NAME" --notes-file release-notes/notes.md
           fi
