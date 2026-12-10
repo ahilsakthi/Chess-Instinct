@@ -1,37 +1,10 @@
 // Mandatory in-app update (BRD D-26). Full-screen "Update now" when a newer version exists, the phone is online and no game
 // is running. Offline or mid-game the app keeps working; the check repeats when the game ends or the phone comes online.
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { androidReleaseName } from '../../platform/appUpdate';
+import { androidReleaseName, plainNotes } from '../../platform/appUpdate';
 import { useServices } from '../../ui/ServicesContext';
 import { useNav } from '../../ui/stores';
 import type { AppUpdatePhase, AppUpdateStatus } from '../../ui/services';
-
-const NOTES_MAX = 240;
-
-/** Build jargon that means nothing to the person installing the app. The release notes carry it, so it is translated here
- * too: releases already published keep their wording, and this screen is read by whoever installs the app. */
-function plainEnglish(line: string): string {
-  return line
-    .replace(/\b(arm64-v8a|x86_64)\s+APKs?\b/gi, 'app file')
-    .replace(/\bAPKs?\b/gi, 'app file')
-    .replace(/\s*\(see docs\/[A-Z_]+\.md\)/gi, '')
-    .replace(/\s*,?\s*then run docs\/[A-Z_]+\.md\.?/gi, '.')
-    .replace(/\s+([.,])/g, '$1')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-/** Release notes as a few plain lines (markdown marks removed), capped so the screen stays short. */
-function plainNotes(raw: string | undefined): string[] {
-  if (!raw) return [];
-  // Markdown marks go first, but underscores stay: they are part of `x86_64`, and mangling that turns it into "x8664".
-  // The "android-floor:" line is for the updater, not for the person reading the notes.
-  const lines = raw.split(/\r?\n/).map((l) => plainEnglish(l.replace(/^\s*[-*+]\s+/, '').replace(/[#*`>\[\]]/g, '').replace(/\s+/g, ' ').trim())).filter((l) => l && !/^android[ -]floor:/i.test(l));
-  const out: string[] = [];
-  let used = 0;
-  for (const l of lines) { if (used + l.length > NOTES_MAX || out.length >= 5) break; out.push(l); used += l.length; }
-  return out;
-}
 
 export function UpdateGate() {
   const { appUpdate } = useServices();
