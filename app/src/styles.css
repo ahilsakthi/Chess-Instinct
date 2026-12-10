@@ -239,7 +239,10 @@ fieldset { border: 0; padding: 0; margin: 0; }
 
 /* ---- mandatory in-app update (D-26) ---- */
 .update-gate { position: fixed; inset: 0; z-index: 1000; background: var(--bg); display: flex; align-items: flex-start; justify-content: center; padding: 18vh var(--s4) var(--s4); overflow-y: auto; }
-.update-notes { list-style: none; margin: var(--s3) 0; padding: 0; display: flex; flex-direction: column; gap: var(--s1); }
+/* The release notes are a bullet list of what changed, one short line each: markers line up, the text is left-aligned
+   inside the centred dialog, and the column never runs wider than a comfortable read. */
+.update-notes { list-style: disc; margin: var(--s3) auto; padding: 0 0 0 var(--s4); max-width: 40ch; text-align: left; }
+.update-notes li + li { margin-top: var(--s1); }
 /* Release notes are sentences, not identifiers: never split a word across lines (QA saw "APK" break in two). */
 .update-notes, .update-notes li { overflow-wrap: break-word; word-break: normal; hyphens: none; }
 .update-gate-body { width: 100%; max-width: 420px; text-align: center; }

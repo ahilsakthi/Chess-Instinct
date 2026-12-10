@@ -23,6 +23,7 @@ export { createConnectivity } from './connectivity';
 export { isNative, hasNativePlugin } from './plugins';
 export {
   createAppUpdater, checkForUpdate, shouldBlockForUpdate, parseReleaseTag, versionCodeFromTag, parseSha256Sums, evaluateRelease,
+  plainNotes, NOTES_MAX_LINES,
   AppUpdateError, LATEST_RELEASE_URL, ANDROID_FLOOR_SDK, androidReleaseName, androidSdkFromUserAgent, releaseFloorSdk,
   type AppUpdater, type UpdateCheckResult, type UpdateGate, type UpdateOffer, type UpdateUnknownReason,
   type AppUpdateInstallResult, type AppUpdateInstalledVersion, type AppUpdateProgress,

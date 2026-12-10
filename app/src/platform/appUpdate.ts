@@ -52,6 +52,51 @@ export function releaseFloorSdk(body: unknown): number {
   return ANDROID_FLOOR_SDK;
 }
 
+// ---- what's new (the bullet list the update screen shows) ---------------------------------------------------
+// The release body is CHANGELOG.md's section for the tag (release.yml publishes it), so the notes are already a plain
+// bullet list. These functions are what keeps the screen to that list: six lines at most, no headings, no URLs, no
+// build jargon. Anything else in a body is dropped here, not on the screen.
+
+/** The update screen is a short list, never a wall of text: six lines is the most it shows. */
+export const NOTES_MAX_LINES = 6;
+const NOTE_MAX_CHARS = 200;
+
+/** Build jargon the screen must never show, even inside a bullet. */
+const JARGON = /arm64-v8a|x86_64|https?:\/\/|\bdocs\/|SHA-?256|\bAPKs?\b/i;
+
+/** One bullet with markdown and the one phrase worth translating taken out. Underscores stay: they are part of `x86_64`. */
+function plainNote(raw: string): string {
+  return raw
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1') // [text](url) -> text
+    .replace(/\b(arm64-v8a|x86_64)\s+APKs?\b/gi, 'app file')
+    .replace(/\bAPKs?\b/gi, 'app file')
+    .replace(/[#*`>]/g, '')
+    .replace(/\s+([.,;:])/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * The release body as the update screen shows it: only its bullets, at most six. A heading, a paragraph, a sideload
+ * instruction, a source link, a checksum file name or the `android-floor:` line the updater reads is not a bullet, so
+ * it never reaches the screen. A body with no bullets yields no list at all.
+ */
+export function plainNotes(raw: unknown): string[] {
+  if (typeof raw !== 'string') return [];
+  const out: string[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const bullet = /^\s*[-*+]\s+(.*)$/.exec(line);
+    if (!bullet) continue;
+    const text = plainNote(bullet[1]!);
+    // A bullet that still carries a link, a doc path or an ABI name cannot be shown in plain words, so it is dropped
+    // rather than mangled into something that reads like a mistake.
+    if (!text || /^android[ -]floor:/i.test(text) || JARGON.test(text)) continue;
+    out.push(text.length > NOTE_MAX_CHARS ? `${text.slice(0, NOTE_MAX_CHARS - 1).trimEnd()}…` : text);
+    if (out.length === NOTES_MAX_LINES) break;
+  }
+  return out;
+}
+
 // ---- version maths (MUST match .github/workflows/release.yml "Derive version" step) -------------------------
 
 export interface ParsedTag { major: number; minor: number; patch: number }

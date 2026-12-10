@@ -99,6 +99,9 @@ that phone can never clear.
 Tags must be exactly `vMAJOR.MINOR.PATCH`. `versionName` is the tag; `versionCode = MAJOR*1000000 + MINOR*1000 + PATCH`
 (v1.0.0 = 1000000, v1.2.3 = 1002003), so it never depends on the workflow run number and always increases with the tag.
 
+The `CHANGELOG.md` section for the tag is written as part of the work, not on release day: `release.yml` refuses a tag
+whose section is missing, empty or not a plain 1-6 bullet list.
+
 ## What must be filled in before the first release (the release workflow stops early until it is done)
 
 `release.yml` checks all of this in its first steps and fails within seconds, with instructions, if anything is missing or
@@ -148,4 +151,5 @@ is uninstalling, which deletes the player's data (unless backed up). Never rotat
 | Endpoints the app calls | `https://api.github.com/repos/ahilsakthi/Chess-Instinct/releases/latest`, then the asset URLs on `github.com` (redirecting to `objects.githubusercontent.com` / `release-assets.githubusercontent.com`). No token, no account. | `tools/check_forbidden.mjs`, `UpdateUrlPolicy.kt` |
 | Pre-releases and drafts | ignored by the app (GitHub's "latest" never returns them) | `evaluateRelease` |
 | Android floor | a release's notes carry `android-floor: <minSdk>`. A phone whose Android version is below it is never offered that release and never gets a blocking gate: it sees one dismissible line instead. `ANDROID_FLOOR_SDK` in `app/src/platform/appUpdate.ts` must equal `minSdkVersion` in `android/variables.gradle`; `release.yml` fails if they disagree. | `releaseFloorSdk`, `androidSdkFromUserAgent`, `shouldBlockForUpdate` in `app/src/platform/appUpdate.ts`; `release.yml` "Assert the app's Android floor matches minSdkVersion" |
+| Release body (what the update screen shows) | the version's `CHANGELOG.md` section: one `- ` bullet per user-visible change, in plain words, 1-6 lines, then the `android-floor:` line. Nothing else goes in the body - no sideload instructions, no source link, no checksums - and the screen renders only the bullets. | `CHANGELOG.md`, `tools/changelog_section.mjs`, `release.yml` "What's new: CHANGELOG.md must have a section for this tag", `plainNotes` in `app/src/platform/appUpdate.ts`, `UpdateGate` |
 

@@ -3,6 +3,7 @@ import type { HttpClient, HttpRequest, HttpResponse } from '../../src/shared/pla
 import {
   LATEST_RELEASE_URL, ANDROID_FLOOR_SDK, androidReleaseName, androidSdkFromUserAgent, apkAssetName, checkForUpdate,
   createAppUpdater, evaluateRelease, parseReleaseTag, parseSha256Sums, releaseFloorSdk,
+  plainNotes, NOTES_MAX_LINES,
   shouldBlockForUpdate, versionCodeFromTag, AppUpdateError,
 } from '../../src/platform/appUpdate';
 import type { AppUpdatePlugin } from '../../src/platform/plugins';
@@ -261,5 +262,58 @@ describe('createAppUpdater (native wrapper)', () => {
     expect((await u.installedVersion()).versionCode).toBe(1_000_000);
     await u.openInstallSettings(); await u.cancelDownload();
     expect(plugin.cancelDownload).toHaveBeenCalled();
+  });
+});
+
+describe('plainNotes: the update screen shows the bullets and nothing else', () => {
+  // Exactly what v1.0.16 published: the old release body, which the sponsor saw in the dialog.
+  const oldBody = [
+    'Install the **arm64-v8a** APK on your phone (see docs/SIDELOAD.md), then run docs/SMOKE_TEST.md.',
+    'Source code (GPLv3, includes Stockfish): https://github.com/ahilsakthi/Chess-Instinct/tree/v1.0.16',
+    'SHA-256 checksums are in SHA256SUMS.txt.',
+    'android-floor: 34',
+  ].join('\n');
+
+  it('a body with no bullets shows no list at all (the old boilerplate)', () => {
+    expect(plainNotes(oldBody)).toEqual([]);
+  });
+
+  it('shows only the bullets, in order, and drops the floor line and the prose around it', () => {
+    const body = [
+      '## What is new',
+      '',
+      '- Review names the move that cost the game.',
+      'Install the arm64-v8a APK (see docs/SIDELOAD.md).',
+      '- Train cards say what is due.',
+      '',
+      'android-floor: 34',
+    ].join('\n');
+    expect(plainNotes(body)).toEqual(['Review names the move that cost the game.', 'Train cards say what is due.']);
+  });
+
+  it('drops a bullet it cannot show in plain words instead of mangling it', () => {
+    expect(plainNotes('- Fixed **x86_64** builds; see https://example.com/x')).toEqual([]);
+    expect(plainNotes('- Checksums are in SHA256SUMS.txt')).toEqual([]);
+    expect(plainNotes('- Read docs/SMOKE_TEST.md first')).toEqual([]);
+    expect(plainNotes('- Install the arm64-v8a APK')).toEqual(['Install the app file']);
+    expect(plainNotes('- ## Still fine')).toEqual(['Still fine']);
+  });
+
+  it(`stops at ${NOTES_MAX_LINES} lines and keeps each one short`, () => {
+    const body = Array.from({ length: 12 }, (_, i) => `- change ${i + 1}`).join('\n');
+    const notes = plainNotes(body);
+    expect(notes).toHaveLength(NOTES_MAX_LINES);
+    expect(notes[0]).toBe('change 1');
+    const long = plainNotes(`- ${'x'.repeat(400)}`);
+    expect(long[0]!.length).toBeLessThanOrEqual(200);
+  });
+
+  it('accepts *, + and - bullets, ignores anything that is not text, and never throws', () => {
+    expect(plainNotes('* one\n+ two\n- three')).toEqual(['one', 'two', 'three']);
+    expect(plainNotes('')).toEqual([]);
+    expect(plainNotes(undefined)).toEqual([]);
+    expect(plainNotes(null)).toEqual([]);
+    expect(plainNotes(42)).toEqual([]);
+    expect(plainNotes('- android-floor: 36\n- real change')).toEqual(['real change']);
   });
 });

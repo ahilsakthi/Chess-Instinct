@@ -53,14 +53,36 @@ test('newer version, online, idle: full-screen Update now that cannot be dismiss
   expect(screen.getByRole('button', { name: 'Update now' })).toBeTruthy(); // try again; the gate stays
 });
 
-test('release notes are shown in plain words: no ABI name, no APK, no doc paths', async () => {
-  const notes = 'Install the **arm64-v8a** APK on your phone (see docs/SIDELOAD.md), then run docs/SMOKE_TEST.md.';
-  const f = fake({ gate: 'BLOCK', versionName: 'v1.2.0', notes });
+test('the update screen shows the what-is-new bullets only: no sideload text, source link or checksums', async () => {
+  // What v1.0.16 published, plus the bullets v1.0.17 will carry: only the bullets may reach the screen.
+  const notes = [
+    'Install the **arm64-v8a** APK on your phone (see docs/SIDELOAD.md), then run docs/SMOKE_TEST.md.',
+    'Source code (GPLv3, includes Stockfish): https://github.com/ahilsakthi/Chess-Instinct/tree/v1.0.16',
+    'SHA-256 checksums are in SHA256SUMS.txt.',
+    '- Review names the move that cost you the game, and what to play instead.',
+    '- Four tabs: Play, Today, Train, Progress.',
+    'android-floor: 34',
+  ].join('\n');
+  const f = fake({ gate: 'BLOCK', versionName: 'v1.0.16', notes });
   render(<App services={withUpdate(f.svc)} />);
   const dlg = await screen.findByRole('alertdialog');
-  const list = dlg.querySelector('.update-notes')!;
-  expect(list.textContent).toMatch(/Install the app file on your phone\./);
-  expect(list.textContent).not.toMatch(/arm64|x86_64|APK|SIDELOAD|SMOKE_TEST|docs\//);
+  const list = dlg.querySelector('.update-notes') as HTMLElement;
+  const items = within(list).getAllByRole('listitem').map((li) => li.textContent);
+  expect(items).toEqual([
+    'Review names the move that cost you the game, and what to play instead.',
+    'Four tabs: Play, Today, Train, Progress.',
+  ]);
+  expect(dlg.textContent).not.toMatch(/arm64|APK|SIDELOAD|SMOKE_TEST|docs\/|https?:|android-floor|Source code|SHA-256|GPLv3/);
+});
+
+test('a release body with no bullets shows no list at all, and the dialog still installs', async () => {
+  const notes = 'Install the **arm64-v8a** APK on your phone (see docs/SIDELOAD.md), then run docs/SMOKE_TEST.md.\nandroid-floor: 34';
+  const f = fake({ gate: 'BLOCK', versionName: 'v1.0.16', notes });
+  render(<App services={withUpdate(f.svc)} />);
+  const dlg = await screen.findByRole('alertdialog');
+  expect(dlg.querySelector('.update-notes')).toBeNull();
+  fireEvent.click(within(dlg).getByRole('button', { name: 'Update now' }));
+  await waitFor(() => expect(f.calls).toContain('start'));
 });
 
 test('first update asks for the one-time install permission before Update now', async () => {
