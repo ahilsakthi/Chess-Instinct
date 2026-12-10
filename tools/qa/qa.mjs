@@ -150,16 +150,18 @@ const canMove = async (color = 'white') => {
   return false;
 };
 const occSquares = () => page.evaluate(() => [...document.querySelectorAll('cg-board piece')].map((e) => { const m = e.style.transform.match(/translate\(([-\d.]+)px,\s*([-\d.]+)px\)/); return m ? `${Math.round(+m[1])},${Math.round(+m[2])}` : null; }).filter(Boolean));
-/** The two clocks in milliseconds, read from the app's own clock elements (Clocks.tsx, data-testid=clock-<side>).
- *  "The clock is running down" is a number here, not an impression: the game-1 check compares this before and after. */
+/** The two clocks in milliseconds, read from the app's own clock elements. Game 1 is a local SPARRING game, which
+ *  PlayScreen renders as LiveGame, and LiveGame's Clocks (Clocks.tsx) carry data-testid=clock-<side>. The Lichess bot
+ *  screen (BotGame) prints its clocks as one line of text in .bot-clocks instead, so that is read too rather than
+ *  reporting "no clock" on a screen that has one. "The clock is running down" is a number here, not an impression. */
 const clockMs = () => page.evaluate(() => {
-  const read = (side) => {
-    const t = (document.querySelector(`[data-testid=clock-${side}]`)?.textContent || '').trim();
-    const m = t.match(/(\d+):(\d\d)(?:\.(\d))?/);
-    if (!m) return null;
-    return (+m[1]) * 60000 + (+m[2]) * 1000 + (m[3] ? (+m[3]) * 100 : 0);
-  };
-  return { white: read('white'), black: read('black') };
+  const parse = (t) => { const m = (t || '').match(/(\d+):(\d\d)(?:\.(\d))?/); return m ? (+m[1]) * 60000 + (+m[2]) * 1000 + (m[3] ? (+m[3]) * 100 : 0) : null; };
+  const byId = (side) => parse(document.querySelector(`[data-testid=clock-${side}]`)?.textContent);
+  const white = byId('white'), black = byId('black');
+  if (white !== null || black !== null) return { white, black };
+  const line = document.querySelector('.bot-clocks')?.textContent || '';
+  const tokens = [...line.matchAll(/(\d+):(\d\d)(?:\.(\d))?/g)].map((m) => (+m[1]) * 60000 + (+m[2]) * 1000 + (m[3] ? (+m[3]) * 100 : 0));
+  return { white: tokens[0] ?? null, black: tokens[1] ?? null, text: line.replace(/\s+/g, ' ').trim().slice(0, 60) };
 }).catch(() => ({ white: null, black: null }));
 const turnStatus = () => page.evaluate(() => document.querySelector('[data-testid=turn-status]')?.textContent || '');
 const destKeys = () => page.evaluate(() => [...document.querySelectorAll('cg-board square.move-dest')].map((e) => { const m = e.style.transform.match(/translate\(([-\d.]+)px,\s*([-\d.]+)px\)/); return m ? `${Math.round(+m[1])},${Math.round(+m[2])}` : null; }).filter(Boolean));
