@@ -62,6 +62,27 @@ describe('completion features (real services)', () => {
   beforeAll(async () => { eng = await createNodeEngine(); }, 60000);
   afterAll(async () => { await eng.quit(); });
 
+  it('opening import rejects illegal, partial and duplicate lines without changing the saved repertoire', async () => {
+    const { db, H, s } = await make(eng);
+    try {
+      const id = await H.core.training.repertoire.create({ name: 'Open games', color: 'BLACK', coverage: 'BLACK_VS_E4', arsenalType: 'SHARP_MUST_WIN' });
+      const add = (moves: string) => s.training.repertoire.importPgn(id, moves);
+      await expect(add('1. e4 e9')).rejects.toThrow(/invalid/i);
+      await expect(add('1. e4 e5 2. Kh9')).rejects.toThrow(/invalid/i);
+      expect(await db.all('SELECT id FROM repertoire_nodes WHERE repertoire_id = ?', [id])).toEqual([]);
+      const valid = await add('[Event "Test e9"]\n\n1.e4!? {e9 is invalid} 1...e5 $1 ; Kh9\n*');
+      expect(valid.lineCount).toBe(1);
+      const snapshot = () => db.all('SELECT * FROM repertoire_nodes WHERE repertoire_id = ?', [id]);
+      const before = await snapshot();
+      await expect(add('1. e5')).rejects.toThrow(/illegal/i);
+      await expect(add('1. d4 d5 2. e5')).rejects.toThrow(/illegal/i);
+      await expect(add('1. e4 e5')).rejects.toThrow(/already/i);
+      await expect(add('???')).rejects.toThrow(/no moves/i);
+      expect(await snapshot()).toEqual(before);
+      await expect(add('1.e4 e5 (1...c5!? {Sicilian}) 2.Nf3 Nc6 3.Bc4 Nf6 4.O-O *')).resolves.toMatchObject({ lineCount: 2 });
+    } finally { H.dispose(); await db.close(); }
+  });
+
   it('offers a Bridge only from the exact end of a practised repertoire line', async () => {
     const { db, H, s } = await make(eng);
     try {

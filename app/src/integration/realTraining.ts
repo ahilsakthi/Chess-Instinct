@@ -377,7 +377,10 @@ export function createRealTraining(d: RealTrainingDeps): RealTrainingFacade {
           .map((line) => ({ lineId: line.leafNodeId, sanLine: line.sanLine, retentionPct: line.retentionPct, reviews: line.firstTryReviews }));
       },
       async importPgn(arsenalId, pgn) {
-        await training.repertoire.importPgn(arsenalId, pgn);
+        const result = await training.repertoire.importPgn(arsenalId, pgn, undefined, true);
+        if (!result.nodesAdded) throw new Error(result.nodesExisting
+          ? 'These moves are already in this set. Nothing was added.'
+          : 'No moves found. Paste a PGN line, for example 1. e4 e5.');
         await attachOpeningBriefings(db); // FR-OPEN-02: shipped briefings attach by FEN / ECO
         const s = (await repertoireSummaries()).find((a) => a.id === arsenalId);
         if (!s) throw new Error('Unknown arsenal');

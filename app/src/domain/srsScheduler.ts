@@ -220,6 +220,25 @@ export async function inheritRepertoireProgress(db: Db, repertoireId: string, cr
   }
 }
 
+// chessops intentionally skips unknown text. Manual imports must account for every token
+// before accepting the parsed tree, including move text inside variations.
+function countManualMoves(text: string): number {
+  const metadata = /\s+|^%[^\n]*|;[^\n]*|\{[^}]*\}|\[[A-Za-z0-9][A-Za-z0-9_+#=:-]*\s+"(?:[^"\\]|\\["\\])*"\]|\$\d{1,4}|[?!]{1,2}|\*|1[-–—]0|0[-–—]1|1\/2[-–—]1\/2|\d+\.{1,3}|\.{3}/my;
+  const move = /(?:[NBKRQ]?[a-h]?[1-8]?[-x]?[a-h][1-8](?:=?[nbrqkNBRQK])?|[pnbrqkPNBRQK]?@[a-h][1-8]|[O0o][-–—][O0o](?:[-–—][O0o])?)[+#]?|--|Z0|0000|@@@@/y;
+  let moves = 0, depth = 0;
+  for (let i = 0; i < text.length;) {
+    metadata.lastIndex = move.lastIndex = i;
+    if (metadata.test(text)) { i = metadata.lastIndex; continue; }
+    if (text[i] === '(') { depth++; i++; continue; }
+    if (text[i] === ')' && depth) { depth--; i++; continue; }
+    if (!move.test(text)) throw new Error('Invalid PGN move or notation. Check the pasted text. Nothing was added.');
+    moves++;
+    i = move.lastIndex;
+  }
+  if (depth) throw new Error('Invalid PGN variation. Check the parentheses. Nothing was added.');
+  return moves;
+}
+
 export interface ImportResult { games: number; nodesAdded: number; nodesExisting: number; skippedMoves: number; version: number }
 
 /**
@@ -227,10 +246,11 @@ export interface ImportResult { games: number; nodesAdded: number; nodesExisting
  * `playerColor` (default: the repertoire's colour). Root/child uniqueness is enforced by the DB unique index
  * idx_rep_nodes_unique; existing nodes keep their SRS state. The repertoire version is bumped when nodes are added.
  */
-export async function importRepertoirePgn(db: Db, ids: IdSource, time: TimeSource, repertoireId: string, pgn: string, playerColor?: Color): Promise<ImportResult> {
+export async function importRepertoirePgn(db: Db, ids: IdSource, time: TimeSource, repertoireId: string, pgn: string, playerColor?: Color, strict = false): Promise<ImportResult> {
   const rep = await getRepertoire(db, repertoireId);
   if (!rep) throw new Error(`Unknown repertoire ${repertoireId}`);
   const color = playerColor ?? rep.color;
+  const expectedMoves = strict ? countManualMoves(pgn) : undefined;
   const games = parsePgnGames(pgn);
   const res: ImportResult = { games: games.length, nodesAdded: 0, nodesExisting: 0, skippedMoves: 0, version: rep.version };
   const createdIds=new Set<string>();
@@ -253,6 +273,11 @@ export async function importRepertoirePgn(db: Db, ids: IdSource, time: TimeSourc
         }
       };
       await walk(game.moves, start.value, null);
+    }
+    // Manual entry must roll back legal prefixes too, so the player can correct and retry the full line.
+    if (strict && res.skippedMoves) throw new Error('Illegal move or starting position. Check the PGN and try again. Nothing was added.');
+    if (expectedMoves !== undefined && expectedMoves !== res.nodesAdded + res.nodesExisting) {
+      throw new Error('Invalid PGN. Some moves could not be read. Nothing was added.');
     }
     if (res.nodesAdded > 0) {
       // Scan once per import, rather than once for each inserted node in a large PGN.

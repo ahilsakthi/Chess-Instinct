@@ -60,7 +60,7 @@ function AddLines({ arsenals, onAdded }: { arsenals: ArsenalSummary[]; onAdded()
   const target = id || arsenals[0]?.id || '';
   const add = async () => {
     setBusy(true); setError(null); setDone(null);
-    try { const a = await s.training.repertoire.importPgn(target, pgn); setDone(`Added. ${a.name} now has ${a.lineCount} lines.`); setPgn(''); onAdded(); }
+    try { const a = await s.training.repertoire.importPgn(target, pgn); setDone(`Added. ${a.name} now has ${a.lineCount} ${a.lineCount === 1 ? 'line' : 'lines'}.`); setPgn(''); onAdded(); }
     catch (e) { setError(errorText(e)); } finally { setBusy(false); }
   };
   return (
@@ -71,11 +71,11 @@ function AddLines({ arsenals, onAdded }: { arsenals: ArsenalSummary[]; onAdded()
       <p className="muted small">Paste PGN (chess moves as text) into a set, then open Practice.</p>
       )}
       <label className="field">Add to
-        <select value={target} onChange={(e) => setId(e.target.value)}>
+        <select disabled={busy} value={target} onChange={(e) => { setId(e.target.value); setError(null); setDone(null); }}>
           {arsenals.map((a) => <option key={a.id} value={a.id}>{a.name} ({a.color === 'WHITE' ? 'White' : 'Black'})</option>)}
         </select>
       </label>
-      <label className="field">Moves (PGN text)<textarea rows={4} value={pgn} onChange={(e) => { setPgn(e.target.value); setDone(null); }} placeholder="1. e4 e5 2. Nf3 Nc6 3. Bb5" /></label>
+      <label className="field">Moves (PGN text)<textarea disabled={busy} rows={4} value={pgn} onChange={(e) => { setPgn(e.target.value); setError(null); setDone(null); }} placeholder="1. e4 e5 2. Nf3 Nc6 3. Bb5" /></label>
       <button type="button" className="btn btn-primary" disabled={busy || !pgn.trim() || !target} onClick={() => void add()}>{busy ? 'Adding…' : 'Add lines'}</button>
       {done && <p className="small" role="status">{done}</p>}
       <ErrorNote error={error} />

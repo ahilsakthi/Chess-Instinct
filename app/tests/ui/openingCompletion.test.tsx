@@ -51,3 +51,25 @@ test('F071 a retention line launches only that saved path',async () => {
   fireEvent.click(await screen.findByRole('button',{ name: 'Practise line e4 e5' }));
   await waitFor(() => expect(s.training.srs.buildSession).toHaveBeenCalledWith({ repertoireId: a.id,lineIds: ['leaf'] }));
 });
+
+test('opening import retains rejected moves and clears only a successful entry', async () => {
+  const s = createDemoServices();
+  const set = (await s.training.repertoire.list())[0]!;
+  vi.spyOn(s.training.repertoire, 'importPgn').mockRejectedValueOnce(new Error('Illegal move'))
+    .mockRejectedValueOnce(new Error('Already saved')).mockResolvedValueOnce(set);
+  useNav.setState({ params: { tab: 'arsenals' } });
+  renderUi(<OpeningsScreen />, { services: s });
+  const moves = await screen.findByLabelText('Moves (PGN text)') as HTMLTextAreaElement;
+  const add = screen.getByRole('button', { name: 'Add lines' });
+  for (const [value, message] of [['1. e5', 'Illegal move'], ['1. e4 e5', 'Already saved']] as const) {
+    fireEvent.change(moves, { target: { value } });
+    fireEvent.click(add);
+    await screen.findByText(message);
+    expect(moves.value).toBe(value);
+    expect(screen.queryByText(/^Added\./)).toBeNull();
+  }
+  fireEvent.change(moves, { target: { value: '1. d4 d5' } });
+  fireEvent.click(add);
+  await screen.findByText(/^Added\./);
+  expect(moves.value).toBe('');
+});

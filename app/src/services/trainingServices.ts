@@ -51,7 +51,7 @@ export class TrainingServices {
     create: (i: Parameters<typeof srs.createRepertoire>[3]) => srs.createRepertoire(this.db, this.ids, this.time, i),
     list: (activeOnly = false) => srs.listRepertoires(this.db, { activeOnly }),
     setActive: (id: string, active: boolean) => srs.setRepertoireActive(this.db, this.time, id, active),
-    importPgn: (id: string, pgn: string, playerColor?: Color) => srs.importRepertoirePgn(this.db, this.ids, this.time, id, pgn, playerColor),
+    importPgn: (id: string, pgn: string, playerColor?: Color, strict = false) => srs.importRepertoirePgn(this.db, this.ids, this.time, id, pgn, playerColor, strict),
     nodes: (id: string) => srs.getRepertoireNodes(this.db, id),
     updateBriefing: (nodeId: string, b: Record<string, unknown>) => srs.updateBriefing(this.db, nodeId, b),
   };
