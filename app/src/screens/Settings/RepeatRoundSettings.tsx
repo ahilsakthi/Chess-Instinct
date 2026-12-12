@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useLayoutEffect, useState } from 'react';
 import { Card, ErrorNote } from '../../components/common/ui';
 import { isWoodpeckerCooldownHours } from '../../domain/calibration';
 import { errorText } from '../../ui/hooks';
@@ -11,7 +11,8 @@ export function RepeatRoundSettings({ hours, onSaved }: { hours: number; onSaved
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
-  useEffect(() => { setDraft(String(hours)); }, [hours]);
+  // Sync before the first edit so a delayed mount cannot overwrite typed hours.
+  useLayoutEffect(() => { setDraft(String(hours)); }, [hours]);
 
   return <Card title="Repeat rounds">
     <p className="small muted">Choose how long to wait after a future round finishes.</p>
