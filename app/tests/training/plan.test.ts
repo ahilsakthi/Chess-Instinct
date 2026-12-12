@@ -101,3 +101,31 @@ describe('Tournament Countdown', () => {
     expect(p.days[0]).toMatchObject({ countdown: 'SHARPEN', minutes: 68 });
   });
 });
+
+it('shares a canonical plan and session across concurrent first opens', async () => {
+  const db = await freshDb(), time = new FakeTime(), ids = seqIds();
+  time.set('2026-12-02T08:00:00.000Z');
+  const [a, b, one, two] = await Promise.all([
+    generateWeeklyPlan(db, ids, time), generateWeeklyPlan(db, ids, time),
+    todaySession(db, ids, time), todaySession(db, ids, time),
+  ]);
+  expect(a.planId).toBe(b.planId);
+  expect(one.sessionId).toBe(two.sessionId);
+  expect(await db.all('SELECT plan_id FROM training_sessions')).toEqual([{ plan_id: a.planId }]);
+});
+
+it('updates untouched sessions on tournament changes and preserves started tasks', async () => {
+  const db = await freshDb(), time = new FakeTime(), ids = seqIds();
+  time.set('2026-12-02T08:00:00.000Z');
+  const original = await todaySession(db, ids, time);
+  await setTournament(db, ids, time, { name: 'Open', date: '2026-12-04' });
+  const light = await todaySession(db, ids, time);
+  expect(light.sessionId).toBe(original.sessionId);
+  expect(light.day.countdown).toBe('LIGHT');
+  await db.run('UPDATE training_sessions SET item_results = ? WHERE id = ?', ['["FOCUS"]', light.sessionId]);
+  const changed = await setTournament(db, ids, time, { name: 'Later', date: '2026-12-05' });
+  expect(changed.days[2]).toEqual(light.day);
+  expect(changed.days[3]?.countdown).toBe('LIGHT');
+  expect(await db.get('SELECT items, item_results FROM training_sessions WHERE id = ?', [light.sessionId]))
+    .toEqual({ items: JSON.stringify(light.day.items), item_results: '["FOCUS"]' });
+});

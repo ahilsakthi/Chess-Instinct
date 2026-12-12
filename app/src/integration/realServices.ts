@@ -1323,7 +1323,7 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
           ...(progress ? { analysisProgress: progress } : {}),
           moves: rv.moves.map((m) => ({
             id: m.id, ply: m.ply, san: m.san, uci: m.uci, side: m.side, fenBefore: m.fenBefore, fenAfter: m.fenAfter,
-            ...(m.mistakeTier ? { tier: m.mistakeTier } : {}), timeFlag: m.timeFlag, ...(m.phase ? { phase: m.phase } : {}),
+            ...(m.mistakeTier ? { tier: m.mistakeTier } : {}), isNearEqual: m.isNearEqual, timeFlag: m.timeFlag, ...(m.phase ? { phase: m.phase } : {}),
             ...(m.winProbDrop !== null ? { winProbDrop: m.winProbDrop } : {}),
             ...(m.bestMoveSan ? { bestMoveSan: m.bestMoveSan } : {}),
             ...(m.reflection ? { reflection: m.reflection } : {}),

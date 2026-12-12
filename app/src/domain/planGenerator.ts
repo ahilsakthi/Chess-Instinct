@@ -184,17 +184,36 @@ export async function assessStability(db: Db, time: TimeSource): Promise<{ openi
 
 export interface TrainingPlanRow { id: string; week_start: string; phase_weights: string; tournament_target_date: string | null; tournament_name: string | null; plan_items: string }
 
+// Serialize creation and regeneration on the same database. Sessions have no unique date constraint.
+const planWrites = new WeakMap<Db, Promise<void>>();
+function withPlanLock<T>(db: Db, work: () => Promise<T>): Promise<T> {
+  const result = (planWrites.get(db) ?? Promise.resolve()).then(work);
+  // The caller receives the original error. Later requests may still retry.
+  planWrites.set(db, result.then(() => undefined, () => undefined));
+  return result;
+}
+
 /** Generates (or regenerates in place) the plan for the week containing today / `weekStart`. */
 export async function generateWeeklyPlan(db: Db, ids: IdSource, time: TimeSource, opts: { weekStart?: string; stability?: { opening: boolean; middlegame: boolean } } = {}): Promise<{ planId: string; plan: WeeklyPlan }> {
+  return withPlanLock(db, () => writeWeeklyPlan(db, ids, time, opts));
+}
+
+async function writeWeeklyPlan(db: Db, ids: IdSource, time: TimeSource, opts: { weekStart?: string; stability?: WeeklyPlan['stability'] }) {
   const settings = await readSettings(db);
   const weekStart = opts.weekStart ?? weekStartOf(dateOnly(time.nowIso()));
   const stability = opts.stability ?? (await assessStability(db, time));
   const tournament = settings.tournament && settings.tournament.date >= weekStart ? settings.tournament : null;
   const plan = buildWeeklyPlan({ weekStart, stability, dailyMinutes: settings.daily_minutes, tournament });
   const weightsJson = JSON.stringify({ weights: plan.weights, stability });
-  const existing = await db.get<{ id: string }>('SELECT id FROM training_plans WHERE week_start = ?', [weekStart]);
-  const planId = existing?.id ?? ids.newId();
+  const existing = await getWeeklyPlan(db, weekStart);
+  const planId = existing?.planId ?? ids.newId();
   if (existing) {
+    // Results are keyed by step kind. Changing focus mid-session would credit a different exercise.
+    const started = await db.all<{ session_date: string }>(
+      "SELECT session_date FROM training_sessions WHERE plan_id = ? AND (completed = 1 OR json_array_length(item_results) > 0)", [planId]);
+    const keep = new Set(started.map((row) => row.session_date));
+    plan.days = plan.days.map((day) => keep.has(day.date)
+      ? existing.days.find((old) => old.date === day.date) ?? day : day);
     await db.run('UPDATE training_plans SET phase_weights = ?, tournament_target_date = ?, tournament_name = ?, plan_items = ? WHERE id = ?',
       [weightsJson, tournament?.date ?? null, tournament?.name ?? null, JSON.stringify(plan.days), planId]);
   } else {
@@ -227,16 +246,26 @@ export interface TrainingSessionRow { id: string; plan_id: string | null; sessio
 
 /** Today's session row (created from the week's plan on first call). Rest days return items = []. */
 export async function todaySession(db: Db, ids: IdSource, time: TimeSource): Promise<{ sessionId: string; day: PlanDay }> {
+  return withPlanLock(db, () => loadTodaySession(db, ids, time));
+}
+
+async function loadTodaySession(db: Db, ids: IdSource, time: TimeSource) {
   const today = dateOnly(time.nowIso());
   const weekStart = weekStartOf(today);
   let plan: { planId: string; days: PlanDay[] } | null = await getWeeklyPlan(db, weekStart);
   if (!plan) {
-    const g = await generateWeeklyPlan(db, ids, time, { weekStart });
+    const g = await writeWeeklyPlan(db, ids, time, { weekStart });
     plan = { planId: g.planId, days: g.plan.days };
   }
   const day = plan.days.find((d) => d.date === today)!;
-  const existing = await db.get<{ id: string }>('SELECT id FROM training_sessions WHERE session_date = ?', [today]);
-  if (existing) return { sessionId: existing.id, day };
+  const existing = await db.get<{ id: string; items: string }>('SELECT id, items FROM training_sessions WHERE session_date = ?', [today]);
+  if (existing) {
+    const items = JSON.stringify(day.items);
+    if (existing.items !== items) {
+      await db.run('UPDATE training_sessions SET items = ? WHERE id = ? AND completed = 0 AND json_array_length(item_results) = 0', [items, existing.id]);
+    }
+    return { sessionId: existing.id, day };
+  }
   const sessionId = ids.newId();
   await db.run('INSERT INTO training_sessions (id, plan_id, session_date, items) VALUES (?, ?, ?, ?)', [sessionId, plan.planId, today, JSON.stringify(day.items)]);
   return { sessionId, day };

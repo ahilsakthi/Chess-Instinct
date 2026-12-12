@@ -89,7 +89,15 @@ export async function createFromMove(db: Db, ids: IdSource, time: TimeSource, in
   if (!input.bestLineUci.length) throw new Error('Journal item needs a best line');
   if (input.sourceGameMoveId) {
     const ex = await db.get<{ id: string }>('SELECT id FROM mistake_journal WHERE source_game_move_id = ?', [input.sourceGameMoveId]);
-    if (ex) return ex.id;
+    if (ex) {
+      // A retracted explanation loses its FK. Only refresh attempted history when
+      // a new explanation exists, preserving ordinary idempotent imports and SRS.
+      if (input.autopsyId) await db.run(`UPDATE mistake_journal
+        SET autopsy_id=?, mistake_tier=?, best_line_uci=?, mistake_tags=?, phase=?
+        WHERE id=? AND autopsy_id IS NULL AND EXISTS (SELECT 1 FROM journal_attempts WHERE journal_id=?)`,
+      [input.autopsyId, input.tier, JSON.stringify(input.bestLineUci), JSON.stringify(input.tags ?? []), input.phase ?? null, ex.id, ex.id]);
+      return ex.id;
+    }
   }
   const id = ids.newId();
   const now = time.nowIso();
@@ -119,9 +127,14 @@ export async function createFromGame(db: Db, ids: IdSource, time: TimeSource, ga
   return out;
 }
 
+// Keep history for superseded grades while excluding them from both practice surfaces.
+export const ACTIVE_JOURNAL_GRADE = `NOT EXISTS (SELECT 1 FROM game_moves gm WHERE gm.id=j.source_game_move_id
+  AND (gm.is_near_equal=1 OR gm.mistake_tier IN ('BEST','GOOD')))`;
+const CURRENT_ITEM = `SELECT j.* FROM mistake_journal j WHERE j.id=? AND ${ACTIVE_JOURNAL_GRADE}`;
+
 export async function due(db: Db, time: TimeSource, limit = 20): Promise<JournalRow[]> {
   return db.all<JournalRow>(
-    'SELECT * FROM mistake_journal WHERE is_mastered = 0 AND srs_next_review_at <= ? ORDER BY srs_next_review_at, created_at LIMIT ?',
+    `SELECT j.* FROM mistake_journal j WHERE is_mastered = 0 AND srs_next_review_at <= ? AND ${ACTIVE_JOURNAL_GRADE} ORDER BY srs_next_review_at, created_at LIMIT ?`,
     [time.nowIso(), limit]);
 }
 
@@ -134,7 +147,7 @@ export async function recordJournalMiss(db: Db, time: TimeSource, row: JournalRo
 }
 
 export async function submit(db: Db, ids: IdSource, time: TimeSource, journalId: string, moves: string[], timeSpentMs = 0, analysis?: AnalysisProvider | null, assisted = false): Promise<JournalSubmitResult> {
-  const row = await db.get<JournalRow>('SELECT * FROM mistake_journal WHERE id = ?', [journalId]);
+  const row = await db.get<JournalRow>(CURRENT_ITEM, [journalId]);
   if (!row) throw new Error(`Unknown journal item ${journalId}`);
   if (row.is_mastered) throw new Error('Journal item already mastered');
   if (time.nowMs() < Date.parse(row.srs_next_review_at)) throw new Error('This review is due later. Give your memory time before trying again.');
@@ -157,8 +170,8 @@ export async function submit(db: Db, ids: IdSource, time: TimeSource, journalId:
   const next = nextLocalDay(now, interval);
   const attemptId = ids.newId();
   await db.transaction(async (tx) => {
-    const current = await tx.get<JournalRow>('SELECT * FROM mistake_journal WHERE id = ?', [journalId]);
-    if (!current || current.is_mastered || current.srs_next_review_at !== row.srs_next_review_at || current.consecutive_clean_solves !== row.consecutive_clean_solves) throw new Error('This review has already been saved. Come back when it is due.');
+    const current = await tx.get<JournalRow>(CURRENT_ITEM, [journalId]);
+    if (!current || current.best_line_uci !== row.best_line_uci || current.is_mastered || current.srs_next_review_at !== row.srs_next_review_at || current.consecutive_clean_solves !== row.consecutive_clean_solves) throw new Error('This review has already been saved. Come back when it is due.');
     await tx.run('INSERT INTO journal_attempts (id, journal_id, submitted_moves, is_clean, time_spent_ms, attempted_at) VALUES (?, ?, ?, ?, ?, ?)',
       [attemptId, journalId, JSON.stringify(moves), clean ? 1 : 0, timeSpentMs, now]);
     await tx.run('UPDATE mistake_journal SET consecutive_clean_solves = ?, srs_interval_days = ?, srs_next_review_at = ?, is_mastered = ? WHERE id = ?',

@@ -9,7 +9,7 @@ import v6 from '../../src/data/migrations/006_insert_guards_no_pragma.sql?raw';
 import v8 from '../../src/data/migrations/008_casual_play.sql?raw';
 import { migrate, SCHEMA_VERSION } from '../../src/data/migrate';
 import { openSqlJsDb } from '../../src/data/sqljsDb';
-import { AccountService, LegacyAccountChoiceError } from '../../src/services/accountService';
+import { AccountService, LegacyAccountChoiceError, stablePlayerId } from '../../src/services/accountService';
 import type { Db } from '../../src/shared/platform';
 import type { GoogleAuth } from '../../src/shared/types';
 import { STANDARD_START_FEN as START_FEN } from '../../src/domain/startPosition';
@@ -119,7 +119,7 @@ it('requires an explicit first-login adoption after upgrading and preserves the 
     const account = new AccountService(deps);
     await expect(account.signIn()).rejects.toBeInstanceOf(LegacyAccountChoiceError);
     expect(await account.current()).toBeNull(); await expectLegacyPreserved(db, before);
-    const player = await account.signIn({adoptLocalData:true});
+    const player = await account.signIn({adoptLocalData:true, expectedPlayerId:await stablePlayerId(identity.subject)});
     expect((await account.current())?.playerId).toBe(player.playerId);
     await expectLegacyPreserved(db, before);
     expect((await new AccountService(deps).restore())?.playerId).toBe(player.playerId);

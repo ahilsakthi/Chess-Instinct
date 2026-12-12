@@ -62,6 +62,58 @@ it('never exposes another account profile and restores each account when switchi
   } finally { await db.close(); }
 });
 
+
+it.each([true, false])('requires fresh consent when the second picker changes subject (keep=%s)', async (adoptLocalData) => {
+  const { db, auth, service } = await accountFixture();
+  try {
+    await db.run("INSERT INTO player_profile(id,display_name,calibrated_rating) VALUES(1,'Existing player',1800)");
+    const expectedPlayerId = await stablePlayerId('subject-A');
+    await expect(service.signIn()).rejects.toBeInstanceOf(LegacyAccountChoiceError);
+    await expect(service.signIn({ adoptLocalData, expectedPlayerId })).rejects.toThrow('cancelled');
+    auth.identity = {subject:'subject-B', name:'Player B'};
+    await expect(service.signIn({ adoptLocalData, expectedPlayerId })).rejects.toBeInstanceOf(LegacyAccountChoiceError);
+    expect(auth.identity).toBeNull();
+    expect(await service.current()).toBeNull();
+    expect(await db.all('SELECT player_id FROM cloud_accounts')).toEqual([]);
+    expect(await db.all('SELECT player_id FROM cloud_snapshots')).toEqual([]);
+    expect(await db.get('SELECT calibrated_rating FROM player_profile')).toEqual({ calibrated_rating: 1800 });
+  } finally { await db.close(); }
+});
+
+it('returns to the picker when a cached sign-in interrupted legacy consent during startup', async () => {
+  const { db, auth, service } = await accountFixture();
+  try {
+    const games = new GameService({ db, time: new FakeTime(), ids: seqIds('interrupted'), engine: new FakeEngine(), drawRules: fakeDrawRules() });
+    await games.createGame({ mode: 'SPARRING', engineProfile: 'LADDER_SPARRING_HUMANLIKE', playerColor: 'WHITE', timeControl: { initialSec: 600, incrementSec: 0 } });
+    const before = await db.all("SELECT * FROM games WHERE status='ACTIVE'");
+    expect(before).toHaveLength(1);
+    await expect(service.restore()).resolves.toBeNull();
+    expect(auth.identity).toBeNull();
+    await expect(service.restore()).resolves.toBeNull();
+    expect(await service.current()).toBeNull();
+    expect(await db.all('SELECT player_id FROM cloud_accounts')).toEqual([]);
+    expect(await db.all('SELECT player_id FROM cloud_outbox')).toEqual([]);
+    expect(await db.all('SELECT * FROM games')).toEqual(before);
+    auth.identity = { subject: 'subject-B', name: 'Player B' };
+    await expect(service.signIn()).rejects.toMatchObject({ playerId: await stablePlayerId('subject-B') });
+  } finally { await db.close(); }
+});
+
+it('preserves a live legacy game and only lets its confirmed account resume', async () => {
+  const { db, auth, service } = await accountFixture();
+  try {
+    const games = new GameService({ db, time: new FakeTime(), ids: seqIds('legacy'), engine: new FakeEngine(), drawRules: fakeDrawRules() });
+    await games.createGame({ mode: 'SPARRING', engineProfile: 'LADDER_SPARRING_HUMANLIKE', playerColor: 'WHITE', timeControl: { initialSec: 600, incrementSec: 0 } });
+    const expectedPlayerId = await stablePlayerId('subject-A');
+    await expect(service.signIn({ adoptLocalData: true })).rejects.toMatchObject({ playerId: expectedPlayerId });
+    auth.identity = { subject: 'subject-A', name: 'Player A' };
+    await expect(service.signIn({ adoptLocalData: false, expectedPlayerId })).rejects.toThrow(/finish your game/i);
+    auth.identity = { subject: 'subject-A', name: 'Player A' };
+    await expect(service.signIn({ adoptLocalData: true, expectedPlayerId })).resolves.toMatchObject({ playerId: expectedPlayerId });
+    expect(await db.get("SELECT COUNT(*) count FROM games WHERE status='ACTIVE'")).toEqual({ count: 1 });
+  } finally { await db.close(); }
+});
+
 it('asks before binding pre-account progress and leaves it intact when declined', async () => {
   const { db, auth, service } = await accountFixture();
   try {
@@ -70,7 +122,7 @@ it('asks before binding pre-account progress and leaves it intact when declined'
     await expect(service.signIn()).rejects.toBeInstanceOf(LegacyAccountChoiceError);
     expect(await service.current()).toBeNull();
     auth.identity = { subject: 'subject-A', name: 'Player A' };
-    await service.signIn({ adoptLocalData: true });
+    await service.signIn({ adoptLocalData: true, expectedPlayerId: await stablePlayerId('subject-A') });
     expect(await db.get('SELECT calibrated_rating FROM player_profile')).toEqual({ calibrated_rating: 1800 });
   } finally { await db.close(); }
 });
@@ -80,7 +132,7 @@ it('keeps declined legacy progress in a separate local snapshot and starts the s
   try {
     await db.run("INSERT INTO player_profile(id,display_name,calibrated_rating) VALUES(1,'Existing player',1800)");
     await db.run("INSERT INTO rating_history(id,source,rating) VALUES('r','APP_CALIBRATED',1800)");
-    await service.signIn({ adoptLocalData: false });
+    await service.signIn({ adoptLocalData: false, expectedPlayerId: await stablePlayerId('subject-A') });
     expect(await db.get('SELECT calibrated_rating FROM player_profile')).toEqual({ calibrated_rating: null });
     const kept = await db.get<{ payload: string }>("SELECT payload FROM cloud_snapshots WHERE player_id LIKE 'legacy-%'");
     expect(JSON.parse(kept!.payload).tables.rating_history[0].rating).toBe(1800);
@@ -185,7 +237,7 @@ it('isolates all exported pages, keeps a deferred archive with its owner and rec
   try {
     await db.run("INSERT INTO player_profile(id,display_name,calibrated_rating) VALUES(1,'Private legacy name',1800)");
     await db.run("INSERT INTO rating_history(id,source,rating) VALUES('r','APP_CALIBRATED',1800)");
-    const a = await service.signIn({adoptLocalData:false});
+    const a = await service.signIn({adoptLocalData:false, expectedPlayerId: await stablePlayerId('subject-A')});
     await db.run('UPDATE player_profile SET calibrated_rating=1725');
     await db.run("INSERT INTO cloud_outbox(player_id,operation_key,created_at) VALUES(?,'private-work','2026-12-12')",[a.playerId]);
     const aFile = await backup.exportBackup();

@@ -24,6 +24,8 @@ import { GamesRepo, type GameRecord } from '../data/repositories/gamesRepo';
 import { MovesRepo, type MoveAnalysisUpdate, type MoveRecord } from '../data/repositories/movesRepo';
 import { AuditLogRepo } from '../data/repositories/auditLogRepo';
 import { JobCancelledError, type BackgroundJobScope } from '../integration/backgroundJobs';
+import { render } from '../domain/coachTemplates';
+import { AutopsiesRepo } from '../data/repositories/autopsiesRepo';
 import { gradeCoachingMove } from './coachService';
 import type { CreateJournalInput } from '../domain/journal';
 import { isStandardStart, isMiddlegameWindowBlunder } from '../domain/startPosition';
@@ -333,6 +335,7 @@ export class AnalysisPipeline {
     const tb = this.deps.tablebase
       ? { probe: (fen: string, opts?: { interactive?: boolean }) => this.deps.tablebase!.probe(fen, { ...opts, interactive: false }) }
       : null;
+    const judgments = new Map<string, AutopsyOutput>();
     const moveUpdates: Array<{ id: string; update: MoveAnalysisUpdate }> = [];
     for (let i = 0; i < moves.length; i++) {
       guard();
@@ -341,7 +344,7 @@ export class AnalysisPipeline {
       const lines = before.analysis?.lines ?? [];
       const beforePos = positionFromFen(m.fenBefore);
       const tbLoss = after.terminal === null && await checkTablebaseWinToLoss(tb, m.fenBefore, m.fenAfter, { interactive: false });
-      const { bestSan, reply, cpBest, cpPlayed, deltaW, tier, isNearEqual } = gradeCoachingMove({
+      const { bestSan, reply, cpBest, cpPlayed, deltaW, tier, isNearEqual, alternatives } = gradeCoachingMove({
         beforePos, afterPos: positionFromFen(m.fenAfter), playedSan: m.san, lines, afterLine: after.analysis?.lines[0],
         terminal: after.terminal, minimumDepth: deep.depth ?? DEFAULT_ANALYSIS_BUDGET.depth!, tablebaseLoss: tbLoss,
       });
@@ -374,6 +377,16 @@ export class AnalysisPipeline {
         winProbBefore: winProb(cpBest), winProbAfter: winProb(cpPlayed), mistakeTier: tier, pci,
       });
       if (isPlayer) {
+        // Use the exact scored lines from this pass. A second search can change the comparison.
+        if (isNearEqual && bestSan) {
+          const factSheet: AutopsyOutput['factSheet'] = {
+            phase, error_tier: tier, win_prob_drop: dw, is_near_equal: true, played_move_san: m.san,
+            best_move_san: bestSan, alternative_moves_san: alternatives, tactical_motifs_allowed: [],
+            positional_laws_broken: [], opponent_threat_before_move: null, refutation_line_san: [],
+            best_line_san: [bestSan], board_arrows: [], highlighted_squares: [],
+          };
+          judgments.set(m.id, { factSheet, rendered: render(factSheet) });
+        }
         perPhase[phase].push(Math.min(cpl, CP_CLAMP));
         if (isMiddlegameWindowBlunder(phase, tier, m.fenBefore)) middlegameBlunders++; // BO-03: Moves 13-35
         if (FLAGGED.includes(tier) && (dw >= PIPELINE_DELTA_W_THRESHOLD || tier === 'BLUNDER') && bestUci)
@@ -402,6 +415,21 @@ export class AnalysisPipeline {
       const games = new GamesRepo(tx);
       for (const u of moveUpdates) {
         await moves.setAnalysis(u.id, u.update);
+      }
+      const explanations = new AutopsiesRepo(tx);
+      // A retry or deeper pass can reverse a live grade. Invalidate stale explanations
+      // with the move update, before the flagged path can reuse an old judgment.
+      for (const previous of await explanations.listByGame(g.id)) {
+        const id = previous.gameMoveId;
+        if (previous.factSheet.is_near_equal || judgments.has(id)) {
+          await tx.run('DELETE FROM coaching_autopsies WHERE game_move_id = ?', [id]);
+        }
+      }
+      for (const [id, output] of judgments) {
+        // Discard only unattempted practice queued by a prior, interrupted analysis.
+        await tx.run(`DELETE FROM mistake_journal WHERE source_game_move_id = ?
+          AND NOT EXISTS (SELECT 1 FROM journal_attempts WHERE journal_id = mistake_journal.id)`, [id]);
+        await explanations.insert(this.ids.newId(), id, output, this.time.nowIso());
       }
       await games.setAnalysisSummary(g.id, {
         openingAcpl: avg(perPhase.OPENING), middlegameAcpl: avg(perPhase.MIDDLEGAME), endgameAcpl: avg(perPhase.ENDGAME),

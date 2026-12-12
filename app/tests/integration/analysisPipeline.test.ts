@@ -139,12 +139,14 @@ describe('AnalysisPipeline (Node engine, depth 8)', () => {
     expect(mate.eval_after_cp).toBe(1000);            // MOVER (White) mates
     expect(moves.every((m) => m.complexity_index === null || (m.complexity_index >= 0 && m.complexity_index <= 100))).toBe(true);
 
-    const aut = await db.all<{ game_move_id: string; generation_source: string }>('SELECT a.game_move_id, a.generation_source FROM coaching_autopsies a');
-    expect(aut).toHaveLength(1);
+    const aut = await db.all<{ id: string; fact_sheet: string }>('SELECT id, fact_sheet FROM coaching_autopsies');
+    const mistakes = aut.filter((a) => !JSON.parse(a.fact_sheet).is_near_equal);
+    expect(mistakes).toHaveLength(1);
+    expect(aut.some((a) => JSON.parse(a.fact_sheet).is_near_equal)).toBe(true);
     const journal = await db.all<{ mistake_tier: string; player_color: string; autopsy_id: string | null; best_line_uci: string; fen: string; srs_next_review_at: string }>('SELECT * FROM mistake_journal');
     expect(journal).toHaveLength(1);
     expect(journal[0]).toMatchObject({ mistake_tier: 'BLUNDER', player_color: 'BLACK' });
-    expect(journal[0]!.autopsy_id).not.toBeNull();
+    expect(journal[0]!.autopsy_id).toBe(mistakes[0]!.id);
     const saved = journal[0]!, line = JSON.parse(saved.best_line_uci) as string[];
     expect(line).toHaveLength(3);
     expect(line[0]).toBe(nf6.best_move_uci);

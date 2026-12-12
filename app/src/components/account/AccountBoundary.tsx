@@ -15,7 +15,7 @@ export function AccountBoundary({ children }: { children: ReactNode }) {
   const online = useOnline();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [legacyChoice, setLegacyChoice] = useState(false);
+  const [legacyChoice, setLegacyChoice] = useState<{ playerId: string; label: string; changed: boolean } | null>(null);
   const conflictDialog = useRef<HTMLDivElement>(null);
   const connected = online && data.data?.online !== false;
   const reconnectAttempt = useRef(0);
@@ -46,9 +46,14 @@ export function AccountBoundary({ children }: { children: ReactNode }) {
   const act = async (fn: () => Promise<void>) => {
     if (busy) return;
     setBusy(true); setError(null);
-    try { await fn(); setLegacyChoice(false); data.reload(); } catch (e) {
-      if ((e as { code?: string }).code === 'LEGACY_ACCOUNT_CHOICE') setLegacyChoice(true);
-      else setError(errorText(e));
+    try { await fn(); setLegacyChoice(null); data.reload(); } catch (e) {
+      const choice = e as { code?: string; playerId?: string; accountLabel?: string } | null;
+      if (choice?.code === 'LEGACY_ACCOUNT_CHOICE' && choice.playerId && choice.accountLabel) {
+        setLegacyChoice({ playerId: choice.playerId, label: choice.accountLabel, changed: !!legacyChoice && legacyChoice.playerId !== choice.playerId });
+      } else {
+        setLegacyChoice(null);
+        setError(errorText(e));
+      }
     } finally { setBusy(false); }
   };
   if (data.loading && !data.data) return <main className="start-failure"><Loading what="Opening your account" /></main>;
@@ -59,9 +64,10 @@ export function AccountBoundary({ children }: { children: ReactNode }) {
       {!connected && <p className="small muted">Connect to the internet to sign in.</p>}
       <ErrorNote error={error ?? data.error} />
       {legacyChoice ? <Card title="Keep the games on this phone?">
+        <p role="status">{legacyChoice.changed ? 'Account changed. Choose again for ' : 'Selected account · '}<strong>{legacyChoice.label}</strong></p>
         <p>There are games here from before sign-in. Use them now or keep a copy for this account in Settings → Backup.</p>
-        <div className="choice-list"><button type="button" className="btn" disabled={busy || !online} onClick={() => void act(() => account.signIn({ adoptLocalData: true }))}>Keep this phone’s games</button>
-          <button type="button" className="btn" disabled={busy || !online} onClick={() => void act(() => account.signIn({ adoptLocalData: false }))}>Use this account’s saved games</button></div>
+        <div className="choice-list"><button type="button" className="btn" disabled={busy || !online} onClick={() => void act(() => account.signIn({ expectedPlayerId: legacyChoice.playerId, adoptLocalData: true }))}>Keep this phone’s games</button>
+          <button type="button" className="btn" disabled={busy || !online} onClick={() => void act(() => account.signIn({ expectedPlayerId: legacyChoice.playerId, adoptLocalData: false }))}>Use this account’s saved games</button></div>
       </Card> : <button type="button" className="btn btn-primary" disabled={busy || !online} onClick={() => void act(() => account.signIn())}>{busy ? 'Signing in…' : 'Sign in with Google'}</button>}
       {data.error && <button type="button" className="btn" onClick={data.reload}>Try again</button>}
     </Screen>

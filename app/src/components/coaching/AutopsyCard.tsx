@@ -15,6 +15,13 @@ export function AutopsyCard({ output, san, ply, startingFen, moveId, onReport, h
   const tier = fs.error_tier;
   const moveLabel = san ?? fs.played_move_san;
   const moveNo = ply ? `${moveLabelAtPly(startingFen ?? STANDARD_START_FEN, ply)} ` : '';
+  if (fs.is_near_equal) return (
+    <article className="autopsy judgment" aria-label={`Explanation for ${moveNo}${moveLabel}`}>
+      <p>{r.layer1_tactical_refutation}</p>
+      <p>{r.layer2_positional_cause}</p>
+      {onReport && <ReportExplanation templateIds={r.template_ids} moveId={moveId} onReport={onReport} />}
+    </article>
+  );
   return (
     <article className={`autopsy tier-${tier.toLowerCase()}`} aria-label={`Explanation for ${moveNo}${moveLabel}`}>
       {!hideHeader && <header className="autopsy-head">
@@ -22,9 +29,6 @@ export function AutopsyCard({ output, san, ply, startingFen, moveId, onReport, h
         <strong>{moveNo}{moveLabel}</strong>
         <span className="muted small">Winning chances fell {fs.win_prob_drop.toFixed(0)} percentage points</span>
       </header>}
-      {fs.is_near_equal && (
-        <p className="judgment">Judgment call: <strong>{fs.played_move_san}</strong> and <strong>{fs.best_move_san}</strong> are almost equally good here.</p>
-      )}
       <ol className="layers">
         <li><span className="layer-name">What it allows</span> {r.layer1_tactical_refutation}</li>
         <li><span className="layer-name">Why it's wrong</span> {r.layer2_positional_cause}</li>

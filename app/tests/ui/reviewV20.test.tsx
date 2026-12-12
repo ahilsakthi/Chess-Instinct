@@ -1,4 +1,5 @@
 import { fireEvent, screen, waitFor } from '@testing-library/react';
+import { render } from '../../src/domain/coachTemplates';
 import { ReviewScreen } from '../../src/screens/Review/ReviewScreen';
 import { AnalysisScreen } from '../../src/screens/Review/AnalysisScreen';
 import { applyUci } from '../../src/ui/chess';
@@ -51,6 +52,23 @@ test('ignores an older analysis poll after the player stops the reviewed game', 
     await act(async () => { pending.resolve(running); });
     expect(screen.getByText(/analysis stopped/i)).toBeTruthy();
   } finally { vi.useRealTimers(); }
+});
+
+test('a close choice shows both moves without a mistake, critical move or practice link', async () => {
+  const services = createDemoServices();
+  const rv = await services.gameService.getReview('sample-1');
+  const first = rv.moves[0]!;
+  const factSheet = { ...rv.autopsies[0]!.output.factSheet, win_prob_drop: 1, error_tier: 'BEST' as const,
+    played_move_san: 'e4', best_move_san: 'e4', alternative_moves_san: ['d4'], is_near_equal: true };
+  rv.moves = [{ ...first, san: 'e4', tier: 'BEST', winProbDrop: 1 }, { ...rv.moves[1]!, tier: 'GOOD', isNearEqual: true, winProbDrop: 2 }];
+  rv.game = { ...rv.game, playerColor: first.side, result: first.side === 'WHITE' ? '0-1' : '1-0' };
+  rv.autopsies = [{ moveId: first.id, san: 'e4', ply: first.ply, output: { factSheet, rendered: render(factSheet) } }];
+  services.gameService.getReview = async () => rv;
+  useNav.setState({ params: { gameId: rv.game.id } });
+  renderUi(<ReviewScreen />, { services });
+  expect(await screen.findByText(/judgment call.*d4/i)).toBeTruthy();
+  expect(screen.getByText(/e4 was the engine/i)).toBeTruthy();
+  expect(screen.queryByText(/Biggest mistake|Practise your mistakes|Key moments|Why it's wrong/i)).toBeNull();
 });
 
 test('the three largest recorded mistake swings open their position on the review board', async () => {

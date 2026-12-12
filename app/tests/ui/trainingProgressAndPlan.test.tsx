@@ -83,3 +83,39 @@ test('shows the other saved totals when opening progress cannot load and retries
   fireEvent.click(details.getByRole('button', { name: 'Retry training progress' }));
   expect(await details.findByText('7 lines saved · 3 reviews due across your sets')).toBeTruthy();
 });
+
+test('saving a tournament refreshes both schedule cards after a failed first load', async () => {
+  const services = createDemoServices();
+  vi.spyOn(services.plans, 'today').mockRejectedValueOnce(new Error('first load failed'))
+    .mockResolvedValue({ date: '2026-12-02', restDay: true, focus: 'Rest', steps: [] });
+  vi.spyOn(services.plans, 'week').mockResolvedValueOnce({ days: [], weights: {} })
+    .mockResolvedValue({ days: [{ date: '2026-12-02', label: 'Wed', focus: 'Rest', minutes: 0, done: false }], weights: {} });
+  renderUi(<PlanScreen />, { services });
+  await screen.findByText('first load failed');
+  fireEvent.change(screen.getByLabelText('Event'), { target: { value: 'Open' } });
+  fireEvent.change(screen.getByLabelText('Date'), { target: { value: '2026-12-03' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Set' }));
+  await screen.findByText('Rest day. Light review only.');
+  await screen.findByText('Wed');
+  expect(screen.queryByText('first load failed')).toBeNull();
+});
+
+test('a failed tournament refresh hides old actions until a successful retry', async () => {
+  const services = createDemoServices();
+  vi.spyOn(services.plans, 'today').mockResolvedValueOnce({
+    date: '2026-12-02', restDay: false, focus: 'Openings',
+    steps: [{ kind: 'FOCUS', title: 'Old focus', target: 'openings', minutes: 10, done: false }],
+  }).mockRejectedValueOnce(new Error('refresh failed'))
+    .mockResolvedValue({ date: '2026-12-02', restDay: true, focus: 'Rest', steps: [] });
+  renderUi(<PlanScreen />, { services });
+  await screen.findByText('Old focus');
+  fireEvent.change(screen.getByLabelText('Event'), { target: { value: 'Open' } });
+  fireEvent.change(screen.getByLabelText('Date'), { target: { value: '2026-12-03' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Set' }));
+  await screen.findByText('refresh failed');
+  expect(screen.queryByText('Old focus')).toBeNull();
+  expect(screen.queryByText('Mark done')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Retry session' }));
+  await screen.findByText('Rest day. Light review only.');
+  expect(screen.queryByText('refresh failed')).toBeNull();
+});

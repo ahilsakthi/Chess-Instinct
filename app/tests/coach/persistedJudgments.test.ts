@@ -1,5 +1,7 @@
 import { AutopsiesRepo } from '../../src/data/repositories/autopsiesRepo';
 import { MovesRepo } from '../../src/data/repositories/movesRepo';
+import { due, submit } from '../../src/domain/journal';
+import { PracticeService } from '../../src/domain/practice';
 import { applyUci } from '../../src/domain/featureExtractor';
 import { importPgn } from '../../src/lichess/gamesSync';
 import { AnalysisPipeline } from '../../src/services/analysisPipeline';
@@ -49,7 +51,7 @@ async function analyseGame(fen: string, play: string, analysis: AnalysisProvider
   expect(result.outcome).toBe('DONE');
   const [move] = await new MovesRepo(db).listByGame(gameId);
   const autopsy = await new AutopsiesRepo(db).getByMoveId(move!.id);
-  return { result, move, autopsy };
+  return { result, move, autopsy, db, gameId, time, ids, journal };
 }
 
 it('persists a proven loss as a blunder with an autopsy and journal entry despite a small score drop', async () => {
@@ -72,9 +74,67 @@ it('persists the losing mate from the committed position over the earlier close 
 it.each([19, 20])('labels a close alternative only at the agreed comparison depth, second line depth %s', async (depth) => {
   const analysis = scripted((fen) => fen === START
     ? [score('e2e4', 30), score('d2d4', 29, 2, depth)] : [score('d7d5', -29)]);
-  const { move, autopsy } = await analyseGame(START, '1. d4', analysis);
+  const { result, move, autopsy } = await analyseGame(START, '1. d4', analysis);
   expect(move).toMatchObject({ mistakeTier: 'BEST', isNearEqual: depth === 20 });
-  expect(autopsy).toBeNull();
+  expect(result.journalItems).toBe(0);
+  if (depth === 19) expect(autopsy).toBeNull();
+  else {
+    expect(autopsy?.factSheet).toMatchObject({ is_near_equal: true, best_move_san: 'e4', alternative_moves_san: ['d4'] });
+    expect(autopsy?.rendered.layer2_positional_cause).toContain('judgment call');
+  }
+});
+
+it.each([true, false])('replaces stale explanations when retrying a game, attempted %s', async (attempted) => {
+  const close = scripted((fen) => fen === START
+    ? [score('e2e4', 30), score('d2d4', 29, 2)] : [score('d7d5', -29)]);
+  const losing = scripted((fen) => fen === START
+    ? [score('e2e4', 30), score('d2d4', -600, 2)] : [score('d7d5', 600)]);
+  const { db, gameId, ids, time, journal, move, result } = await analyseGame(START, '1. d4', losing);
+  expect(result.journalItems).toBe(1);
+  const practice = new PracticeService({ db, ids, time });
+  time.advance(86400000 * 2);
+  const [original] = await due(db, time);
+  if (attempted) await submit(db, ids, time, original!.id, ['e2e4']);
+  time.advance(86400000 * 7);
+  const rerun = async (analysis: AnalysisProvider) => {
+    await db.run("UPDATE games SET analysis_status='PENDING' WHERE id=?", [gameId]);
+    const coach = new CoachService({ analysis, db, ids });
+    const report = await new AnalysisPipeline({ db, analysis, coach, journal, budget: () => ({ depth: 20 }), time, ids }).analyseGame(gameId);
+    expect(report.outcome).toBe('DONE');
+    return new AutopsiesRepo(db).getByMoveId(move!.id);
+  };
+  expect((await rerun(close))?.factSheet).toMatchObject({ is_near_equal: true, alternative_moves_san: ['d4'] });
+  expect(await db.all('SELECT id FROM mistake_journal')).toHaveLength(attempted ? 1 : 0);
+  expect(await due(db, time)).toHaveLength(0);
+  expect(await practice.mistakes()).toHaveLength(0);
+  if (attempted) await expect(submit(db, ids, time, original!.id, ['e2e4'])).rejects.toThrow();
+  const mistake = await rerun(scripted((fen) => fen === START
+    ? [score('g1f3', 30), score('d2d4', -600, 2)] : [score('d7d5', 600)]));
+  expect(await practice.mistakes()).toHaveLength(1);
+  if (attempted) {
+    expect(await due(db, time)).toMatchObject([{ id: original!.id, best_line_uci: '["g1f3"]', consecutive_clean_solves: 1 }]);
+    expect(await db.all('SELECT journal_id FROM journal_attempts')).toEqual([{ journal_id: original!.id }]);
+  }
+  expect(mistake?.factSheet).toMatchObject({ is_near_equal: false, error_tier: 'BLUNDER' });
+  expect(await db.all('SELECT autopsy_id FROM mistake_journal')).toEqual([{ autopsy_id: mistake!.id }]);
+});
+
+it('shows both moves without a live hold when the top choice was played', async () => {
+  const db = await freshDb();
+  const time = new FakeTime();
+  const engine = new FakeEngine(time);
+  engine.script = ['d7d5'];
+  const analysis = scripted((fen) => fen === START
+    ? [score('e2e4', 30), score('d2d4', 29, 2)] : [score('d7d5', -30)]);
+  const service = new GameService({ db, time, ids: seqIds('live-choice'), engine, drawRules: fakeDrawRules(), coach: new CoachService({ analysis }) });
+  const { game } = await service.createGame({ mode: 'COACHING', playerColor: 'WHITE',
+    startingFen: START, engineProfile: 'LADDER_CLUB_PLUS', timeControl: { initialSec: 60, incrementSec: 0 } });
+  const feedback = await service.commitMove({ gameId: game.gameId, uci: 'e2e4', clientMoveId: 'first' });
+  const retry = await service.commitMove({ gameId: game.gameId, uci: 'e2e4', clientMoveId: 'first' });
+  expect(retry).toMatchObject({ coachingHold: false, autopsy: { factSheet: { alternative_moves_san: ['d4'] } } });
+  expect(feedback).toMatchObject({ coachingHold: false, autopsy: { factSheet: {
+    is_near_equal: true, best_move_san: 'e4', alternative_moves_san: ['d4'],
+  } } });
 });
 
 it('pauses Coaching Mode for the proven blunder, persists its small score drop and resumes from the committed game', async () => {

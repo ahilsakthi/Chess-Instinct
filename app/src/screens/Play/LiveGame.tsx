@@ -74,6 +74,7 @@ export function LiveGame({ initial, onExit }: { initial: LiveGameView; onExit():
     const main = liveRoot.current?.closest('main');
     if (main) main.scrollTop = 0;
   }, [initial.id]);
+  const [judgment, setJudgment] = useState<string | null>(null);
   const [coaching, setCoaching] = useState<CoachingPause | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -140,7 +141,13 @@ export function LiveGame({ initial, onExit }: { initial: LiveGameView; onExit():
         if (!commit) throw new Error('Two-player play could not open. Try reopening the app.');
         const r = await commit({ gameId: game.id, uci, clientMoveId: newClientId(), clientTimeSpentMs: 0 });
         setGame(r.game);
-        if (r.coaching) setCoaching(r.coaching);
+        const note = r.coaching?.autopsy;
+        if (note?.factSheet.is_near_equal) {
+          setJudgment(`${note.rendered.layer1_tactical_refutation} ${note.rendered.layer2_positional_cause}`);
+        } else {
+          setJudgment(null);
+          if (r.coaching) setCoaching(r.coaching);
+        }
         // Endgame practice is a teaching drill: exact tablebase feedback after each move (FR-END-02). Never in tournament modes.
         if (r.game.mode === 'ENDGAME' && pieceCount(r.game.fen) <= 7) {
           void s.training.endgames.tortureFeedback(r.game.id).then(setTb, () => setTb(null));
@@ -207,6 +214,7 @@ export function LiveGame({ initial, onExit }: { initial: LiveGameView; onExit():
         onReport={(r) => s.coach.reportExplanation(r)} />
       {active && !coaching && !paused && (
         <div data-testid="turn-status">
+          {game.mode === 'COACHING' && judgment && !busy && <p className="small judgment" role="status">{judgment}</p>}
           <Guidance
             positionKey={`${game.id}:${boardFen}`}
             state={game.localPlayerGame ? `${turn === 'WHITE' ? 'White' : 'Black'} to move.` : !teaching || game.casual ? (busy || turnOf(boardFen) !== game.playerColor ? 'Opponent to move.' : 'Your turn.') : game.mode === 'ENDGAME' ? endgameGoal(boardFen, game.playerColor) : stateLine({

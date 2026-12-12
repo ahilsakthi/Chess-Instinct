@@ -158,7 +158,7 @@ interface CommitResultBase {
 export interface TournamentCommitResult extends CommitResultBase { mode: Exclude<GameMode, 'COACHING' | 'ENDGAME'> | null; }
 export interface CoachingCommitResult extends CommitResultBase {
   mode: 'COACHING';
-  /** Present only when ΔW ≥ 7 % and the move is not a near-equal judgment call. */
+  /** Only flagged moves pause play. Judgment calls are informational. */
   autopsy: AutopsyOutput | null;
   coachingHold: boolean;
 }
@@ -911,7 +911,7 @@ export class GameService {
             winProbDrop: fs.win_prob_drop, mistakeTier: fs.error_tier ?? null, isNearEqual: !!fs.is_near_equal,
             bestMoveSan: fs.best_move_san ?? null, phase: fs.phase ?? null,
           });
-          if (flagged && !(await autopsies.getByMoveId(playerMove.id)))
+          if ((flagged || (mode === 'COACHING' && fs.is_near_equal && fs.alternative_moves_san.length > 0)) && !(await autopsies.getByMoveId(playerMove.id)))
             await autopsies.insert(this.ids.newId(), playerMove.id, autopsy as AutopsyOutput, this.time.nowIso());
         });
       }

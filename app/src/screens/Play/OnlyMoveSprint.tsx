@@ -48,6 +48,7 @@ export function OnlyMoveSprint({ onDone, durationMs = SPRINT_MS, decisionLimit, 
   const [tally, setTally] = useState({ attempted: 0, correct: 0 });
   const halves = useRef([new Map<string, boolean>(), new Map<string, boolean>()] as const);
   const [lastReviewedMove, setLastReviewedMove] = useState<string | null>(null);
+  const [lastFeedback, setLastFeedback] = useState('');
   const [t0, setT0] = useState(() => Date.now());
   const capReached=limit!==undefined && tally.attempted>=limit;
   const stopped=expired || capReached;
@@ -76,6 +77,7 @@ export function OnlyMoveSprint({ onDone, durationMs = SPRINT_MS, decisionLimit, 
             <p className="small muted">Only your first try per board counts in each half.</p>
           </> : <p className="small muted">Play the same board in both halves to compare your scores.</p>}
         {personal && lastReviewedMove && <p className="small">Last reviewed move: {lastReviewedMove}.</p>}
+        {pressure && lastFeedback && <p className="small">{lastFeedback}</p>}
         <button type="button" className="btn btn-primary" onClick={onDone}>Done</button>
       </Card>
     );
@@ -113,6 +115,8 @@ export function OnlyMoveSprint({ onDone, durationMs = SPRINT_MS, decisionLimit, 
           progress.current={attempted:progress.current.attempted+1,correct:progress.current.correct+(r.correct?1:0)};setTally(progress.current);
           const sol = r.solutionSan?.length ? r.solutionSan.join(' ') : r.expectedSan;
           if (personal) setLastReviewedMove(sol);
+          // The last answer replaces the board immediately, so keep its teaching point on the scorecard.
+          if (pressure) setLastFeedback(!personal && !r.correct ? `Answer: ${sol}. ${r.explanation}` : r.explanation);
           return { correct: r.correct, text: `${r.correct ? '' : `${personal ? 'Reviewed move' : 'Answer'}: ${sol}. `}${r.explanation}` };
         } finally {inFlight.current=false;}
       }}

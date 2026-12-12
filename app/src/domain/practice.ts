@@ -4,7 +4,7 @@ import { detectPhase, positionFromFen, uciLineToSan, uciToMove } from './feature
 import { playUci } from './drawRules';
 import openingContent from '../../../content/learn/openings.json';
 import endgameContent from '../../../content/endgames/curriculum.json';
-import { isCorrectJournalAnswer, journalReply, recordJournalMiss, submit as submitJournal, type JournalRow } from './journal';
+import { ACTIVE_JOURNAL_GRADE, isCorrectJournalAnswer, journalReply, recordJournalMiss, submit as submitJournal, type JournalRow } from './journal';
 import { recordFailedExercise } from './failedReplay';
 
 export type PracticeTheme = 'fork' | 'pin' | 'skewer' | 'mateIn1' | 'mateIn2' | 'backRankMate' | 'discoveredAttack';
@@ -138,7 +138,7 @@ export class PracticeService {
   private async definitions(db = this.d.db): Promise<PracticeDefinition[]> {
     const profile = await getProfile(db);
     const rows = await db.all<JournalRow & { game_id: string | null; san: string | null; player_reflection: string | null }>(
-      `SELECT j.*,m.game_id,m.san,m.player_reflection FROM mistake_journal j LEFT JOIN game_moves m ON m.id=j.source_game_move_id WHERE j.is_mastered=0`,
+      `SELECT j.*,m.game_id,m.san,m.player_reflection FROM mistake_journal j LEFT JOIN game_moves m ON m.id=j.source_game_move_id WHERE j.is_mastered=0 AND ${ACTIVE_JOURNAL_GRADE}`,
     );
     const mistakes = rows.map((j): PracticeDefinition => {
       const line = parseJson<string[]>(j.best_line_uci, []), first = line[0]!, pos = positionFromFen(j.fen), move = uciToMove(pos, first);

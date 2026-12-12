@@ -56,3 +56,25 @@ test('a signed-in phone without internet pauses its game and gates play until re
   fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
   expect(await screen.findByRole('navigation', { name: 'Main' })).toBeTruthy();
 });
+
+test('legacy prompt shows the new account and requires another choice before continuing', async () => {
+  const s = createDemoServices();
+  const signIn = vi.fn<() => Promise<void>>()
+    .mockRejectedValueOnce({ code: 'LEGACY_ACCOUNT_CHOICE', playerId: 'a', accountLabel: 'Player A' })
+    .mockRejectedValueOnce({ code: 'LEGACY_ACCOUNT_CHOICE', playerId: 'b', accountLabel: 'Player B' })
+    .mockRejectedValueOnce(new Error('cancelled'));
+  s.account = {
+    status: async () => ({ player: null, cloud: { phase: 'IDLE', pending: 0, savedAt: null, sheetUrl: null } }),
+    subscribe: () => () => undefined, signIn, signOut: async () => undefined,
+    sync: async () => undefined, resolveConflict: async () => undefined,
+  };
+  renderUi(<App services={s} />);
+  fireEvent.click(await screen.findByText('Sign in with Google'));
+  expect(await screen.findByText('Player A')).toBeTruthy();
+  fireEvent.click(screen.getByText('Keep this phone’s games'));
+  expect(await screen.findByText('Player B')).toBeTruthy();
+  expect(signIn).toHaveBeenLastCalledWith({ expectedPlayerId: 'a', adoptLocalData: true });
+  fireEvent.click(screen.getByText('Use this account’s saved games'));
+  expect(await screen.findByText('Sign in with Google')).toBeTruthy();
+  expect(signIn).toHaveBeenLastCalledWith({ expectedPlayerId: 'b', adoptLocalData: false });
+});

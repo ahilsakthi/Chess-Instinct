@@ -173,7 +173,7 @@ function GameReview({ gameId, onBack }: { gameId: string; onBack(): void }) {
                 <button type="button" className="link-btn" onClick={() => setFocus(m.id)}><strong>{moveLabelAtPly(rv.startingFen, m.ply)} {m.san}</strong></button>
                 <span className={wrong ? 'rv-verdict bad' : 'rv-verdict'}>{m.tier ? TIER_WORD[m.tier] : 'Not analysed yet'}</span>
               </div>
-              {m.reason && <p className="small">{m.reason}</p>}
+              {autopsy?.output.factSheet.is_near_equal ? <AutopsyCard output={autopsy.output} hideHeader moveId={m.id} ply={m.ply} startingFen={rv.startingFen} onReport={(rep) => s.coach.reportExplanation(rep)} /> : m.reason && <p className="small">{m.reason}</p>}
               {wrong && autopsy && (
                 <>
                   <p className="small rv-better">Better was <strong>{autopsy.output.factSheet.best_move_san}</strong>. Your winning chances fell {Math.round(autopsy.output.factSheet.win_prob_drop)} percentage points.</p>
@@ -211,7 +211,7 @@ const TIER_WORD: Record<string, string> = { BEST: 'Best move', GOOD: 'Good move'
 function WhatCostTheGame({ review }: { review: ReviewView }) {
   const won = review.game.result === '*' ? null : (review.game.result === '1-0') === (review.game.playerColor === 'WHITE');
   if (won !== false) return null;
-  const playerMoves = review.autopsies.filter((a) => review.moves.find((x) => x.id === a.moveId)?.side === review.game.playerColor);
+  const playerMoves = review.autopsies.filter((a) => !a.output.factSheet.is_near_equal && review.moves.find((x) => x.id === a.moveId)?.side === review.game.playerColor);
   const worstSide = review.game.playerColor;
   let worst: (typeof playerMoves)[number] | null = null;
   for (const a of playerMoves) if (!worst || a.output.factSheet.win_prob_drop > worst.output.factSheet.win_prob_drop) worst = a;

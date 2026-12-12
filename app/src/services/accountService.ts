@@ -14,7 +14,7 @@ const TECHNICAL_AUDIT_EVENTS = new Set(['BACKUP_GENERATED','BACKUP_EXPORTED', 'B
 
 export class LegacyAccountChoiceError extends Error {
   readonly code = 'LEGACY_ACCOUNT_CHOICE';
-  constructor() { super('This phone already has games. Keep them with this Google account?'); this.name = 'LegacyAccountChoiceError'; }
+  constructor(readonly playerId: string, readonly accountLabel: string) { super('This phone already has games. Keep them with this Google account?'); this.name = 'LegacyAccountChoiceError'; }
 }
 export class ActiveAccountGameError extends Error {
   readonly code = 'ACTIVE_GAME_IN_PROGRESS';
@@ -178,7 +178,7 @@ export class AccountService {
     return false;
   }
   private async noActiveGame(): Promise<void> { if (await this.deps.db.get("SELECT id FROM games WHERE status = 'ACTIVE'")) throw new ActiveAccountGameError(); }
-  async signIn(options: { adoptLocalData?: boolean } = {}): Promise<GooglePlayer> {
+  async signIn(options: { adoptLocalData?: boolean; expectedPlayerId?: string } = {}): Promise<GooglePlayer> {
     return this.serial(async () => {
       // A signed-out owner must be able to sign back into the same account to resume its saved live game.
       if ((await this.owner())?.signedIn) await this.noActiveGame();
@@ -199,7 +199,15 @@ export class AccountService {
       const owner = await this.owner();
       if (!owner || owner.subject !== identity.subject) {
         // Cold-start recovery may finish a known switch, but never silently adopt pre-account data.
-        const account = await this.bind(identity, {}); this.notify(account); return account;
+        try {
+          const account = await this.bind(identity, {}); this.notify(account); return account;
+        } catch (error) {
+          if (!(error instanceof LegacyAccountChoiceError)) throw error;
+          // Native sign-in can persist before the consent dialog mounts. Reopen the picker on startup.
+          await this.deps.auth.signOut();
+          this.notify(null);
+          return null;
+        }
       }
       await this.saveIdentity(identity, owner.playerId);
       await this.deps.db.run('UPDATE cloud_session SET signed_in = 1 WHERE id = 1');
@@ -225,11 +233,14 @@ export class AccountService {
   private async stash(snapshot: CloudSnapshot, db = this.deps.db): Promise<void> {
     await db.run('INSERT INTO cloud_snapshots(player_id,payload) VALUES(?,?) ON CONFLICT(player_id) DO UPDATE SET payload=excluded.payload', [snapshot.playerId, JSON.stringify(snapshot)]);
   }
-  private async bind(identity: GoogleAccount, options: { adoptLocalData?: boolean }): Promise<GooglePlayer> {
+  private async bind(identity: GoogleAccount, options: { adoptLocalData?: boolean; expectedPlayerId?: string }): Promise<GooglePlayer> {
     const playerId = await stablePlayerId(identity.subject);
     const owner = await this.owner();
     const legacyProgress = !owner && await this.hasProgress();
-    if (legacyProgress && options.adoptLocalData === undefined) throw new LegacyAccountChoiceError();
+    // The native picker runs again after the prompt. Only the subject shown to the player can receive this choice.
+    if (legacyProgress && (typeof options.adoptLocalData !== 'boolean' || options.expectedPlayerId !== playerId)) {
+      throw new LegacyAccountChoiceError(playerId, identity.email || identity.name || 'Selected Google account');
+    }
     if (owner && owner.playerId !== playerId || !owner && !options.adoptLocalData) await this.noActiveGame();
     let switchingFence: { ownerId: string | null; snapshotPlayerId: string; hash: string; legacy?: CloudSnapshot } | undefined;
     if (owner && owner.playerId !== playerId) {

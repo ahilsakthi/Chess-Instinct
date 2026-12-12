@@ -1,4 +1,5 @@
 // Daily session (FR-PLAN-02), weekly plan (FR-PLAN-01), Tournament Countdown (FR-PLAN-03 / FR-TOUR-04).
+import type { TodayPlan, WeekPlan } from '../../ui/services';
 import { useState } from 'react';
 import { errorText, useAsync } from '../../ui/hooks';
 import { useServices } from '../../ui/ServicesContext';
@@ -11,15 +12,18 @@ const PHASE_TEXT = { BUILD: 'Building: normal training volume.', SHARPEN: 'Sharp
 export function PlanScreen() {
   const s = useServices();
   const go = useNav((n) => n.go);
-  const today = useAsync(() => s.plans.today(), []);
-  const week = useAsync(() => s.plans.week(), []);
+  const today = useAsync<TodayPlan | undefined>(() => s.plans.today(), []);
+  const week = useAsync<WeekPlan | undefined>(() => s.plans.week(), []);
   const tour = useAsync(() => s.plans.tournament(), []);
   const [name, setName] = useState('');
   const [date, setDate] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [stepError,setStepError] = useState<string | null>(null);
   const [savingStep,setSavingStep] = useState(false);
-  const steps = today.data?.steps ?? [];
+  const [savingEvent, setSavingEvent] = useState(false);
+  // useAsync retains previous data after a failed refresh. Never credit an old task by kind.
+  const session = savingEvent || today.loading || today.error ? undefined : today.data;
+  const steps = session?.steps ?? [];
   const doneCount = steps.filter((x) => x.done).length;
 
   return (
@@ -34,42 +38,58 @@ export function PlanScreen() {
         <form className="tour-form" onSubmit={async (e) => {
           e.preventDefault();
           if (!name || !date) { setError('Enter the event name and date.'); return; }
-          try { tour.setData(await s.plans.setTournament(name, date)); setError(null); } catch (err) { setError(errorText(err)); }
+          setSavingEvent(true);
+          try {
+            tour.setData(await s.plans.setTournament(name, date));
+            setError(null);
+            setStepError(null);
+          } catch (err) { setError(errorText(err)); }
+          finally {
+            // Saving may fail after the new plan has already been persisted.
+            today.setData(undefined);
+            week.setData(undefined);
+            setSavingEvent(false);
+            today.reload();
+            week.reload();
+          }
         }}>
           <label className="field">Event<input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. State Open" /></label>
           <div className="tour-date">
             <label className="field">Date<input type="date" value={date} onChange={(e) => setDate(e.target.value)} /></label>
-            <button type="submit" className="btn">{tour.data ? 'Change' : 'Set'}</button>
+            <button type="submit" disabled={savingEvent || savingStep || tour.loading || today.loading || week.loading} className="btn">{tour.data ? 'Change' : 'Set'}</button>
           </div>
         </form>
         <ErrorNote error={error} />
       </Card>
       <Card title="Today's session">
-        {today.loading && <Loading />}
+        {(savingEvent || today.loading) && <Loading />}
         <ErrorNote error={today.error} />
+        {today.error && !savingEvent && !today.loading && <button type="button" className="btn" onClick={today.reload}>Retry session</button>}
         <ErrorNote error={stepError} />
-        {today.data?.restDay && <p>Rest day. Light review only.</p>}
+        {session?.restDay && <p>Rest day. Light review only.</p>}
         {/* The same sentence Today shows, from the same source, so the two screens cannot disagree. */}
         {steps.length > 0 && (
           <p className="small muted">{doneCount >= steps.length ? 'Today’s training is done' : `${doneCount} of ${steps.length} done today`}</p>
         )}
         <ol className="steps">
-          {today.data?.steps.map((st) => (
+          {steps.map((st) => (
             <li key={st.kind} className={st.done ? 'done' : ''}>
               <button type="button" className="list-item" onClick={() => go(st.target, planStepParams(st, 'plan'))}>
                 <span>{st.done ? '✓ ' : ''}<strong>{st.title.replace(/ \(SRS\)/, '')}</strong></span><span className="small muted">{st.minutes} min</span>
               </button>
               {/* "Mark done" is the action. A button that said just "Done" read as a status and contradicted Today. */}
-              {!st.done && <button type="button" className="btn btn-small" disabled={savingStep} onClick={() => {
+              {!st.done && <button type="button" className="btn btn-small" disabled={savingStep || savingEvent || today.loading} onClick={() => {
                 setStepError(null); setSavingStep(true);
-                void s.plans.completeStep(st.kind).then(today.setData,(e: unknown) => setStepError(errorText(e))).finally(() => setSavingStep(false));
+                void s.plans.completeStep(st.kind).then((data) => { today.setData(data); week.reload(); },(e: unknown) => setStepError(errorText(e))).finally(() => setSavingStep(false));
               }}>Mark done</button>}
             </li>
           ))}
         </ol>
       </Card>
       <Card title="This week">
-        {week.data && (
+        <ErrorNote error={week.error} />
+        {week.error && !savingEvent && !week.loading && <button type="button" className="btn" onClick={week.reload}>Retry week</button>}
+        {!savingEvent && !week.loading && !week.error && week.data && (
           <>
             <div className="week">
               {week.data.days.map((d) => (

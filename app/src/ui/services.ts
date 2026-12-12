@@ -89,6 +89,7 @@ export interface ReviewMove extends MoveView {
   fenAfter: string;
   tier?: MistakeTier;
   winProbDrop?: number;
+  isNearEqual?: boolean;
   bestMoveSan?: string;
   reason?: string;
   reflection?: string;
@@ -636,7 +637,7 @@ export interface AppServices {
   isDemo?: boolean;
   account?: {
     status(): Promise<{ player: GooglePlayer | null; cloud: GoogleCloudStatus; online?: boolean }>;
-    signIn(opts?: { adoptLocalData?: boolean }): Promise<void>;
+    signIn(opts?: { adoptLocalData?: boolean; expectedPlayerId?: string }): Promise<void>;
     signOut(): Promise<void>;
     sync(): Promise<void>;
     resolveConflict(choice: 'LOCAL' | 'CLOUD'): Promise<void>;
