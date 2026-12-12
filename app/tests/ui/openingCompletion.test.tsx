@@ -33,7 +33,8 @@ test('F173 starts a real persisted prep line, auto-plays the opponent lead and h
   fireEvent.click(screen.getByRole('button',{ name: 'Build prep' }));
   fireEvent.click(await screen.findByRole('button',{ name: 'Start prep drills' }));
   await screen.findByText('These moves come from the saved opponent games.');
-  expect(r.last().fen).toBe(playUci(START_FEN,'e2e4'));
+  // The prompt renders before the board adapter has necessarily mounted.
+  await waitFor(() => expect(r.last()?.fen).toBe(playUci(START_FEN,'e2e4')));
   await act(async () => { r.last().movable!.events!.after!('e7','e5',{} as never); });
   expect(await screen.findByText('That follows the saved prep line.')).toBeTruthy();
   fireEvent.click(screen.getByRole('button',{ name: 'Next prep item' }));
