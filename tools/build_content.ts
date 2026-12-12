@@ -20,11 +20,13 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { playLine, positionFromFen, sideToMove } from './lib/chess.ts';
 import { KIND_TO_CONTENT_TYPE, loadContent, type ContentItemDoc, type VerifiablePosition } from './lib/content.ts';
+import { compileModelCheckpoints } from './lib/modelReplay.ts';
 import type { ItemReport, VerifyReport } from './verify_content.ts';
 import type { TbResultsFile } from './verify_endgames.ts';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 export const SIGN_OFF = 'CLAUDE+ENGINE_VERIFIED';
+const sourceApproved = (doc: ContentItemDoc): boolean => doc.needs_source_check !== true || typeof doc.source_checked_by === 'string';
 
 /** Thrown by buildContent in strict mode; `violations` lists every reason the release gate refused. */
 export class StrictBuildError extends Error {
@@ -103,6 +105,11 @@ export function buildContent(o: { contentDir: string; reportPath: string; tableb
   };
   const included = new Set<string>();
   const violations: string[] = [];
+  const modelEligible = new Set(items.filter(({ doc, hash }) => {
+    const checked = byId.get(doc.id);
+    return checked?.hash === hash && checked.status === 'PASS' && sourceApproved(doc);
+  }).map(({ doc }) => doc.id));
+  const models = compileModelCheckpoints(o.contentDir, items.map(({ doc }) => doc), modelEligible);
   for (const it of items) {
     const doc = it.doc as ContentItemDoc;
     const r = byId.get(doc.id);
@@ -119,9 +126,10 @@ export function buildContent(o: { contentDir: string; reportPath: string; tableb
     const body: Record<string, unknown> = {
       kind, ...rest,
       positions: positions.map((p) => enrichPosition(p, r, tbMatch)),
+      ...(models.has(id) ? { model_checkpoint: models.get(id) } : {}),
       verification: { status: r!.status, signed_off_by: SIGN_OFF, depth: report.depth_requested, engine: report.engine, verified_at: report.generated_at, warnings: r!.warnings },
     };
-    const rightsOk = doc.needs_source_check !== true || typeof doc.source_checked_by === 'string';
+    const rightsOk = sourceApproved(doc);
     out.content_items.push({
       id, content_type: KIND_TO_CONTENT_TYPE[kind], title, body, source, license, provenance_notes: provenance_notes ?? null,
       rights_reviewed: rightsOk ? 1 : 0, quality_signed_off_by: SIGN_OFF, published: rightsOk ? 1 : 0,

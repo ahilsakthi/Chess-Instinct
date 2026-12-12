@@ -48,6 +48,8 @@ export interface PuzzlePin { dump_date: string | null; source_url: string | null
 
 export interface PuzzlePackOptions {
   input: string;
+  /** Executable and prefix arguments for a local zstd installation or portable adapter. No shell expansion. */
+  zstdCommand?: { file: string; args?: string[] };
   /** SQLite output path; omit (or empty) to skip the SQLite pack. */
   out?: string;
   /** Directory for puzzles.ndjson.gz + puzzles.manifest.json; omit to skip the bundled pack. */
@@ -105,7 +107,7 @@ export function puzzleDdl(migrationSql: string): string {
 }
 
 /** Raw input stream plus a running SHA-256 / byte count of the bytes as provided (before any decompression). */
-async function openInput(input: string): Promise<{ stream: Readable; digest: () => { sha256: string; bytes: number } }> {
+async function openInput(input: string, zstdCommand = { file: 'zstd', args: [] as string[] }): Promise<{ stream: Readable; digest: () => { sha256: string; bytes: number } }> {
   const isZst = /\.zst(\?|$)/.test(input);
   const isUrl = /^https?:\/\//.test(input);
   // Local file: hash the WHOLE file in its own pass (exact, independent of how far the decompressor reads) and, for .zst,
@@ -122,10 +124,11 @@ async function openInput(input: string): Promise<{ stream: Readable; digest: () 
     const sha = hash.digest('hex');
     let stream: Readable;
     if (isZst) {
-      const probe = spawnSync('zstd', ['--version'], { stdio: 'ignore' });
+      const probe = spawnSync(zstdCommand.file, [...(zstdCommand.args ?? []), '--version'], { stdio: 'ignore' });
       if (probe.status === 0) {
-        const child = spawn('zstd', ['-dc', input], { stdio: ['ignore', 'pipe', 'inherit'] });
+        const child = spawn(zstdCommand.file, [...(zstdCommand.args ?? []), '-dc', input], { stdio: ['ignore', 'pipe', 'inherit'] });
         stream = child.stdout;
+        child.on('error', (error) => stream.destroy(error));
         child.on('close', (code) => { if (code !== 0) stream.destroy(new Error(`zstd exited with code ${code}`)); });
       } else {
         const z = zlib as unknown as { createZstdDecompress?: () => NodeJS.ReadWriteStream };
@@ -212,7 +215,7 @@ export async function buildPuzzlePack(o: PuzzlePackOptions): Promise<PuzzlePackR
   const seen = new Set<string>();
   const cand = new Map<string, PackPuzzle[]>(); // bucket → candidates (bounded path)
   const candCap = bounded ? Math.ceil(quota * 1.1) + 5 : 0; // headroom for rows that fail validation
-  const input = await openInput(o.input);
+  const input = await openInput(o.input, o.zstdCommand ? { file: o.zstdCommand.file, args: o.zstdCommand.args ?? [] } : undefined);
   const rl = createInterface({ input: input.stream, crlfDelay: Infinity });
   let header: string[] | null = null;
   let col: Record<string, number> = {};

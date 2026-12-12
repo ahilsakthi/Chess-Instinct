@@ -10,14 +10,16 @@ import { TIME_PRESETS } from './timeControls';
  * The opponent for the next standard game. Auto (the default, `manualElo === null`) is strong for the player's rating and
  * adapts from their recent results; a rating the player picked plays at exactly that strength.
  */
-export function useAdaptiveOpponent(manualElo: number | null = null): { opponent: AdaptiveOpponent | null; rating: number; auto: AdaptiveOpponent | null } {
+export function useAdaptiveOpponent(manualElo: number | null = null): { opponent: AdaptiveOpponent | null; rating: number; auto: AdaptiveOpponent | null; error: string | null; reload(): void } {
   const s = useServices();
   const cal = useAsync(() => s.training.calibration.status(), []);
   const games = useAsync(() => s.gameService.listGames(400), []);
   const rating = cal.data?.rating ?? 1608;
-  if (!cal.data || !games.data) return { opponent: null, rating, auto: null };
+  const error = cal.error ?? games.error;
+  const reload = () => { cal.reload(); games.reload(); };
+  if (!cal.data || !games.data || error) return { opponent: null, rating, auto: null, error, reload };
   const auto = opponentFor(rating, offsetFromOutcomes(outcomesFromGames(games.data)));
-  return { opponent: manualElo === null ? auto : opponentForTarget(rating, manualElo), rating, auto };
+  return { opponent: manualElo === null ? auto : opponentForTarget(rating, manualElo), rating, auto, error, reload };
 }
 
 export interface GameOptionsState {
@@ -58,7 +60,7 @@ export function GameOptions({ o, classicalOnly = false, startOpen = false }: { o
       <div className="options-body">
         <p className="options-label">Time</p>
         <div className="chip-row" role="radiogroup" aria-label="Time control">
-          {TIME_PRESETS.map((p, i) => {
+          {TIME_PRESETS.map((p, i) => ({ p, i })).sort((a, b) => a.p.initialSec - b.p.initialSec).map(({ p, i }) => {
             const on = !o.useCustom && idx === i;
             const disabled = classicalOnly && !p.classical;
             return (

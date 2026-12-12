@@ -62,7 +62,7 @@ describe('IronChessboard REVIEW', () => {
     renderUi(<IronChessboard mode="REVIEW" fen={START_FEN} orientation="BLACK" gameStatus="COMPLETED" review={review} onAnalyse={analyse} />);
     expect(screen.getByText(`Move ${review.moves.length} of ${review.moves.length}`)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'First move' }));
-    expect(screen.getByText(`Move 0 of ${review.moves.length}`)).toBeTruthy();
+    expect(screen.getByText('Starting position')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Next move' }));
     expect(screen.getByText(`Move 1 of ${review.moves.length}`)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: /show engine lines/i }));

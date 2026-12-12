@@ -2,7 +2,7 @@
 // Off-device it is a harmless no-op so the same orchestration code runs in tests and Playwright.
 import { AnalysisService, hasNativePlugin, type NotificationPermission, type PluginListenerHandle } from './plugins';
 
-export interface JobProgress { title?: string; text?: string; progress?: number; total?: number }
+export interface JobProgress { title?: string; text?: string; progress?: number; total?: number; jobId?: string }
 
 export interface BackgroundJobNotifier {
   readonly native: boolean;
@@ -11,14 +11,14 @@ export interface BackgroundJobNotifier {
   update(p: JobProgress): Promise<void>;
   stop(): Promise<void>;
   /** Player tapped "Cancel" on the notification. */
-  onCancelRequested(fn: () => void): () => void;
+  onCancelRequested(fn: (jobId?: string) => void): () => void;
   /** Android 15+ ended the service after its dataSync time allowance; resume the job on next app open. */
   onTimeout(fn: () => void): () => void;
   /** Android 13+: asks once for POST_NOTIFICATIONS (progress notification visibility). */
   ensureNotificationPermission(): Promise<NotificationPermission>;
 }
 
-function listen(event: 'cancelRequested' | 'timeout', fn: () => void): () => void {
+function listen(event: 'cancelRequested' | 'timeout', fn: (payload: {jobId?: string}) => void): () => void {
   let h: PluginListenerHandle | null = null;
   let stopped = false;
   void AnalysisService.addListener(event, fn).then((x) => { if (stopped) void x.remove(); else h = x; });
@@ -48,7 +48,9 @@ export function createBackgroundJobNotifier(): BackgroundJobNotifier {
       try { await AnalysisService.update(p); } catch { running = false; }
     },
     async stop() { running = false; await AnalysisService.stop(); },
-    onCancelRequested: (fn) => listen('cancelRequested', fn),
+    onCancelRequested: (fn) => listen('cancelRequested', (payload) => {
+      if (typeof payload?.jobId === 'string' && payload.jobId.length > 0) fn(payload.jobId);
+    }),
     onTimeout: (fn) => listen('timeout', () => { running = false; fn(); }),
     async ensureNotificationPermission() {
       const cur = (await AnalysisService.checkNotificationPermission()).notifications;

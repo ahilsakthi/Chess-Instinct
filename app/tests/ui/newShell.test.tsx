@@ -98,7 +98,7 @@ describe('Play', () => {
     const main = screen.getByRole('main');
     await waitFor(() => expect((within(main).getByRole('button', { name: 'Play' }) as HTMLButtonElement).disabled).toBe(false));
     expect(main.querySelectorAll('.btn-primary')).toHaveLength(1);
-    expect(main.querySelector('details.options')?.hasAttribute('open')).toBe(true);
+    expect(main.querySelector('details.options')?.hasAttribute('open')).toBe(false);
     expect(screen.queryByRole('radio', { name: /master|club\+|sparring|hard/i })).toBeNull();
     expect(main.textContent).toMatch(/opponent strength: about \d+/i);
   });
@@ -114,7 +114,7 @@ describe('Play', () => {
     await waitFor(() => expect(create).toHaveBeenCalled());
     const o = create.mock.calls[0]![0];
     expect(o.mode).toBe('SPARRING');
-    expect(o.engineProfile).toBe('LADDER_CLUB_PLUS');
+    expect(o.engineProfile).toBe('LADDER_SPARRING_HUMANLIKE');
     expect(o.engineStrengthCap).toBeGreaterThan(1608);
   });
 
@@ -148,7 +148,7 @@ describe('every earlier feature is still reachable', () => {
     await path(ui, [['Train', /^Openings/]]);
     for (const t of ['My openings', 'Practice', 'After games', 'New ideas', 'Opponent prep']) expect(await screen.findByRole('tab', { name: t })).toBeTruthy();
     await ui.tab('Train'); await ui.tap(/^Middlegames/);
-    for (const t of ['Key skills', 'Without a board', 'Master games', 'Only move', 'Pawn structures', 'Unusual games', 'Weekly test']) expect(await screen.findByRole('tab', { name: t })).toBeTruthy();
+    for (const t of ['Key skills', 'Without a board', 'Model games', 'Only move', 'Pawn structures', 'Unusual games', 'Weekly test']) expect(await screen.findByRole('tab', { name: t })).toBeTruthy();
     await ui.tab('Train'); await ui.tap(/^Puzzles/);
     for (const t of ['Solve', 'Warm-up', 'Repeat rounds', 'My mistakes', 'Missed puzzles']) expect(await screen.findByRole('tab', { name: t })).toBeTruthy();
     await ui.tab('Train'); await ui.tap(/^Endgames/);
@@ -175,15 +175,15 @@ describe('every earlier feature is still reachable', () => {
     expect(await screen.findByRole('heading', { level: 1, name: 'Level check' })).toBeTruthy();
   });
 
-  it('Progress > gear > Settings: Lichess sign-in, backup, delete-all; About & licences below it', async () => {
+  it('Progress > gear > Settings: Lichess sign-in, backup, delete-all and About', async () => {
     const ui = boot();
     await ui.tab('Progress');
     await ui.tap('Settings');
     expect(await screen.findByRole('button', { name: /sign in with lichess/i })).toBeTruthy();
-    expect(screen.queryByRole('button', { name: /export backup/i })).toBeNull(); // manual backup removed in 1.0.9: updates keep data
-    expect(screen.queryByRole('button', { name: /restore from file/i })).toBeNull();
+    expect(screen.getByRole('button', { name: /export backup/i })).toBeTruthy(); // manual backup removed in 1.0.9: updates keep data
+    expect(screen.getByRole('button', { name: /restore from file/i })).toBeTruthy();
     expect(screen.getByRole('button', { name: /delete all data/i })).toBeTruthy();
-    await ui.tap(/licences and source code/i);
+    await ui.tap(/about chess boy/i);
     expect(await screen.findByRole('heading', { level: 1, name: 'About' })).toBeTruthy();
     await ui.tap('Settings'); // back link
     expect(await screen.findByRole('heading', { level: 1, name: 'Settings' })).toBeTruthy();
@@ -296,7 +296,7 @@ describe('no instruction wording anywhere', () => {
     render(<App services={{ ...createDemoServices(), appUpdate: svc }} />);
     const dlg = await screen.findByRole('alertdialog');
     fireEvent.click(within(dlg).getByRole('button', { name: 'Update now' }));
-    await within(dlg).findByText(/Install/);
+    await within(dlg).findByText('Install', { selector: 'strong', exact: true });
     expect(dlg.textContent).toMatch(/Tap Install in the Android window\./);
     expect(stripAllowed(dlg.textContent ?? '')).not.toMatch(INSTRUCTION);
     cleanup();

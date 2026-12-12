@@ -11,6 +11,7 @@ import type { LichessQueue } from './queue';
 export { LICHESS_TOKEN_KEY } from './common';
 /** SecretStore key holding the in-progress PKCE verifier + state (survives the app being killed while the browser is open). */
 export const LICHESS_OAUTH_PENDING_KEY = 'lichess_oauth_pending';
+const LICHESS_EXPIRY_KEY = 'lichess_token_expiry';
 
 export const AUTHORIZE_URL = `${LICHESS_HOST}/oauth`;
 export const TOKEN_URL = `${LICHESS_HOST}/api/token`;
@@ -78,11 +79,34 @@ export function buildAuthorizeUrl(p: { clientId: string; redirectUri: string; co
 }
 
 // ------------------------------------------------------------------ client
-interface Pending { state: string; verifier: string; scopes: string[]; }
+interface Pending { state: string; verifier: string; scopes: string[]; createdAt?: number; }
+const PENDING_TTL_MS = 5 * 60_000;
 
 export class LichessOAuth {
   private readonly time: TimeSource;
   private readonly random: (n: number) => Uint8Array;
+  private generation = 0;
+  private mutationQueue: Promise<unknown> = Promise.resolve();
+  private mutate<T>(work: () => Promise<T>): Promise<T> { const run = this.mutationQueue.then(work, work); this.mutationQueue = run.catch(() => undefined); return run; }
+  private async pending(): Promise<Pending | null> {
+    const raw = await this.deps.secrets.get(LICHESS_OAUTH_PENDING_KEY);
+    try {
+      const pending = raw ? JSON.parse(raw) as Pending : null;
+      if (!pending || typeof pending.state !== 'string' || typeof pending.verifier !== 'string' || !Array.isArray(pending.scopes)) return null;
+      if (pending.createdAt !== undefined && (!Number.isFinite(pending.createdAt) || this.time.nowMs() - pending.createdAt > PENDING_TTL_MS || pending.createdAt > this.time.nowMs())) return null;
+      return pending;
+    } catch { return null; }
+  }
+  async matchesPendingCallback(callbackUrl: string): Promise<boolean> {
+    try {
+      const callback = new URL(callbackUrl), expected = new URL(this.deps.config.redirectUri);
+      return callback.protocol === expected.protocol && callback.host === expected.host && callback.pathname === expected.pathname
+        && !!callback.searchParams.get('state') && callback.searchParams.get('state') === (await this.pending())?.state;
+    } catch { return false; }
+  }
+  async resumeSignIn(callbackUrl: string): Promise<LinkedAccount | null> {
+    return await this.matchesPendingCallback(callbackUrl) ? this.completeSignIn(callbackUrl) : null;
+  }
 
   constructor(private readonly deps: LichessOAuthDeps) {
     this.time = deps.time ?? systemTime;
@@ -91,10 +115,11 @@ export class LichessOAuth {
 
   /** Step 1: returns the URL to open in the system browser (Custom Tab). */
   async beginSignIn(): Promise<{ url: string; state: string }> {
+    this.generation++;
     const verifier = generateCodeVerifier(this.random);
     const state = base64UrlEncode(this.random(16));
     const scopes = scopesFor(!!this.deps.config.botBridge);
-    const pending: Pending = { state, verifier, scopes };
+    const pending: Pending = { state, verifier, scopes, createdAt: this.time.nowMs() };
     await this.deps.secrets.set(LICHESS_OAUTH_PENDING_KEY, JSON.stringify(pending));
     const url = buildAuthorizeUrl({
       clientId: this.deps.config.clientId, redirectUri: this.deps.config.redirectUri,
@@ -105,12 +130,12 @@ export class LichessOAuth {
 
   /** Step 2: called with the redirect URL Android hands back. Verifies state, exchanges code, links the account. */
   async completeSignIn(callbackUrl: string): Promise<LinkedAccount> {
+    const attempt = this.generation;
     const params = new URL(callbackUrl).searchParams;
-    const raw = await this.deps.secrets.get(LICHESS_OAUTH_PENDING_KEY);
-    const pending: Pending | null = raw ? (JSON.parse(raw) as Pending) : null;
+    const pending = await this.pending();
     const state = params.get('state');
-    if (!pending || !state || state !== pending.state) {
-      await this.deps.secrets.remove(LICHESS_OAUTH_PENDING_KEY);
+    if (!pending || !state || state !== pending.state || !(await this.matchesPendingCallback(callbackUrl))) {
+      // A replayed launch URL must never cancel the valid newer attempt.
       throw new OAuthStateError();
     }
     await this.deps.secrets.remove(LICHESS_OAUTH_PENDING_KEY);
@@ -130,45 +155,63 @@ export class LichessOAuth {
     if (res.status !== 200) throw new LichessHttpError(res.status, safePath(TOKEN_URL));
     const tok = JSON.parse(res.body) as { access_token?: string; expires_in?: number };
     if (!tok.access_token) throw new LichessError('Lichess did not return a token');
-    await this.deps.secrets.set(LICHESS_TOKEN_KEY, tok.access_token);
 
     const acc = await this.deps.queue.send(
       { method: 'GET', url: ACCOUNT_URL, headers: { ...bearer(tok.access_token), Accept: 'application/json' } },
       { priority: 'INTERACTIVE' },
     );
     if (acc.status !== 200) {
-      await this.deps.secrets.remove(LICHESS_TOKEN_KEY);
       throw new LichessHttpError(acc.status, safePath(ACCOUNT_URL));
     }
     const account = JSON.parse(acc.body) as { username?: string; id?: string };
     const username = account.username ?? account.id;
-    if (!username) throw new LichessError('Lichess account has no username');
+    if (!username || !/^[A-Za-z0-9_-]{2,30}$/.test(username)) throw new LichessError('Lichess account has no valid username');
     const expiresAt = typeof tok.expires_in === 'number' ? isoPlusMs(this.time.nowMs(), tok.expires_in * 1000) : null;
 
-    // Re-linking the same user keeps last_game_sync_ms; a different user starts fresh.
-    const prev = await this.deps.db.get<{ lichess_username: string }>('SELECT lichess_username FROM lichess_link WHERE id = 1');
-    if (prev && prev.lichess_username.toLowerCase() === username.toLowerCase()) {
-      await this.deps.db.run(
-        'UPDATE lichess_link SET lichess_username = ?, scopes = ?, token_expires_at = ?, linked_at = ? WHERE id = 1',
-        [username, JSON.stringify(pending.scopes), expiresAt, this.time.nowIso()],
-      );
-    } else {
-      await this.deps.db.run('DELETE FROM lichess_link WHERE id = 1');
-      await this.deps.db.run(
-        'INSERT INTO lichess_link (id, lichess_username, scopes, token_expires_at, last_game_sync_ms, linked_at) VALUES (1, ?, ?, ?, 0, ?)',
-        [username, JSON.stringify(pending.scopes), expiresAt, this.time.nowIso()],
-      );
-    }
+    await this.mutate(async () => {
+      if (attempt !== this.generation) throw new OAuthStateError();
+      const previousToken = await this.deps.secrets.get(LICHESS_TOKEN_KEY);
+      const previousExpiry = await this.deps.secrets.get(LICHESS_EXPIRY_KEY);
+      let changedSecret = false;
+      try {
+        await this.deps.db.transaction(async (db) => {
+          if (attempt !== this.generation) throw new OAuthStateError();
+          // Re-linking the same user keeps its cursor. Account metadata and the secret update either succeed together,
+          // or the database rolls back and the prior secret is restored as compensation.
+          const prev = await db.get<{ lichess_username: string }>('SELECT lichess_username FROM lichess_link WHERE id=1');
+          if (prev?.lichess_username.toLowerCase() === username.toLowerCase()) {
+            await db.run('UPDATE lichess_link SET lichess_username=?,scopes=?,token_expires_at=?,linked_at=? WHERE id=1', [username, JSON.stringify(pending.scopes), expiresAt, this.time.nowIso()]);
+          } else {
+            await db.run('DELETE FROM lichess_link WHERE id=1');
+            await db.run('INSERT INTO lichess_link(id,lichess_username,scopes,token_expires_at,last_game_sync_ms,linked_at) VALUES(1,?,?,?,0,?)', [username, JSON.stringify(pending.scopes), expiresAt, this.time.nowIso()]);
+          }
+          changedSecret = true;
+          await this.deps.secrets.remove(LICHESS_EXPIRY_KEY); // native reads fail closed during credential replacement
+          await this.deps.secrets.set(LICHESS_TOKEN_KEY, tok.access_token!);
+          await this.deps.secrets.set(LICHESS_EXPIRY_KEY, expiresAt ? String(Date.parse(expiresAt)) : 'NO_EXPIRY');
+        });
+      } catch (error) {
+        if (changedSecret) {
+          if (previousToken) await this.deps.secrets.set(LICHESS_TOKEN_KEY, previousToken); else await this.deps.secrets.remove(LICHESS_TOKEN_KEY);
+          if (previousExpiry) await this.deps.secrets.set(LICHESS_EXPIRY_KEY, previousExpiry); else await this.deps.secrets.remove(LICHESS_EXPIRY_KEY);
+        }
+        throw error;
+      }
+    });
     return { username, scopes: pending.scopes, tokenExpiresAt: expiresAt };
   }
 
   /** Current token, or null when not signed in or expired. */
   async getToken(): Promise<string | null> {
+    return this.mutate(async () => {
     const token = await this.deps.secrets.get(LICHESS_TOKEN_KEY);
     if (!token) return null;
     const link = await this.deps.db.get<{ token_expires_at: string | null }>('SELECT token_expires_at FROM lichess_link WHERE id = 1');
-    if (link?.token_expires_at && Date.parse(link.token_expires_at) <= this.time.nowMs()) return null;
+    if (!link || link.token_expires_at && (!Number.isFinite(Date.parse(link.token_expires_at)) || Date.parse(link.token_expires_at) <= this.time.nowMs())) { await this.deps.secrets.remove(LICHESS_EXPIRY_KEY); return null; }
+    // Upgrade existing installations before native streaming/background work is enabled.
+    await this.deps.secrets.set(LICHESS_EXPIRY_KEY, link.token_expires_at ? String(Date.parse(link.token_expires_at)) : 'NO_EXPIRY');
     return token;
+    });
   }
 
   async getLinkedAccount(): Promise<LinkedAccount | null> {
@@ -183,6 +226,9 @@ export class LichessOAuth {
    * always erase the secret and the lichess_link row, even when offline.
    */
   async signOut(): Promise<{ revoked: boolean }> {
+    this.generation++;
+    const pendingAtSignOut = await this.deps.secrets.get(LICHESS_OAUTH_PENDING_KEY);
+    return this.mutate(async () => {
     const token = await this.deps.secrets.get(LICHESS_TOKEN_KEY);
     let revoked = false;
     if (token) {
@@ -190,9 +236,11 @@ export class LichessOAuth {
         { method: 'DELETE', url: TOKEN_URL, headers: bearer(token) }, { priority: 'INTERACTIVE', timeoutMs: 10_000 });
       revoked = !!res && res.status >= 200 && res.status < 300;
     }
+    await this.deps.secrets.remove(LICHESS_EXPIRY_KEY);
     await this.deps.secrets.remove(LICHESS_TOKEN_KEY);
-    await this.deps.secrets.remove(LICHESS_OAUTH_PENDING_KEY);
+    if (await this.deps.secrets.get(LICHESS_OAUTH_PENDING_KEY) === pendingAtSignOut) await this.deps.secrets.remove(LICHESS_OAUTH_PENDING_KEY);
     await this.deps.db.run('DELETE FROM lichess_link WHERE id = 1');
     return { revoked };
+    });
   }
 }

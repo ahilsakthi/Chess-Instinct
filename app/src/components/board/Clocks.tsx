@@ -1,4 +1,6 @@
 import type { ClockState, Color } from '../../shared/types';
+import { useEffect,useRef } from 'react';
+import { playChessFeedback } from './moveSound';
 import { useNow } from '../../ui/hooks';
 import type { GameStatus } from '../../ui/services';
 import { displayOpponent } from '../common/names';
@@ -21,11 +23,20 @@ export function displayedMs(clock: ClockState, side: Color, turn: Color, now: nu
 }
 
 /** Both clocks; "frozen" when runningSince is null during an active game (D-17). */
-export function Clocks({ clock, turn, playerColor, status, opponentName }: {
-  clock: ClockState; turn: Color; playerColor: Color; status: GameStatus; opponentName?: string;
+export function Clocks({ clock, turn, playerColor, status, opponentName, playerName = 'You',notifyBoth=false,gameId }: {
+  clock: ClockState; turn: Color; playerColor: Color; status: GameStatus; opponentName?: string; playerName?: string; notifyBoth?: boolean; gameId?: string;
 }) {
   const running = status === 'ACTIVE' && !!clock.runningSince;
   const now = useNow(running);
+  const warned=useRef(new Set<Color>());
+  useEffect(()=>{warned.current.clear();},[gameId]);
+  useEffect(()=>{
+    // Match the existing30-second visual warning, once per side/game; increments cannot nag repeatedly.
+    const ms=displayedMs(clock,turn,turn,now,status);
+    if (running && (notifyBoth || turn===playerColor) && ms>0 && ms<=30_000 && document.visibilityState!=='hidden' && !warned.current.has(turn)) {
+      warned.current.add(turn);playChessFeedback('low-clock');
+    }
+  },[clock,turn,playerColor,status,now,running,notifyBoth]);
   const frozen = status === 'ACTIVE' && !clock.runningSince;
   const opp: Color = playerColor === 'WHITE' ? 'BLACK' : 'WHITE';
   const face = (side: Color, label: string) => {
@@ -42,7 +53,7 @@ export function Clocks({ clock, turn, playerColor, status, opponentName }: {
     <div className="clocks">
       {face(opp, displayOpponent(opponentName))}
       {frozen && <span className="clock-frozen" role="status" aria-label="Clocks frozen">❄ Frozen</span>}
-      {face(playerColor, 'You')}
+      {face(playerColor, playerName)}
     </div>
   );
 }

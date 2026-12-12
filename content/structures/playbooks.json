@@ -330,8 +330,8 @@
         ]
       },
       "good_trades": [
-        "For White: trading a pair of minor pieces makes Black's lack of space less important to Black but leaves d6 weaker.",
-        "For Black: trading White's dark-squared bishop removes pressure on d6."
+        "For White: keep useful pieces when they restrict Black. Trade only when it wins a target or leaves a clearly better ending.",
+        "For Black: consider exchanging a piece that attacks d6, but check which side benefits from the remaining pieces."
       ],
       "bad_trades": [
         "For Black: trading pieces without achieving a break leaves a passive, weak pawn on d6.",

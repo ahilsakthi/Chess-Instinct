@@ -22,6 +22,7 @@ interface NodeRow { id: string; repertoire_id: string; name: string; color: Colo
 
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.flatMap((x) => (typeof x === 'string' && x.trim() ? [x.trim()] : x && typeof x === 'object' && typeof (x as { text?: unknown }).text === 'string' ? [String((x as { text: string }).text).trim()] : [])) : []);
 const parse = (s: string): unknown => { try { return JSON.parse(s); } catch { return null; } };
+export const readSavedTrapAlerts = (value: string): string[] => strings(parse(value));
 
 /** Move number of a repertoire node: the fullmove counter of the position before the move; repertoires start from the standard position, so that is the fallback. */
 function moveNumberBeforeMove(fenBefore: string, ply: number): number {
@@ -39,7 +40,7 @@ export async function listTrapAlerts(db: Db, arsenalId?: string, nodeIds?: reado
   const out: TrapAlertRow[] = [];
   for (const n of rows) {
     if (nodeIds && !nodeIds.includes(n.id)) continue;
-    const own = strings(parse(n.trap_alerts));
+    const own = readSavedTrapAlerts(n.trap_alerts);
     const threats = strings((parse(n.concept_briefing) as { opponent_threats?: unknown } | null)?.opponent_threats);
     const alerts = own.length ? own : threats;
     if (alerts.length === 0) continue;

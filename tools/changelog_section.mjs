@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 // The "what's new" list for one release (BRD D-26). The in-app update screen shows only these bullets, so a release
 // without them would put a heading in front of the person installing it and nothing else.
 //

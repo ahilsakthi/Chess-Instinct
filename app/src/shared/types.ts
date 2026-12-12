@@ -6,6 +6,27 @@ export type Phase = 'OPENING' | 'MIDDLEGAME' | 'ENDGAME';
 export type MistakeTier = 'BEST' | 'GOOD' | 'INACCURACY' | 'MISTAKE' | 'BLUNDER';
 export type TimeFlag = 'NORMAL' | 'IMPULSIVE_BLITZ' | 'TIME_SINKHOLE';
 
+export interface ClockPressurePosition { id: string; playerColor: Color; fen: string; clockRemainingMs: number; }
+
+export interface WoodpeckerCycleSummary {
+  cycleId: string;
+  setId: string;
+  title: string;
+  cycle: number;
+  cycleDays: number;
+  startedAt: string;
+  completedAt: string;
+  final: boolean;
+  totalPuzzles: number;
+  attempted: number;
+  correct: number;
+  timedAttempts: number;
+  puzzleTimeMs: number | null;
+  elapsedMs: number | null;
+  /** True when the player started this round before the previous round's cooldown ended. */
+  cooldownOverridden: boolean;
+}
+
 /** BRD §5.1 game modes. */
 export type GameMode =
   | 'SPARRING' | 'COACHING' | 'TORTURE' | 'BRIDGE' | 'FATIGUE' | 'CALIBRATION'
@@ -42,7 +63,10 @@ export type EngineProfile =
 export type EngineImpl = 'STOCKFISH_NATIVE' | 'STOCKFISH_WASM' | 'LC0_MAIA' | 'LC0' | 'STOCKFISH_LIMITED' | 'LICHESS_CLOUD';
 
 // ---------------------------------------------------------------- engine I/O
+export interface EnginePositionHistory { startingFen: string; moves: string[] }
 export interface SearchLimits {
+  /** Actual committed moves before this position, for repetition and draw-claim awareness. */
+  history?: EnginePositionHistory;
   depth?: number;
   movetimeMs?: number;
   nodes?: number;
@@ -61,6 +85,8 @@ export interface PvLine {
 }
 
 export interface AnalysisResult {
+  /** Exact validated history identity; absent for a position-only/cloud result. */
+  historyKey?: string;
   fen: string;
   lines: PvLine[]; // sorted by multipv ascending (1 = best)
   depth: number;
@@ -162,3 +188,50 @@ export const TIME_CONTROL_STAGE_PRESETS: Readonly<Record<string, readonly TimeCo
  *  - [%eval] in exported PGN: White's perspective (Lichess convention), converted from the mover's view on export.
  */
 export const EVAL_CONVENTION = { moveEvalPerspective: 'MOVER', moveEvalUnit: 'CP', gameEval15Perspective: 'PLAYER', gameEval15Unit: 'PAWNS' } as const;
+
+// ---------------------------------------------------------------- Google account/cloud ports (BRD v17)
+export interface GoogleAccount {
+  /** Stable OpenID subject, never an email address. */
+  subject: string;
+  name: string;
+  email?: string;
+  photoUrl?: string;
+}
+export interface GooglePlayer extends GoogleAccount { playerId: string; }
+export type GoogleAuthorizedRequest = Omit<import('./platform').HttpRequest, 'method'> & {
+  method: import('./platform').HttpRequest['method'] | 'PATCH';
+};
+/** Native Google sign-in and authorized HTTP. Access/refresh tokens never cross into JS or SQLite. */
+export interface GoogleAuth {
+  signIn(): Promise<GoogleAccount>;
+  /** Cached identity after an earlier sign-in; must work offline. */
+  restore(): Promise<GoogleAccount | null>;
+  signOut(): Promise<void>;
+  request(request: GoogleAuthorizedRequest): Promise<import('./platform').HttpResponse>;
+  /** One privacy-safe breadcrumb from a previous native process failure; native stores it encrypted. */
+  consumeCrash?(): Promise<CloudErrorEvent | null>;
+}
+export type CloudRow = Record<string, unknown>;
+export interface CloudSnapshot {
+  format: 'chess-instinct-state/1';
+  playerId: string;
+  schemaVersion: number;
+  savedAt: string;
+  /** Deliberately visible in the JSON file, in addition to the complete table data. */
+  games: CloudRow[];
+  rating: number | null;
+  tables: Record<string, CloudRow[]>;
+}
+export interface CloudErrorEvent { id: string; time: string; build: string; screen: string; action: string; message: string; }
+export interface CloudConflict {
+  phone: { gameCount: number; savedAt: string };
+  cloud: { gameCount: number; savedAt: string };
+}
+export interface GoogleCloudStatus {
+  phase: 'SIGNED_OUT' | 'IDLE' | 'OFFLINE' | 'SYNCING' | 'PENDING' | 'CONFLICT' | 'ERROR';
+  pending: number;
+  savedAt: string | null;
+  sheetUrl: string | null;
+  message?: string;
+  conflict?: CloudConflict;
+}

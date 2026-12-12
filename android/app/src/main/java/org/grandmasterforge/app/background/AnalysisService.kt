@@ -10,6 +10,7 @@ import android.content.pm.ServiceInfo
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
+import android.net.Uri
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
@@ -34,8 +35,7 @@ class AnalysisService : Service() {
     private var text: String = ""
     private var progress: Int = 0
     private var total: Int = 0
-    private var cancelling = false
-    private var lastNotifyAt = 0L
+    private val notificationState = AnalysisNotificationState()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -53,22 +53,25 @@ class AnalysisService : Service() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                cancelling = true
+                val jobId = intent.getStringExtra(EXTRA_JOB_ID)
+                if (!notificationState.cancel(jobId)) return START_NOT_STICKY
                 val l = listener
                 if (l == null) {
                     stopNow()
                 } else {
                     notifyNow(force = true)
-                    l.onCancelRequested()
+                    l.onCancelRequested(jobId!!)
                 }
             }
-            else -> {
+            ACTION_START -> {
                 // ACTION_START (via startForegroundService): must call startForeground promptly.
-                intent?.getStringExtra(EXTRA_TITLE)?.let { title = it }
-                intent?.getStringExtra(EXTRA_TEXT)?.let { text = it }
-                progress = intent?.getIntExtra(EXTRA_PROGRESS, 0) ?: 0
-                total = intent?.getIntExtra(EXTRA_TOTAL, 0) ?: 0
-                cancelling = false
+                val jobId = intent.getStringExtra(EXTRA_JOB_ID)
+                if (jobId.isNullOrBlank()) {
+                    if (instance == null) stopSelf()
+                    return START_NOT_STICKY
+                }
+                resetOwner(jobId, intent.getStringExtra(EXTRA_TITLE), intent.getStringExtra(EXTRA_TEXT),
+                    intent.getIntExtra(EXTRA_PROGRESS, 0), intent.getIntExtra(EXTRA_TOTAL, 0))
                 ServiceCompat.startForeground(
                     this,
                     NOTIFICATION_ID,
@@ -78,14 +81,35 @@ class AnalysisService : Service() {
                 instance = this
                 acquireWakeLock()
             }
+            else -> if (instance == null) stopSelf()
         }
         // Not sticky: if the system kills us, JS restarts the job on the next app open.
         return START_NOT_STICKY
     }
 
-    /** Called by the plugin (any thread). Notification updates are throttled to ~2/s. */
-    fun update(newTitle: String?, newText: String?, newProgress: Int?, newTotal: Int?) {
+    /** Main thread only: keep the existing foreground service alive during job handover. */
+    fun handover(jobId: String, newTitle: String?, newText: String?, newProgress: Int, newTotal: Int): Boolean {
+        if (instance !== this) return false
+        resetOwner(jobId, newTitle, newText, newProgress, newTotal)
+        acquireWakeLock()
+        notifyNow(force = true)
+        return true
+    }
+
+    private fun resetOwner(jobId: String, newTitle: String?, newText: String?, newProgress: Int, newTotal: Int) {
         synchronized(this) {
+            notificationState.start(jobId)
+            title = newTitle ?: getString(R.string.analysis_default_title)
+            text = newText ?: ""
+            progress = newProgress
+            total = newTotal
+        }
+    }
+
+    /** Called by the plugin (any thread). Notification updates are throttled to ~2/s. */
+    fun update(jobId: String?, newTitle: String?, newText: String?, newProgress: Int?, newTotal: Int?) {
+        synchronized(this) {
+            if (!notificationState.matches(jobId)) return
             newTitle?.let { title = it }
             newText?.let { text = it }
             newProgress?.let { progress = it }
@@ -115,8 +139,7 @@ class AnalysisService : Service() {
 
     private fun notifyNow(force: Boolean) {
         val now = SystemClock.elapsedRealtime()
-        if (!force && now - lastNotifyAt < MIN_NOTIFY_INTERVAL_MS) return
-        lastNotifyAt = now
+        if (!notificationState.shouldNotify(now, force)) return
         val nm = NotificationManagerCompat.from(this)
         if (nm.areNotificationsEnabled()) {
             try {
@@ -135,13 +158,16 @@ class AnalysisService : Service() {
         )
         val cancel = PendingIntent.getService(
             this, 1,
-            Intent(this, AnalysisService::class.java).setAction(ACTION_CANCEL),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            Intent(this, AnalysisService::class.java).setAction(ACTION_CANCEL)
+                .setData(Uri.Builder().scheme("chess-boy-job").authority("analysis")
+                    .appendPath(notificationState.jobId ?: "").build())
+                .putExtra(EXTRA_JOB_ID, notificationState.jobId),
+            PendingIntent.FLAG_IMMUTABLE,
         )
         val b = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setContentTitle(title)
-            .setContentText(if (cancelling) getString(R.string.analysis_cancelling) else text)
+            .setContentText(if (notificationState.cancelling) getString(R.string.analysis_cancelling) else text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
@@ -149,7 +175,7 @@ class AnalysisService : Service() {
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(openApp)
             .setProgress(if (total > 0) total else 0, if (total > 0) progress.coerceIn(0, total) else 0, total <= 0)
-        if (!cancelling) b.addAction(0, getString(R.string.analysis_cancel), cancel)
+        if (!notificationState.cancelling) b.addAction(0, getString(R.string.analysis_cancel), cancel)
         b.build()
     }
 
@@ -170,7 +196,7 @@ class AnalysisService : Service() {
     }
 
     interface Listener {
-        fun onCancelRequested()
+        fun onCancelRequested(jobId: String)
         fun onTimeout()
     }
 
@@ -181,9 +207,9 @@ class AnalysisService : Service() {
         const val EXTRA_TEXT = "text"
         const val EXTRA_PROGRESS = "progress"
         const val EXTRA_TOTAL = "total"
+        const val EXTRA_JOB_ID = "jobId"
         const val CHANNEL_ID = "gmf_analysis"
         const val NOTIFICATION_ID = 4101
-        private const val MIN_NOTIFY_INTERVAL_MS = 500L
         private const val WAKE_LOCK_TIMEOUT_MS = 30 * 60 * 1000L
 
         @Volatile

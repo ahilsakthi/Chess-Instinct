@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import * as mod from '../../../tools/changelog_section.mjs';
 import { plainNotes, releaseFloorSdk } from '../../src/platform/appUpdate';
 
 const REPO = fileURLToPath(new URL('../../../', import.meta.url));
@@ -11,22 +12,17 @@ const SCRIPT = join(REPO, 'tools/changelog_section.mjs');
 const CHANGELOG = readFileSync(join(REPO, 'CHANGELOG.md'), 'utf8');
 const RELEASE_YML = readFileSync(join(REPO, '.github/workflows/release.yml'), 'utf8');
 
-interface Section {
-  MAX_BULLETS: number;
-  MAX_BULLET_CHARS: number;
-  findSection(markdown: string, tag: string): string[] | null;
-  countSections(markdown: string, tag: string): number;
-  problemsWith(tag: string, lines: string[] | null): string[];
-  bulletsOf(lines: string[]): string[];
-  composeBody(bullets: string[], floor: number | null): string;
-}
-let mod: Section;
-beforeAll(async () => { mod = (await import(/* @vite-ignore */ new URL('file://' + SCRIPT).href)) as Section; });
-
 const run = (...args: string[]) => spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8' });
 const tagsIn = (md: string) => [...md.matchAll(/^##\s+(v\d+\.\d+\.\d+)\s*$/gm)].map((m) => m[1]!);
 
 describe('the CLI release.yml runs', () => {
+  it('runs Android QA against the newest release in the changelog', () => {
+    const qa = readFileSync(join(REPO, '.github/workflows/qa-android.yml'), 'utf8');
+    const tag = qa.match(/^  QA_RELEASE_TAG: (v\d+\.\d+\.\d+)\s*$/m)?.[1];
+    expect(tag).toBeDefined();
+    expect(tag).toBe(tagsIn(CHANGELOG)[0]);
+  });
+
   it('prints the bullets for a tag that has a section', () => {
     const r = run('v1.0.16');
     expect(r.status).toBe(0);

@@ -21,12 +21,18 @@ import { MockHttp } from '../lichess/helpers';
 
 const SANS = ['e4', 'e5', 'Nf3', 'Nc6', 'Bb5', 'a6', 'Ba4', 'Nf6', 'O-O', 'Be7', 'Re1', 'b5', 'Bb3', 'd6', 'c3', 'O-O', 'h3', 'Nb8', 'd4', 'Nbd7',
   'Nbd2', 'Bb7', 'Bc2', 'Re8', 'Nf1', 'Bf8', 'Ng3', 'g6', 'Bg5', 'h6', 'Bd2', 'Bg7'];
-const pgn = () => {
+const SETUP_START_FEN = 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 7';
+const pgn = (fromSetup = false) => {
   const body = SANS.map((s, i) => {
+    if (fromSetup && i === 0) return '';
     const secs = 900 - Math.floor(i / 2) * 10;
-    return `${i % 2 === 0 ? `${i / 2 + 1}. ` : ''}${s} { [%clk 0:${String(Math.floor(secs / 60)).padStart(2, '0')}:${String(secs % 60).padStart(2, '0')}] }`;
-  }).join(' ');
-  return `[Event "Club"]\n[White "Me"]\n[Black "Opp"]\n[Result "1/2-1/2"]\n[TimeControl "900+10"]\n\n${body} 1/2-1/2`;
+    const fullMove = Math.floor(i / 2) + (fromSetup ? 7 : 1);
+    const prefix = i % 2 === 0 ? `${fullMove}. ` : '';
+    const clock = `0:${String(Math.floor(secs / 60)).padStart(2, '0')}:${String(secs % 60).padStart(2, '0')}`;
+    return `${fromSetup && i === 1 ? `${fullMove}... ` : prefix}${s} { [%clk ${clock}] }`;
+  }).filter(Boolean).join(' ');
+  const setupTags = fromSetup ? `\n[SetUp "1"]\n[FEN "${SETUP_START_FEN}"]` : '';
+  return `[Event "Club"]\n[White "Me"]\n[Black "Opp"]\n[Result "1/2-1/2"]\n[TimeControl "900+10"]${setupTags}\n\n${body} 1/2-1/2`;
 };
 
 describe('standard-start helpers', () => {
@@ -87,8 +93,8 @@ describe('KPIs exclude set-up starts (BO-02, BO-03, BO-06)', () => {
   it('only the standard-start game counts', async () => {
     const db = await freshDb();
     const at = '2026-11-20T00:00:00.000Z';
-    await insertGame(db, { id: 'std', completedAt: at, eval15: 0.2, clock15: 70, middlegameBlunders: 2 });
-    await insertGame(db, { id: 'setup', completedAt: at, eval15: -3, clock15: 10, middlegameBlunders: 9 });
+    await insertGame(db, { id: 'std', source: 'OTB_PGN_UPLOAD', completedAt: at, eval15: 0.2, clock15: 70, middlegameBlunders: 2 });
+    await insertGame(db, { id: 'setup', source: 'OTB_PGN_UPLOAD', completedAt: at, eval15: -3, clock15: 10, middlegameBlunders: 9 });
     await db.run("UPDATE games SET starting_fen = '8/8/8/4k3/8/8/8/4K2Q w - - 0 1' WHERE id = 'setup'");
     for (const g of ['std', 'setup']) await db.run("INSERT INTO game_moves (id, game_id, ply, side, fen_before, fen_after, uci, san, time_flag) VALUES (?, ?, 1, 'WHITE', 'x', 'y', 'e2e4', 'e4', 'IMPULSIVE_BLITZ')", [`m-${g}`, g]);
     const k = Object.fromEntries((await computeKpis(db, { fromIso: '2026-11-01T00:00:00Z', toIso: '2026-12-01T00:00:00Z' })).map((x) => [x.kpiId, x]));
@@ -119,13 +125,14 @@ describe('pipeline writes move-15 numbers only from the standard start; PGN expo
     expect(ga.evalAtMove15).not.toBeNull();
     expect(ga.clockReservePctMove15).not.toBeNull();
 
-    // the same game, but its recorded start is a set-up position (a different side to move)
+    // Replay the same continuation from a legal black-to-move position at move seven.
     const db2 = await freshDb();
     await db2.run("INSERT INTO player_profile (id, display_name, reported_lichess_rapid) VALUES (1, 'Me', 1608)");
-    const b = (await importPgn(db2, pgn(), { playerName: 'Me' })).gameIds[0]!;
-    await db2.run("UPDATE games SET starting_fen = ? WHERE id = ?", ['rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 7', b]);
-    expect((await build(db2).analyseGame(b)).outcome).toBe('DONE');
+    const b = (await importPgn(db2, pgn(true), { playerName: 'Me' })).gameIds[0]!;
+    const setupReport = await build(db2).analyseGame(b);
+    expect(setupReport.outcome, setupReport.error).toBe('DONE');
     const gb = (await new GamesRepo(db2).getById(b))!;
+    expect(gb.startingFen).toBe(SETUP_START_FEN);
     expect(gb.evalAtMove15).toBeNull();
     expect(gb.clockReservePctMove15).toBeNull();
   }, 120000);
@@ -152,8 +159,8 @@ describe('War Room: radar and stamina buckets use standard-start games only', ()
     try {
       const db = await freshDb();
       const at = '2026-11-20T00:00:00.000Z';
-      await insertGame(db, { id: 'std', completedAt: at, eval15: 0.5, clock15: 70 });
-      await insertGame(db, { id: 'setup', completedAt: at, eval15: -4, clock15: 70 });
+      await insertGame(db, { id: 'std', source: 'OTB_PGN_UPLOAD', completedAt: at, eval15: 0.5, clock15: 70 });
+      await insertGame(db, { id: 'setup', source: 'OTB_PGN_UPLOAD', completedAt: at, eval15: -4, clock15: 70 });
       await db.run("UPDATE games SET starting_fen = '8/8/8/4k3/8/8/8/4K2Q w - - 0 1', eco_code = 'B01' WHERE id = 'setup'");
       await db.run("UPDATE games SET eco_code = 'C50' WHERE id = 'std'");
       await db.run("UPDATE games SET started_at = '2026-11-20T00:00:00.000Z'");

@@ -46,6 +46,24 @@ describe('LichessQueue (FR-LICH-06)', () => {
     expect(http.calls.map((c) => c.url.replace('https://lichess.org/', ''))).toEqual(['first', 'interactive', 'bg1', 'bg2']);
   });
 
+  test('checks challenge eligibility after a request waits for its slot', async () => {
+    const { http, queue } = setup();
+    const first = deferred<HttpResponse>();
+    http.on('https://lichess.org/first', () => first.promise);
+    http.on('https://lichess.org/', json(200, {}));
+    const waiting = queue.send({ method: 'GET', url: 'https://lichess.org/first' });
+    let updateRequired = false;
+    const challenge = queue.send({ method: 'POST', url: 'https://lichess.org/api/challenge/example' }, {
+      priority: 'INTERACTIVE', beforeDispatch: () => { if (updateRequired) throw new Error('Update required'); },
+    });
+    const cancelled = expect(challenge).rejects.toThrow('Update required');
+    updateRequired = true;
+    first.resolve(json(200, {}));
+    await Promise.all([waiting, cancelled]);
+    expect(http.calls.map((c) => c.method)).toEqual(['GET']);
+    expect(await queue.send({ method: 'GET', url: 'https://lichess.org/after' })).toMatchObject({ status: 200 });
+  });
+
   test('HTTP 429 pauses the whole queue for at least 60 s, then backs off exponentially', async () => {
     const { clock, http, queue } = setup();
     let limited = 2;

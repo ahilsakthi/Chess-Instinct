@@ -18,11 +18,12 @@ import { makeSquare, makeUci, parseUci, squareFile, squareFromCoords, squareRank
 import { isNormal, type Move } from 'chessops/types';
 import { parseComment, parsePgn, startingPosition, type Game, type Node as PgnNode, type PgnNodeData } from 'chessops/pgn';
 import { createEmptyCard, fsrs, Rating, State, type Card } from 'ts-fsrs';
+import { positionKey as canonicalPositionKey } from './drawRules';
 import type { Db, IdSource, TimeSource } from '../shared/platform';
 import type { AnalysisProvider, ExplorerPort, ExplorerResult } from '../shared/ports';
 import type { Color } from '../shared/types';
 import {
-  ARSENAL_TYPES, addDays, parseJson, readSettings, currentRating,
+  ARSENAL_TYPES, addDays, audit, endOfLocalDay, localDate, nextLocalDay, parseJson, readSettings, currentRating,
   type ArsenalType, type Rng,
 } from './calibration';
 
@@ -118,6 +119,7 @@ export interface RepertoireRow {
 export interface RepertoireNodeRow {
   id: string; repertoire_id: string; parent_id: string | null; fen_before: string; fen_after: string; uci: string; san: string;
   ply: number; eco_code: string | null; is_player_move: number; concept_briefing: string; notes: string | null;
+  trap_alerts: string;
   srs_ease: number; srs_stability: number | null; srs_interval_days: number; srs_repetitions: number; srs_lapses: number;
   srs_next_review_at: string; last_reviewed_at: string | null;
 }
@@ -154,6 +156,23 @@ export async function getNode(db: Db, nodeId: string): Promise<RepertoireNodeRow
   return db.get<RepertoireNodeRow>('SELECT * FROM repertoire_nodes WHERE id = ?', [nodeId]);
 }
 
+/** Return the verified board at a completed line, including a known final opponent reply. */
+export async function bridgeTailForCard(db: Db, nodeId: string, selectedLeaves?: readonly string[]): Promise<string | undefined> {
+  const selected = selectedLeaves ? JSON.stringify(selectedLeaves) : null;
+  const tails = await db.all<{ fen_after: string }>(`
+    SELECT leaf.fen_after FROM repertoire_nodes card
+    JOIN repertoire_nodes leaf ON leaf.repertoire_id = card.repertoire_id
+      AND (leaf.id = card.id OR (leaf.parent_id = card.id AND leaf.is_player_move = 0))
+    WHERE card.id = ? AND card.is_player_move = 1
+      AND NOT EXISTS (SELECT 1 FROM repertoire_nodes continuation WHERE continuation.parent_id = leaf.id)
+      AND ((? IS NOT NULL AND leaf.id IN (SELECT value FROM json_each(?)))
+        OR (? IS NULL AND (SELECT COUNT(*) FROM repertoire_nodes reply WHERE reply.parent_id = card.id) <= 1))
+    LIMIT 2`, [nodeId, selected, selected, selected]);
+  if (tails.length !== 1) return undefined;
+  const fen = tails[0]!.fen_after;
+  return positionFromFen(fen).isEnd() ? undefined : fen;
+}
+
 /** Inserts one node (or returns the existing one with the same parent+move). */
 export async function upsertNode(db: Db, ids: IdSource, time: TimeSource, input: {
   repertoireId: string; parentId: string | null; fenBefore: string; uci: string; playerColor: Color; ecoCode?: string | null; notes?: string | null;
@@ -178,6 +197,29 @@ export async function upsertNode(db: Db, ids: IdSource, time: TimeSource, input:
   return { id, created: true };
 }
 
+/** A new move order is an alias of an already learned board. Copy its progress without adding recall evidence. */
+export async function inheritRepertoireProgress(db: Db, repertoireId: string, createdIds: ReadonlySet<string>): Promise<void> {
+  const nodes = await getRepertoireNodes(db, repertoireId);
+  const groups = new Map<string, RepertoireNodeRow[]>();
+  for (const node of nodes) {
+    if (!node.is_player_move) continue;
+    const key = canonicalPositionKey(node.fen_before);
+    const group = groups.get(key) ?? [];
+    group.push(node);
+    groups.set(key, group);
+  }
+  for (const group of groups.values()) {
+    const aliases = group.filter((node) => createdIds.has(node.id));
+    if (!aliases.length) continue;
+    const learned = group.filter((node) => node.last_reviewed_at !== null)
+      .sort((a, b) => b.last_reviewed_at!.localeCompare(a.last_reviewed_at!) || b.srs_repetitions - a.srs_repetitions)[0];
+    if (!learned) continue;
+    await db.run(`UPDATE repertoire_nodes SET srs_ease=?,srs_stability=?,srs_interval_days=?,srs_repetitions=?,srs_lapses=?,srs_next_review_at=?,last_reviewed_at=?
+      WHERE id IN(SELECT value FROM json_each(?))`, [learned.srs_ease, learned.srs_stability, learned.srs_interval_days, learned.srs_repetitions,
+      learned.srs_lapses, learned.srs_next_review_at, learned.last_reviewed_at, JSON.stringify(aliases.map((node) => node.id))]);
+  }
+}
+
 export interface ImportResult { games: number; nodesAdded: number; nodesExisting: number; skippedMoves: number; version: number }
 
 /**
@@ -191,7 +233,8 @@ export async function importRepertoirePgn(db: Db, ids: IdSource, time: TimeSourc
   const color = playerColor ?? rep.color;
   const games = parsePgnGames(pgn);
   const res: ImportResult = { games: games.length, nodesAdded: 0, nodesExisting: 0, skippedMoves: 0, version: rep.version };
-  await db.transaction(async () => {
+  const createdIds=new Set<string>();
+  await db.transaction(async (tx) => {
     for (const game of games) {
       const start = startingPosition(game.headers);
       if (start.isErr) { res.skippedMoves++; continue; }
@@ -203,8 +246,8 @@ export async function importRepertoirePgn(db: Db, ids: IdSource, time: TimeSourc
           if (!mv) { res.skippedMoves++; continue; }
           const uci = stdUci(p, mv);
           const notes = (child.data.comments ?? []).map((c) => parseComment(c).text.trim()).filter(Boolean).join(' ') || null;
-          const r = await upsertNode(db, ids, time, { repertoireId, parentId, fenBefore: fenOf(p), uci, playerColor: color, ecoCode: eco, notes });
-          if (r.created) res.nodesAdded++; else res.nodesExisting++;
+          const r = await upsertNode(tx, ids, time, { repertoireId, parentId, fenBefore: fenOf(p), uci, playerColor: color, ecoCode: eco, notes });
+          if (r.created) {res.nodesAdded++;createdIds.add(r.id);} else res.nodesExisting++;
           p.play(mv);
           await walk(child, p, r.id);
         }
@@ -212,7 +255,9 @@ export async function importRepertoirePgn(db: Db, ids: IdSource, time: TimeSourc
       await walk(game.moves, start.value, null);
     }
     if (res.nodesAdded > 0) {
-      await db.run('UPDATE repertoires SET version = version + 1, updated_at = ? WHERE id = ?', [time.nowIso(), repertoireId]);
+      // Scan once per import, rather than once for each inserted node in a large PGN.
+      await inheritRepertoireProgress(tx, repertoireId, createdIds);
+      await tx.run('UPDATE repertoires SET version = version + 1, updated_at = ? WHERE id = ?', [time.nowIso(), repertoireId]);
       res.version = rep.version + 1;
     }
   });
@@ -313,19 +358,32 @@ export async function reviewNode(db: Db, ids: IdSource, time: TimeSource, nodeId
   if (!node.is_player_move) throw new Error('Only player-move nodes are SRS cards');
   const pos = positionFromFen(node.fen_before);
   const played = playUci(pos, playedUci);
-  const siblings = await db.all<{ uci: string }>(
-    "SELECT uci FROM repertoire_nodes WHERE repertoire_id = ? AND COALESCE(parent_id, '') = COALESCE(?, '') AND is_player_move = 1",
-    [node.repertoire_id, node.parent_id]);
+  const peers = await db.all<RepertoireNodeRow>(
+    'SELECT * FROM repertoire_nodes WHERE repertoire_id = ? AND is_player_move = 1', [node.repertoire_id]);
+  const key = canonicalPositionKey(node.fen_before);
+  const siblings = peers.filter((p) => canonicalPositionKey(p.fen_before) === key);
+  const aliasIds = JSON.stringify(siblings.map((p) => p.id));
   const accepted = new Set([node.uci, ...siblings.map((s) => s.uci)]);
   const correct = !!played && accepted.has(played.uci);
   const now = time.nowIso();
+  // Learning an unseen move is instruction, not a failed memory test. Only later exposures enter recall telemetry.
+  if (node.srs_repetitions === 0 && node.last_reviewed_at == null) {
+    const due = nextLocalDay(now);
+    if (correct) await db.transaction(async (tx) => {
+      await tx.run('UPDATE repertoire_nodes SET last_reviewed_at = ?, srs_next_review_at = ? WHERE id IN(SELECT value FROM json_each(?))', [now, due, aliasIds]);
+      await audit(tx, ids, time, 'OPENING_LEARNED', { nodeId, date: localDate(now) });
+    });
+    return { nodeId, correct, firstTry: false, playedUci: played?.uci ?? playedUci, playedSan: played?.san ?? null,
+      expectedUci: node.uci, expectedSan: node.san, intervalBefore: node.srs_interval_days, intervalAfter: node.srs_interval_days,
+      nextReviewAt: correct ? due : node.srs_next_review_at, explanation: correct ? 'You have learned this move. We will check it again another day.' : briefingExplanation(node, played?.san ?? null) };
+  }
   const next = firstTry ? scheduleReview(node, correct, now) : { ...node, last_reviewed_at: now };
-  await db.transaction(async () => {
-    await db.run(
+  await db.transaction(async (tx) => {
+    await tx.run(
       `UPDATE repertoire_nodes SET srs_ease = ?, srs_stability = ?, srs_interval_days = ?, srs_repetitions = ?, srs_lapses = ?,
-         srs_next_review_at = ?, last_reviewed_at = ? WHERE id = ?`,
-      [next.srs_ease, next.srs_stability, next.srs_interval_days, next.srs_repetitions, next.srs_lapses, next.srs_next_review_at, next.last_reviewed_at, nodeId]);
-    await db.run(
+         srs_next_review_at = ?, last_reviewed_at = ? WHERE id IN(SELECT value FROM json_each(?))`,
+      [next.srs_ease, next.srs_stability, next.srs_interval_days, next.srs_repetitions, next.srs_lapses, next.srs_next_review_at, next.last_reviewed_at, aliasIds]);
+    await tx.run(
       `INSERT INTO srs_review_log (id, repertoire_node_id, reviewed_at, played_uci, is_correct, was_first_try, interval_before_days, interval_after_days, next_review_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [ids.newId(), nodeId, now, played?.uci ?? playedUci, correct ? 1 : 0, firstTry ? 1 : 0, node.srs_interval_days, next.srs_interval_days, next.srs_next_review_at]);
@@ -405,7 +463,7 @@ export function explorerBands(rating: number): number[] {
  */
 export async function cachedExplorerLookup(db: Db, fen: string): Promise<ExplorerResult | null> {
   const row = await db.get<{ response_json: string }>(
-    "SELECT response_json FROM explorer_cache WHERE db = 'lichess' AND instr(cache_key, ?) > 0 ORDER BY fetched_at DESC LIMIT 1", [fen]);
+    "SELECT response_json FROM explorer_cache WHERE db = 'lichess' AND instr(cache_key, ?) > 0 ORDER BY fetched_at DESC LIMIT 1", [fen.trim().split(/\s+/).slice(0, 4).join(' ')]);
   if (!row) return null;
   const r = parseJson<Partial<ExplorerResult> | null>(row.response_json, null);
   if (!r || !Array.isArray(r.moves)) return null;
@@ -416,11 +474,13 @@ export interface ShockDeps { explorer?: ExplorerPort | null; analysis?: Analysis
 
 /**
  * Finds a shock sideline at `fenBeforeShock` (opponent to move): most popular explorer move not in the
- * repertoire at that position, popularity >= 3%, and — when an AnalysisProvider is supplied — |eval| <= 80 cp.
- * Explorer null/throw -> cached row -> null (skip). Never throws.
+ * repertoire at that position, popularity >= 3%, with a verified |eval| <= 80 cp. Cached frequencies
+ * work offline when the on-device engine is available. Skip the exercise when evaluation is unavailable.
  */
 export async function findShockSideline(db: Db, repertoireId: string, fenBeforeShock: string, deps: ShockDeps):
   Promise<Omit<SrsShockItem, 'kind' | 'anchorNodeId' | 'repertoireId' | 'arsenalType' | 'fenBeforeShock'> | null> {
+  const analysis = deps.analysis;
+  if (!analysis) return null;
   let res: ExplorerResult | null = null;
   let source: SrsShockItem['source'] = 'LIVE_EXPLORER';
   if (deps.explorer) {
@@ -446,22 +506,23 @@ export async function findShockSideline(db: Db, repertoireId: string, fenBeforeS
     const played = playUci(pos, c.m.uci);
     if (!played || book.has(played.uci)) continue;
     const fenAfterShock = fenOf(pos);
-    let evalCp: number | null = null;
-    if (deps.analysis) {
-      try {
-        const a = await deps.analysis.analyse(fenAfterShock, { depth: 12 });
-        const line = a.lines[0];
-        if (!line || line.mate !== null || line.cp === null) continue;
-        evalCp = line.cp; // side to move = the player
-        if (Math.abs(evalCp) > SHOCK_MAX_ABS_EVAL_CP) continue;
-      } catch { /* analysis unavailable: accept on popularity alone */ }
-    }
-    return { injectedUci: played.uci, injectedSan: played.san, fenAfterShock, popularityPct: Math.round(c.pct * 10) / 10, source, evalCp };
+    try {
+      const { lines } = await analysis.analyse(fenAfterShock, { depth: 12 });
+      const line = lines[0];
+      if (!line || line.mate !== null || line.cp === null || !Number.isFinite(line.cp) || Math.abs(line.cp) > SHOCK_MAX_ABS_EVAL_CP) continue;
+      return { injectedUci: played.uci, injectedSan: played.san, fenAfterShock, popularityPct: Math.round(c.pct * 10) / 10, source, evalCp: line.cp };
+    } catch { return null; }
   }
   return null;
 }
 
-export interface BuildSessionOptions extends ShockDeps { limit?: number; rng?: Rng; nowIso?: string; repertoireId?: string }
+export interface BuildSessionOptions extends ShockDeps { limit?: number; rng?: Rng; nowIso?: string; repertoireId?: string; lineIds?: string[] }
+
+function repertoirePath(leaf: RepertoireNodeRow, nodesById: Map<string, RepertoireNodeRow>): RepertoireNodeRow[] {
+  const path: RepertoireNodeRow[] = [];
+  for (let node: RepertoireNodeRow | undefined = leaf; node; node = node.parent_id ? nodesById.get(node.parent_id) : undefined) path.push(node);
+  return path.reverse();
+}
 
 /**
  * Due player-move cards across ALL active arsenals, interleaved by settings.arsenal_weights. For each card whose
@@ -469,29 +530,64 @@ export interface BuildSessionOptions extends ShockDeps { limit?: number; rng?: R
  * inserted before the card (the card itself is still drilled afterwards).
  *
  * `repertoireId` scopes the session to one opening set (the set a player tapped on Train > Openings); without it the
- * session is the mixed one across every active set.
+ * session is the mixed one across every active set. Explicit line practice follows the selected paths in order,
+ * including positions that are not yet due. The daily limit on unfamiliar moves still applies.
  */
 export async function buildSessionItems(db: Db, time: TimeSource, opts: BuildSessionOptions = {}): Promise<SessionItem[]> {
+  type Candidate = RepertoireNodeRow & { arsenal_type: ArsenalType };
   const settings = await readSettings(db);
   const now = opts.nowIso ?? time.nowIso();
   const rng = opts.rng ?? Math.random;
   const onlySet = opts.repertoireId ? ' AND r.id = ?' : '';
-  const params: unknown[] = opts.repertoireId ? [now, opts.repertoireId] : [now];
-  const rows = await db.all<RepertoireNodeRow & { arsenal_type: ArsenalType }>(
+  const onlyDue = opts.lineIds ? '' : ' AND n.srs_next_review_at <= ?';
+  const params = [...(opts.lineIds ? [] : [endOfLocalDay(now)]), ...(opts.repertoireId ? [opts.repertoireId] : [])];
+  const rows = await db.all<Candidate>(
     `SELECT n.*, r.arsenal_type FROM repertoire_nodes n JOIN repertoires r ON r.id = n.repertoire_id
-     WHERE r.is_active = 1 AND n.is_player_move = 1 AND n.srs_next_review_at <= ?${onlySet}
+     WHERE r.is_active = 1 AND n.is_player_move = 1${onlyDue}${onlySet}
      ORDER BY n.srs_next_review_at, n.ply, n.id`, params);
-  const queues: Partial<Record<ArsenalType, RepertoireNodeRow[]>> = {};
-  for (const r of rows) (queues[r.arsenal_type] ??= []).push(r);
-  const picked = interleaveByWeights(queues as Partial<Record<ArsenalType, (RepertoireNodeRow & { arsenal_type: ArsenalType })[]>>, settings.arsenal_weights, opts.limit ?? DEFAULT_SESSION_LIMIT);
+  const queues: Partial<Record<ArsenalType, Candidate[]>> = {};
+  const learnedToday = Number((await db.get<{ n: number }>("SELECT COUNT(*) AS n FROM audit_log WHERE event = 'OPENING_LEARNED' AND json_extract(detail, '$.date') = ?", [localDate(now)]))?.n ?? 0);
+  let newRemaining = Math.max(0, 10 - learnedToday);
+  const allNodes = await db.all<RepertoireNodeRow>('SELECT * FROM repertoire_nodes');
+  const nodesById = new Map(allNodes.map((n) => [n.id, n]));
+  let ordered: Candidate[];
+  if (opts.lineIds) {
+    const parents = new Set(allNodes.map((node) => node.parent_id));
+    const eligible = new Map(rows.map((node) => [node.id, node]));
+    ordered = opts.lineIds.flatMap((id) => {
+      const leaf = nodesById.get(id);
+      if (!leaf || parents.has(id) || (opts.repertoireId && leaf.repertoire_id !== opts.repertoireId)) return [];
+      return repertoirePath(leaf, nodesById).flatMap((node) => eligible.get(node.id) ?? []);
+    });
+  } else {
+    for (const r of rows) {
+      const unseen = r.srs_repetitions === 0 && r.last_reviewed_at == null;
+      if (unseen) {
+        const ancestors = repertoirePath(r, nodesById).slice(0, -1);
+        if (ancestors.some((parent) => parent.is_player_move && parent.srs_repetitions === 0 && parent.last_reviewed_at == null)) continue;
+      }
+      (queues[r.arsenal_type] ??= []).push(r);
+    }
+    ordered = interleaveByWeights(queues, settings.arsenal_weights);
+  }
+  const seenPositions = new Set<string>();
+  const picked = ordered
+    .filter((n) => {
+      const key = `${n.repertoire_id}|${canonicalPositionKey(n.fen_before)}`;
+      if (seenPositions.has(key)) return false;
+      seenPositions.add(key);
+      if (n.srs_repetitions !== 0 || n.last_reviewed_at != null) return true;
+      if (newRemaining <= 0) return false;
+      newRemaining--; return true;
+    }).slice(0, opts.limit ?? DEFAULT_SESSION_LIMIT);
   const rating = opts.rating ?? (await currentRating(db));
   const items: SessionItem[] = [];
   for (const n of picked) {
     const card: SrsCardItem = {
       kind: 'CARD', nodeId: n.id, repertoireId: n.repertoire_id, arsenalType: n.arsenal_type, fen: n.fen_before, ply: n.ply,
-      dueAt: n.srs_next_review_at, isNew: n.srs_repetitions === 0, requeued: false,
+      dueAt: n.srs_next_review_at, isNew: n.srs_repetitions === 0 && n.last_reviewed_at == null, requeued: false,
     };
-    if (n.parent_id && settings.shock_injection_rate > 0) {
+    if (!opts.lineIds && n.parent_id && settings.shock_injection_rate > 0) {
       const parent = await getNode(db, n.parent_id);
       const mv = parent ? moveNumberOfPly(parent.ply) : 0;
       if (parent && !parent.is_player_move && mv >= SHOCK_MIN_MOVE && mv <= SHOCK_MAX_MOVE && rng() < settings.shock_injection_rate) {
@@ -533,6 +629,33 @@ export async function submitShockReply(db: Db, ids: IdSource, time: TimeSource, 
   return { shockDrillId: id, playerReplyUci: played.uci, playerReplySan: played.san, winProbDrop: dW };
 }
 
+/** Null grades are a durable queue, never evidence of success. The injected provider owns the live-game guard. */
+export async function recheckPendingShocks(db:Db,ids:IdSource,time:TimeSource,analysis?:AnalysisProvider|null,limit=5):Promise<{checked:number;pending:number;unavailable:boolean}> {
+  let checked=0,unavailable=false;
+  if(analysis){
+    const rows=await db.all<{id:string;injected_uci:string;player_reply_uci:string;fen_before:string}>(`SELECT s.id,s.injected_uci,s.player_reply_uci,o.fen_before FROM shock_drills s
+      JOIN repertoire_nodes n ON n.id=s.repertoire_node_id JOIN repertoire_nodes o ON o.id=n.parent_id
+      WHERE s.win_prob_drop IS NULL AND s.player_reply_uci IS NOT NULL ORDER BY s.created_at,s.id LIMIT ?`,[Math.max(1,Math.min(20,Math.floor(limit)))]);
+    for(const row of rows){
+      const pos=positionFromFen(row.fen_before);
+      if(!playUci(pos,row.injected_uci))throw new Error('A pending surprise move is no longer legal in its saved position.');
+      const beforeFen=fenOf(pos);
+      if(!playUci(pos,row.player_reply_uci))throw new Error('A pending surprise reply is no longer legal in its saved position.');
+      let loss:number;
+      try{
+        const before=cpOf((await analysis.analyse(beforeFen,{depth:14})).lines[0]);
+        const after=cpOf((await analysis.analyse(fenOf(pos),{depth:14})).lines[0]);
+        if(before===null||after===null){unavailable=true;break;}
+        loss=Math.round(Math.max(0,winProb(before)-winProb(-after))*100)/100;
+      }catch{unavailable=true;break;} // Offline or a live lock leaves the saved answer pending for a later session.
+      const changed=await db.run('UPDATE shock_drills SET win_prob_drop=? WHERE id=? AND win_prob_drop IS NULL',[loss,row.id]);
+      if(changed.changes){checked++;await audit(db,ids,time,'SHOCK_VERIFIED',{shockDrillId:row.id,winProbDrop:loss});}
+    }
+  }
+  const pending=Number((await db.get<{n:number}>('SELECT COUNT(*) AS n FROM shock_drills WHERE win_prob_drop IS NULL AND player_reply_uci IS NOT NULL'))?.n??0);
+  return{checked,pending,unavailable:unavailable||!analysis&&pending>0};
+}
+
 /** 1-click addition (BRD §3.6): adds the injected opponent move and the player's reply to the tree. */
 export async function addShockToRepertoire(db: Db, ids: IdSource, time: TimeSource, shockDrillId: string): Promise<{ opponentNodeId: string; playerNodeId: string }> {
   const s = await db.get<{ repertoire_node_id: string | null; injected_uci: string; player_reply_uci: string }>('SELECT * FROM shock_drills WHERE id = ?', [shockDrillId]);
@@ -541,12 +664,12 @@ export async function addShockToRepertoire(db: Db, ids: IdSource, time: TimeSour
   const opp = anchor?.parent_id ? await getNode(db, anchor.parent_id) : undefined;
   if (!anchor || !opp) throw new Error('Anchor/opponent node missing');
   const rep = (await getRepertoire(db, anchor.repertoire_id))!;
-  return db.transaction(async () => {
-    const o = await upsertNode(db, ids, time, { repertoireId: rep.id, parentId: opp.parent_id, fenBefore: opp.fen_before, uci: s.injected_uci, playerColor: rep.color });
-    const oRow = (await getNode(db, o.id))!;
-    const p = await upsertNode(db, ids, time, { repertoireId: rep.id, parentId: o.id, fenBefore: oRow.fen_after, uci: s.player_reply_uci, playerColor: rep.color });
-    await db.run('UPDATE shock_drills SET added_to_repertoire = 1 WHERE id = ?', [shockDrillId]);
-    await db.run('UPDATE repertoires SET version = version + 1, updated_at = ? WHERE id = ?', [time.nowIso(), rep.id]);
+  return db.transaction(async (tx) => {
+    const o = await upsertNode(tx, ids, time, { repertoireId: rep.id, parentId: opp.parent_id, fenBefore: opp.fen_before, uci: s.injected_uci, playerColor: rep.color });
+    const oRow = (await getNode(tx, o.id))!;
+    const p = await upsertNode(tx, ids, time, { repertoireId: rep.id, parentId: o.id, fenBefore: oRow.fen_after, uci: s.player_reply_uci, playerColor: rep.color });
+    await tx.run('UPDATE shock_drills SET added_to_repertoire = 1 WHERE id = ?', [shockDrillId]);
+    if (o.created || p.created) await tx.run('UPDATE repertoires SET version = version + 1, updated_at = ? WHERE id = ?', [time.nowIso(), rep.id]);
     return { opponentNodeId: o.id, playerNodeId: p.id };
   });
 }
@@ -590,7 +713,7 @@ export async function buildSession(db: Db, ids: IdSource, time: TimeSource, opts
 }
 
 // =================================================================== opening debrief (pure + DB)
-export interface TreeNode { id: string; parentId: string | null; uci: string; san: string; isPlayerMove: boolean }
+export interface TreeNode { id: string; parentId: string | null; uci: string; san: string; isPlayerMove: boolean; fenBefore?: string; fenAfter?: string }
 export interface Deviation {
   /** 1-based ply of the first move that left the tree (or the ply after the last book move for END_OF_BOOK). Null if the game ended in book. */
   ply: number | null;
@@ -617,6 +740,16 @@ export function firstDeviation(gamePlies: { uci: string }[], tree: TreeNode[], p
     children.set(k, arr);
   }
   let parent = '';
+  const prepared = new Map<string, TreeNode>();
+  for (const n of tree) if (n.fenAfter) prepared.set(canonicalPositionKey(n.fenAfter), n);
+  const actualPositions: string[] = [];
+  if (prepared.size && firstMover === 'WHITE') {
+    const p = positionFromFen(START_FEN);
+    for (const m of gamePlies) {
+      if (!playUci(p,m.uci)) throw new Error('This recorded opening contains an illegal move.');
+      actualPositions.push(canonicalPositionKey(fenOf(p)));
+    }
+  }
   for (let i = 0; i < gamePlies.length; i++) {
     const kids = children.get(parent) ?? [];
     if (!kids.length) {
@@ -624,6 +757,9 @@ export function firstDeviation(gamePlies: { uci: string }[], tree: TreeNode[], p
     }
     const hit = kids.find((k) => k.uci === gamePlies[i]!.uci);
     if (!hit) {
+      // Different move orders are the same preparation once they converge to the same legal position.
+      const rejoin = actualPositions.findIndex((key,j) => j >= i && prepared.has(key));
+      if (rejoin >= i) { parent = prepared.get(actualPositions[rejoin]!)!.id; i = rejoin; continue; }
       const mover: Color = (i % 2 === 0) === (firstMover === 'WHITE') ? 'WHITE' : 'BLACK';
       const pref = [...kids].sort((a, b) => Number(b.isPlayerMove) - Number(a.isPlayerMove));
       return {
@@ -637,7 +773,7 @@ export function firstDeviation(gamePlies: { uci: string }[], tree: TreeNode[], p
 }
 
 function toTree(nodes: RepertoireNodeRow[]): TreeNode[] {
-  return nodes.map((n) => ({ id: n.id, parentId: n.parent_id, uci: n.uci, san: n.san, isPlayerMove: !!n.is_player_move }));
+  return nodes.map((n) => ({ id: n.id, parentId: n.parent_id, uci: n.uci, san: n.san, isPlayerMove: !!n.is_player_move, fenBefore:n.fen_before,fenAfter:n.fen_after }));
 }
 
 export interface DebriefResult extends Deviation { repertoireId: string | null; briefing: Record<string, unknown> | null }
@@ -680,28 +816,33 @@ export async function lineRetention(db: Db, repertoireId: string, sinceIso?: str
      WHERE n.repertoire_id = ? AND l.was_first_try = 1 AND l.reviewed_at >= ?`, [repertoireId, sinceIso ?? '']);
   const stat = new Map<string, { t: number; c: number }>();
   for (const l of logs) {
-    const s = stat.get(l.repertoire_node_id) ?? { t: 0, c: 0 };
+    const node = byId.get(l.repertoire_node_id);
+    if (!node) continue;
+    const key = canonicalPositionKey(node.fen_before);
+    const s = stat.get(key) ?? { t: 0, c: 0 };
     s.t++; s.c += l.is_correct;
-    stat.set(l.repertoire_node_id, s);
+    stat.set(key, s);
   }
   const out: LineRetention[] = [];
   for (const leaf of nodes.filter((n) => !hasChild.has(n.id))) {
-    const path: RepertoireNodeRow[] = [];
-    for (let cur: RepertoireNodeRow | undefined = leaf; cur; cur = cur.parent_id ? byId.get(cur.parent_id) : undefined) path.unshift(cur);
+    const path = repertoirePath(leaf, byId);
     let t = 0, c = 0;
-    for (const n of path) { const s = stat.get(n.id); if (s && n.is_player_move) { t += s.t; c += s.c; } }
+    const counted = new Set<string>();
+    for (const n of path) { const key = canonicalPositionKey(n.fen_before), s = stat.get(key);
+      if (s && n.is_player_move && !counted.has(key)) { t += s.t; c += s.c; counted.add(key); } }
     out.push({ leafNodeId: leaf.id, sanLine: path.map((n) => n.san), firstTryReviews: t, firstTryCorrect: c, retentionPct: t ? (100 * c) / t : null });
   }
   return out;
 }
 
 /** Per-arsenal (repertoire) first-try retention; also stores repertoires.retention_pct. */
-export async function arsenalRetention(db: Db, time: TimeSource, sinceIso?: string): Promise<{ repertoireId: string; arsenalType: ArsenalType; retentionPct: number | null; reviews: number }[]> {
+export async function arsenalRetention(db: Db, time: TimeSource, sinceIso?: string, repertoireId?: string): Promise<{ repertoireId: string; arsenalType: ArsenalType; retentionPct: number | null; reviews: number }[]> {
+  const params = repertoireId === undefined ? [sinceIso ?? ''] : [sinceIso ?? '', repertoireId];
   const rows = await db.all<{ id: string; arsenal_type: ArsenalType; t: number; c: number | null }>(
     `SELECT r.id, r.arsenal_type, COUNT(l.id) AS t, SUM(l.is_correct) AS c FROM repertoires r
      LEFT JOIN repertoire_nodes n ON n.repertoire_id = r.id
      LEFT JOIN srs_review_log l ON l.repertoire_node_id = n.id AND l.was_first_try = 1 AND l.reviewed_at >= ?
-     GROUP BY r.id`, [sinceIso ?? '']);
+     ${repertoireId === undefined ? '' : 'WHERE r.id = ?'} GROUP BY r.id`, params);
   const out = rows.map((r) => ({ repertoireId: r.id, arsenalType: r.arsenal_type, reviews: r.t, retentionPct: r.t ? (100 * (r.c ?? 0)) / r.t : null }));
   for (const r of out) await db.run('UPDATE repertoires SET retention_pct = ?, updated_at = ? WHERE id = ?', [r.retentionPct, time.nowIso(), r.repertoireId]);
   return out;

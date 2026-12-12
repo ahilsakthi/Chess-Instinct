@@ -13,6 +13,26 @@ type Tab = 'curriculum' | 'torture' | 'decomposition' | 'sparring';
 const VERIFIED: Record<EndgamePosition['verification'], string> = { TABLEBASE: 'Exact', ENGINE: 'Checked', LITERATURE: 'Checked' };
 
 export function EndgamesScreen() {
+  const s = useServices();
+  const [more, setMore] = useState(false);
+  return s.practice && !more ? <BeginnerEndings onMore={() => setMore(true)} /> : <LegacyEndgamesScreen />;
+}
+
+function BeginnerEndings({ onMore }: { onMore(): void }) {
+  const s = useServices();
+  const drills = useAsync(async () => s.practice!.endgameDrills(), [s.practice]);
+  const { start, busy, error } = useStartGame();
+  return <Screen title="Endgames">
+    {drills.loading && <Loading />}<ErrorNote error={drills.error ?? error} />
+    {drills.error && <button type="button" className="btn" onClick={drills.reload}>Try again</button>}
+    {drills.data?.map((drill) => <Card title={drill.name} key={drill.id}><p>{drill.idea}</p>
+      <button type="button" className="btn" disabled={busy} onClick={() => void start({ mode: 'ENDGAME', engineProfile: 'LADDER_HARD_APEX', startingFen: drill.fen, playerColor: drill.playerColor, timeControl: { initialSec: 600, incrementSec: 0, preset: '10+0' } })}>Practise</button>
+    </Card>)}
+    <details className="options"><summary>More endings</summary><button type="button" className="btn" onClick={onMore}>Open all endings</button></details>
+  </Screen>;
+}
+
+function LegacyEndgamesScreen() {
   const initial = useNav((n) => n.params.tab) as Tab | undefined;
   const [tab, setTab] = useState<Tab>(initial ?? 'curriculum');
   return (
@@ -32,7 +52,9 @@ function PracticeButton({ p, label = 'Practise' }: { p: EndgamePosition; label?:
   const { start, error, busy } = useStartGame();
   return (
     <>
-      <button type="button" className="btn" disabled={busy} onClick={() => void start({ mode: 'ENDGAME', engineProfile: 'LADDER_HARD_APEX', playerColor: p.playerColor, timeControl: { initialSec: 600, incrementSec: 5, preset: '10+5' }, startingFen: p.fen })}>{label}</button>
+      {p.mastery && <p className="small muted">{p.mastery.mastered ? 'Mastered' : `${p.mastery.cleanCompletions} of ${p.mastery.required} clean completions`}</p>}
+      <button type="button" className="btn" disabled={busy} onClick={() => void start({ mode: 'ENDGAME', engineProfile: 'LADDER_HARD_APEX', playerColor: p.playerColor, timeControl: { initialSec: 600, incrementSec: 5, preset: '10+5' }, startingFen: p.fen,
+        ...(p.mastery ? { endgameLessonId: p.id } : {}) })}>{label}</button>
       <ErrorNote error={error} />
     </>
   );
@@ -45,8 +67,8 @@ function Curriculum() {
   return (
     <>
       <ErrorNote error={c.error} />
-      <p className="small muted">Exact means the best move in every position here is known for certain, from the tablebase (a computer table of perfect play in positions with few pieces). Checked means the engine checked it.</p>
-      {c.data?.length === 0 && <EmptyState title="No lessons yet"><p>The endgame lessons come with the app's lesson pack. Open Puzzles and download it, then come back.</p></EmptyState>}
+      <p className="small muted">Exact: the best moves are known. Checked: tested by the engine.</p>
+      {c.data?.length === 0 && <EmptyState title="No lessons yet"><p>Reopen the app and try again.</p></EmptyState>}
       {c.data?.map((p) => (
         <Card key={p.id} title={p.title}>
           <p className="small">{p.goal === 'WIN' ? 'Goal: win' : 'Goal: hold the draw'} · {p.pieces} pieces · <span className="chip-static">{VERIFIED[p.verification]}</span>
@@ -83,7 +105,7 @@ function Decomposition() {
   const s = useServices();
   const d = useAsync(() => s.training.endgames.decompositionNext(), []);
   if (d.loading) return <Loading />;
-  if (!d.data) return <EmptyState title="Nothing from your own games yet"><p>Endgames from your own games land here after you play one.</p></EmptyState>;
+  if (!d.data) return <EmptyState title="Nothing from your own games yet"><p>Play an endgame to practise it here.</p></EmptyState>;
   const st = d.data.step;
   return (
     <Card title={d.data.title}>
@@ -106,7 +128,7 @@ function Sparring() {
         <Stat label="Games" value={m.data.games} /><Stat label="Wins finished" value={pct(m.data.conversionRate)} />
         <Stat label="Moves to win" value={m.data.avgConversionMoves ?? '—'} /><Stat label="Draws saved" value={pct(m.data.fortressRate)} />
       </div>
-      <p className="small">Fifty-move rule (the game is drawn if fifty moves pass with no capture and no pawn move): {m.data.fiftyMoveIncidents} winning position(s) drifted towards that draw · {m.data.fiftyMoveClaims} correct fifty-move claim(s) when defending.</p>
+      <p className="small">After 50 moves without a pawn move or capture, a draw can be claimed. {m.data.fiftyMoveIncidents} winning positions neared that draw · {m.data.fiftyMoveClaims} correct claims while defending.</p>
     </Card>
   );
 }

@@ -46,7 +46,8 @@ class LichessStreamPlugin : Plugin() {
             call.reject("expected a valid gameId or events:true", "BAD_ARGS")
             return
         }
-        val token = SecureStore.get(context, LichessStreamPolicy.TOKEN_KEY)
+        val expiry = SecureStore.get(context, LichessAuthPolicy.EXPIRY_KEY)
+        val token = if (LichessAuthPolicy.usable(expiry, System.currentTimeMillis())) SecureStore.get(context, LichessStreamPolicy.TOKEN_KEY) else null
         if (token.isNullOrEmpty()) {
             call.reject("not signed in to Lichess", "NOT_SIGNED_IN")
             return

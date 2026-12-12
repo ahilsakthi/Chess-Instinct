@@ -2,9 +2,10 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Icon } from './icons';
 import { useNav } from '../../ui/stores';
+import { APP_NAME } from '../../shared/branding';
 
 /** Settings is one tap away from every main screen. */
-const ROOT_TITLES = new Set(['Chess Instinct', 'Today', 'Train']);
+const ROOT_TITLES = new Set([APP_NAME, 'Today', 'Train']);
 export function SettingsButton() {
   const go = useNav((n) => n.go);
   const route = useNav((n) => n.route);
@@ -45,7 +46,12 @@ export function Tabs<T extends string>({ tabs, value, onChange, label }: { tabs:
     <>
       <div className="tabs" role="tablist" aria-label={label} ref={row}>
         {tabs.map((t) => (
-          <button key={t.id} type="button" role="tab" aria-selected={value === t.id} className={value === t.id ? 'tab active' : 'tab'} onClick={() => onChange(t.id)}>
+          <button key={t.id} type="button" role="tab" aria-selected={value === t.id} tabIndex={value === t.id ? 0 : -1} className={value === t.id ? 'tab active' : 'tab'} onClick={() => onChange(t.id)} onKeyDown={(e) => {
+            const at = tabs.findIndex((item) => item.id === t.id);
+            const next = e.key === 'Home' ? 0 : e.key === 'End' ? tabs.length - 1 : e.key === 'ArrowRight' ? (at + 1) % tabs.length : e.key === 'ArrowLeft' ? (at - 1 + tabs.length) % tabs.length : null;
+            if (next === null) return;
+            e.preventDefault(); onChange(tabs[next]!.id); row.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus();
+          }}>
             {t.label}
           </button>
         ))}
@@ -101,10 +107,28 @@ export function ConfirmButton({ label, confirmLabel, prompt, onConfirm, danger, 
 }) {
   const [asking, setAsking] = useState(false);
   const [typed, setTyped] = useState('');
-  if (!asking) return <button type="button" className={danger ? 'btn btn-danger-outline' : 'btn'} onClick={() => setAsking(true)}>{label}</button>;
+  const opener = useRef<HTMLButtonElement>(null);
+  const dialog = useRef<HTMLDivElement>(null);
+  const returnFocus = useRef(false);
+  useEffect(() => {
+    if (asking) dialog.current?.querySelector<HTMLElement>('input, button:not(:disabled)')?.focus();
+    else if (returnFocus.current) {
+      returnFocus.current = false;
+      opener.current?.focus();
+    }
+  }, [asking]);
+  const close = () => { returnFocus.current = true; setAsking(false); setTyped(''); };
+  if (!asking) return <button ref={opener} type="button" className={danger ? 'btn btn-danger-outline' : 'btn'} onClick={() => setAsking(true)}>{label}</button>;
   const ok = !requireText || typed.trim().toUpperCase() === requireText.toUpperCase();
   return (
-    <div className="confirm" role="alertdialog" aria-label={prompt}>
+    <div ref={dialog} className="confirm" role="alertdialog" aria-label={prompt} onKeyDown={(event) => {
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); return; }
+      if (event.key !== 'Tab') return;
+      const controls = [...event.currentTarget.querySelectorAll<HTMLElement>('input:not(:disabled), button:not(:disabled)')];
+      const first = controls[0], last = controls.at(-1);
+      const boundary = event.shiftKey ? first : last;
+      if (event.target === boundary) { event.preventDefault(); (event.shiftKey ? last : first)?.focus(); }
+    }}>
       <p>{prompt}</p>
       {requireText && (
         <label className="field">Type {requireText} to confirm
@@ -112,8 +136,8 @@ export function ConfirmButton({ label, confirmLabel, prompt, onConfirm, danger, 
         </label>
       )}
       <div className="row">
-        <button type="button" className="btn" onClick={() => { setAsking(false); setTyped(''); }}>Cancel</button>
-        <button type="button" className={danger ? 'btn btn-danger' : 'btn btn-primary'} disabled={!ok} onClick={() => { setAsking(false); setTyped(''); void onConfirm(); }}>{confirmLabel}</button>
+        <button type="button" className="btn" onClick={close}>Cancel</button>
+        <button type="button" className={danger ? 'btn btn-danger' : 'btn btn-primary'} disabled={!ok} onClick={() => { close(); void onConfirm(); }}>{confirmLabel}</button>
       </div>
     </div>
   );

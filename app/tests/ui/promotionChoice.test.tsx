@@ -38,4 +38,20 @@ describe('promotion chooser', () => {
     fireEvent.click(screen.getByRole('button', { name: /cancel the move/i }));
     expect(onMove).not.toHaveBeenCalled();
   });
+
+  test('cancel redraws the committed position and retains a usable touch-move pawn', () => {
+    const onMove = vi.fn();
+    const rec = recorder();
+    renderUi(<IronChessboard mode="LIVE" fen={PROMO_FEN} playerColor="WHITE" touchMoveStrict onMove={onMove} />, { adapter: rec.factory });
+    act(() => { rec.last().events!.select!('a7'); });
+    act(() => { rec.last().movable!.events!.after!('a7', 'a8', {} as never); });
+    const before = rec.configs.length;
+    fireEvent.click(screen.getByRole('button', { name: /cancel the move/i }));
+    expect(rec.configs.length).toBeGreaterThan(before);
+    expect(rec.last().fen).toBe(PROMO_FEN);
+    expect([...rec.last().movable!.dests!.keys()]).toEqual(['a7']);
+    act(() => { rec.last().movable!.events!.after!('a7', 'a8', {} as never); });
+    fireEvent.click(screen.getByRole('button', { name: 'Rook' }));
+    expect(onMove).toHaveBeenCalledWith('a7a8r');
+  });
 });

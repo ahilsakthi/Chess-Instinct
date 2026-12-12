@@ -1,11 +1,14 @@
 // Real adapters for the UI's training / plans / analytics contracts over TRAINING's domain modules.
 // Methods without a backend throw the injected NotImplementedError (never fake data).
 import type { Db, IdSource, TimeSource } from '../shared/platform';
+import { APP_NAME } from '../shared/branding';
 import type { Color, DeviceBudgets, MistakeTier, Phase, SearchLimits, TimeFlag } from '../shared/types';
 import type { AnalysisProvider, ExplorerPort, TablebasePort } from '../shared/ports';
 import * as mg from '../domain/middlegame';
+import { checkClockPressureMove, checkPublishedPressureExercise, listClockPressurePositions, listPublishedPressureExercises } from '../domain/clockPressure';
 import * as eg from '../domain/endgames';
 import * as lab from '../domain/openingsLab';
+import { playableKillPrep, storedKillPrep } from '../domain/dossier';
 import { ecoInSpec } from '../data/seedContent';
 import type { BackgroundJobs } from './backgroundJobs';
 import { NoveltyJobs } from './noveltyJobs';
@@ -13,53 +16,34 @@ import { attachOpeningBriefings } from '../data/seedContent';
 import { buildPdf, type PdfBlock } from '../services/pdfWriter';
 import * as cal from '../domain/calibration';
 import * as wp from '../domain/woodpecker';
+import { isCorrectJournalAnswer, journalReply } from '../domain/journal';
+import { createFailedReplay } from '../domain/failedReplay';
 import * as plan from '../domain/planGenerator';
 import { KPI_SPECS } from '../domain/readinessEngine';
 import { STANDARD_START_SQL } from '../domain/startPosition';
 import { getWeeklyPlan } from '../domain/planGenerator';
-import { getNode, type SrsSession, type SessionItem } from '../domain/srsScheduler';
-import { detectPhase, positionFromFen, uciLineToSan } from '../domain/featureExtractor';
-import { playUci } from '../domain/drawRules';
+import { addShockToRepertoire, bridgeTailForCard, getNode, type SrsSession, type SessionItem } from '../domain/srsScheduler';
+import { detectPhase, uciLineToSan } from '../domain/featureExtractor';
+import { positionKey } from '../domain/drawRules';
+import { readStoredOpeningDebriefs } from './openingDebrief';
 import type { TrainingServices as CoreTraining } from '../services/trainingServices';
 import type {
   AnalyticsService, ArsenalSummary, CalibrationStatus, DrillReply, EndgamePosition, JournalItem, MiddlegameExercise, MiddlegameKind, OpeningDebrief,
-  PlansService, Puzzle, SessionStepKind, SrsCard, TodayPlan, Tournament, TrainingServices, WarRoomData, WoodpeckerState, RouteName,
+  PlansService, Puzzle, SessionStepKind, SrsCard, TodayPlan, Tournament, TrainingServices, WarRoomData, WoodpeckerState, RouteName, TacticsPuzzleAttempt, TacticsPuzzleMode, TrendPoint,
 } from '../ui/services';
 
 type NotImpl = (method: string, why: string) => Error;
 const turnOf = (fen: string): Color => (fen.split(' ')[1] === 'b' ? 'BLACK' : 'WHITE');
 const fullmove = (fen: string) => Number(fen.split(' ')[5] ?? '1') || 1;
 const json = <T>(t: unknown, fb: T): T => { try { return t == null ? fb : (JSON.parse(String(t)) as T); } catch { return fb; } };
+const SHOCK_SAVE_THRESHOLD = 7;
 
 function toPuzzle(p: wp.PuzzleRow, blindThreshold: number): Puzzle {
-  const moves = json<string[]>(p.moves_uci, []);
-  const fen = moves[0] ? playUci(p.fen, moves[0]) : p.fen;
+  const { fen, solution } = wp.puzzleStart(p);
   return {
     id: p.puzzle_id, fen, rating: p.rating, themes: json<string[]>(p.themes, []), playerColor: turnOf(fen), blind: wp.isBlindPuzzle(p.rating, blindThreshold),
-    moves: Math.max(1, Math.ceil((moves.length - 1) / 2)),
+    moves: Math.ceil(solution.length / 2),
   };
-}
-
-/** Plays a UCI line from `fen`; null when any move is illegal. */
-function playLine(fen: string, line: readonly string[]): string | null {
-  let cur = fen;
-  for (const u of line) {
-    try { cur = playUci(cur, u); } catch { return null; }
-    if (!cur) return null;
-  }
-  return cur;
-}
-
-function firstLegalUci(fen: string): string | null {
-  const pos = positionFromFen(fen);
-  for (const [from, dests] of pos.allDests()) {
-    for (const to of dests) {
-      const sq = (s: number) => 'abcdefgh'[s & 7]! + String((s >> 3) + 1);
-      const promo = pos.board.get(from)?.role === 'pawn' && ((to >> 3) === 7 || (to >> 3) === 0) ? 'q' : '';
-      return sq(from) + sq(to) + promo;
-    }
-  }
-  return null;
 }
 
 /**
@@ -69,28 +53,27 @@ function firstLegalUci(fen: string): string | null {
  * ("branching engine replies") and the whole line is graded at the end.
  */
 export async function puzzleReply(p: wp.PuzzleRow, line: readonly string[], silent: boolean, analysis: AnalysisProvider | null, limits: SearchLimits): Promise<DrillReply> {
-  const moves = json<string[]>(p.moves_uci, []);
-  const start = moves[0] ? playUci(p.fen, moves[0]) : p.fen;
-  const solution = moves.slice(1);
-  const fen = playLine(start, line);
-  if (!fen) throw new Error('Illegal move');
+  const { fen: start, solution } = wp.puzzleStart(p);
+  const { fen, terminal } = wp.replayPuzzleLine(start, line);
+  if (terminal || line.length >= solution.length) return { replyUci: null, done: true };
   if (line.length % 2 === 0) return { replyUci: null, done: false };
   const onTrack = line.every((u, i) => u === solution[i]);
-  const needed = Math.ceil(solution.length / 2);
-  if (positionFromFen(fen).isEnd()) return { replyUci: null, done: true };
-  if (!silent) {
-    if (!onTrack || line.length >= solution.length) return { replyUci: null, done: true };
-    return { replyUci: solution[line.length]!, done: false };
+  if (!onTrack && !silent) return { replyUci: null, done: true };
+  const retry = () => new Error('The next move could not be prepared. Try again.');
+  let replyUci = onTrack ? solution[line.length] : undefined;
+  try {
+    if (!replyUci && analysis) {
+      const r = await analysis.analyse(fen, { ...limits, history: { startingFen: start, moves: [...line] }, multiPv: 1 });
+      replyUci = r.bestMove ?? r.lines[0]?.moves[0];
+    }
+    if (replyUci) {
+      const reply = wp.replayPuzzleLine(start, [...line, replyUci]);
+      return { replyUci, done: !!reply.terminal || line.length + 1 >= solution.length };
+    }
+  } catch {
+    throw retry();
   }
-  if (Math.ceil(line.length / 2) >= needed) return { replyUci: null, done: true };
-  if (onTrack && solution[line.length]) return { replyUci: solution[line.length]!, done: false };
-  if (analysis) {
-    const r = await analysis.analyse(fen, { ...limits, multiPv: 1 });
-    const mv = r.bestMove ?? r.lines[0]?.moves[0];
-    if (mv) return { replyUci: mv, done: false };
-  }
-  const any = firstLegalUci(fen);
-  return any ? { replyUci: any, done: false } : { replyUci: null, done: true };
+  throw retry();
 }
 
 function exerciseView(e: mg.Exercise, kind: MiddlegameKind): MiddlegameExercise {
@@ -105,16 +88,23 @@ function exerciseView(e: mg.Exercise, kind: MiddlegameKind): MiddlegameExercise 
     ...(e.calc_depth_plies !== null ? { plies: e.calc_depth_plies } : {}), difficulty: e.difficulty_rating, structure: e.structure_tag, eco: e.eco_code,
     announcedSan: announced, solveFen: e.tree.solve_fen, requiredMoves: mg.requiredSolverMoves(e), onlyMove: e.tree.only_move,
     prophylaxisPrompt: e.prophylaxis_prompt,
+    ...(kind === 'SOLITAIRE' && e.model ? { model: e.model } : {}),
   };
 }
 
-function endgameView(p: eg.CurriculumPosition): EndgamePosition {
+function endgameView(p: eg.CurriculumPosition, mastery?: eg.EndgameMastery): EndgamePosition {
   return { id: p.id, title: p.title, fen: p.fen, playerColor: p.playerColor, goal: p.goal, verification: p.verification, pieces: p.pieces,
-    explanation: p.explanation, level: p.level, theme: p.theme };
+    explanation: p.explanation, level: p.level, theme: p.theme, ...(mastery ? { mastery } : {}) };
 }
 
 export interface RealTrainingDeps {
   db: Db; time: TimeSource; ids: IdSource; training: CoreTraining; tablebase: TablebasePort;
+  /** Optional account-owned transaction for new repertoire edits, including the cloud outbox request. */
+  repertoireMutation?<T>(edit: (tx: Db) => Promise<T>): Promise<T>;
+  /** Optional account-owned transaction for a permanent replay ticket or answer. */
+  failedReplayMutation?<T>(edit: (tx: Db) => Promise<T>): Promise<T>;
+  /** Read private clock practice within the active account and fair-play fences. */
+  clockPressureRead?<T>(read: (source: Db) => Promise<T>): Promise<T>;
   /** On-device engine (grading alternatives, blind replies, novelty soundness). */
   analysis?: AnalysisProvider | null;
   explorer?: ExplorerPort | null;
@@ -142,8 +132,17 @@ export type RealAnalyticsFacade = Omit<AnalyticsService, 'day30Proposals' | 'acc
 
 export function createRealTraining(d: RealTrainingDeps): RealTrainingFacade {
   const { db, time, ids, training } = d;
+  const repertoireMutation = <T>(edit: (tx: Db) => Promise<T>): Promise<T> => d.repertoireMutation ? d.repertoireMutation(edit) : edit(db);
   let session: SrsSession | null = null;
+  let sessionLeaves: readonly string[] | undefined;
   const allowed = async (what: string) => { await d.assertAnalysisAllowed?.(what); };
+  const readClockPractice = async <T>(read: (source: Db) => Promise<T>): Promise<T> => {
+    if (d.clockPressureRead) return d.clockPressureRead(read);
+    await allowed('Clock practice');
+    const result = await read(db);
+    await allowed('Clock practice');
+    return result;
+  };
   /** Engine for grading, or null while a live game forbids engine use. */
   const engineIfAllowed = async (): Promise<AnalysisProvider | null> => {
     if (!d.analysis) return null;
@@ -154,11 +153,111 @@ export function createRealTraining(d: RealTrainingDeps): RealTrainingFacade {
     db, time, explorer: d.explorer, analysis: d.analysis, isOnline: d.isOnline, hasLichessToken: d.hasLichessToken,
     assertAnalysisAllowed: (what) => allowed(what), budgets: d.budgets, jobs: d.jobs ?? null,
   });
-  const puzzleMode = new Map<string, 'LADDER' | 'WARMUP' | 'FAILED_SET' | 'ROUND'>();
+  type ServedMode = Exclude<TacticsPuzzleMode, 'FAILED'> | 'FAILED_SET';
+  type ServedPuzzle = { puzzleId: string; mode: ServedMode; setId?: string; cycle?: number; warmupStartedAt?: string; blind?: boolean };
+  const modeKey = (mode: TacticsPuzzleMode): ServedMode => mode === 'FAILED' ? 'FAILED_SET' : mode;
+  const servedPuzzle = async (id: string, attempt?: TacticsPuzzleAttempt): Promise<(ServedPuzzle & { attemptId: string }) | null> => {
+    type AuditRow = { id: string; detail: string; created_at: string };
+    const reopen = () => new Error('Open this puzzle again before answering.');
+    let row: AuditRow | undefined;
+    if (attempt !== undefined) {
+      if (!attempt || typeof attempt.attemptId !== 'string' || !attempt.attemptId.trim() ||
+          !['LADDER', 'WARMUP', 'FAILED', 'ROUND'].includes(attempt.mode)) throw reopen();
+      row = await db.get<AuditRow>(`SELECT id,detail,created_at FROM audit_log WHERE id=? AND event='PUZZLE_SERVED'
+        AND json_extract(detail,'$.puzzleId')=? AND json_extract(detail,'$.mode')=?`, [attempt.attemptId, id, modeKey(attempt.mode)]);
+      if (!row) throw reopen();
+    } else {
+      // Older callers can answer a single unambiguous serve. The newest row cannot identify an older open board.
+      const rows = await db.all<AuditRow>(`SELECT id,detail,created_at FROM audit_log WHERE event='PUZZLE_SERVED'
+        AND json_extract(detail,'$.puzzleId')=? ORDER BY rowid DESC LIMIT 2`, [id]);
+      if (rows.length > 1) throw reopen();
+      row = rows[0];
+    }
+    if (!row) return null;
+    const context = json<ServedPuzzle | null>(row.detail, null);
+    if (!context || !['LADDER', 'WARMUP', 'FAILED_SET', 'ROUND'].includes(context.mode)) throw reopen();
+    // Early audit rows lack timing fields. Bind them only when one recorded session covers the serve.
+    if (context.mode === 'WARMUP' && !context.warmupStartedAt && Number.isFinite(Date.parse(row.created_at))) {
+      const [match, other] = await db.all<{ startedAt: string }>(`SELECT DISTINCT json_extract(detail,'$.startedAt') AS startedAt
+        FROM audit_log WHERE event='WARMUP_SESSION' AND created_at <= ?
+        AND json_extract(detail,'$.startedAt') > ? AND json_extract(detail,'$.startedAt') <= ?
+        AND EXISTS (SELECT 1 FROM json_each(audit_log.detail,'$.puzzleIds') WHERE value=?) LIMIT 2`,
+      [row.created_at, cal.addMs(row.created_at, -wp.WARMUP_CAP_MS), row.created_at, id]);
+      if (match && !other) context.warmupStartedAt = match.startedAt;
+    }
+    if (context.mode === 'ROUND' && context.cycle === undefined && context.setId) {
+      const [match, other] = await db.all<{ cycle_number: number }>(`SELECT cycle_number FROM woodpecker_cycles WHERE set_id=?
+        AND started_at<=? AND (completed_at IS NULL OR completed_at>=?) LIMIT 2`, [context.setId, row.created_at, row.created_at]);
+      if (match && !other) context.cycle = match.cycle_number;
+    }
+    return { ...context, attemptId: row.id };
+  };
+  const warmup = async (): Promise<{ startedAt: string; puzzleIds: string[] }> => {
+    const date = cal.localDate(time.nowIso());
+    const existing = await db.get<{ detail: string }>("SELECT detail FROM audit_log WHERE event = 'WARMUP_SESSION' AND json_extract(detail, '$.date') = ? ORDER BY rowid DESC LIMIT 1", [date]);
+    if (existing) return json(existing.detail, { startedAt: time.nowIso(), puzzleIds: [] });
+    const session = await training.tactics.warmup();
+    const state = { date, startedAt: new Date(session.startedAtMs).toISOString(), puzzleIds: session.puzzles.map((p) => p.puzzle_id) };
+    await cal.audit(db, ids, time, 'WARMUP_SESSION', state);
+    return state;
+  };
 
   const openRun = () => cal.dedupeOpenRuns(db);
   const puzzleRow = (id: string) => db.get<wp.PuzzleRow>('SELECT * FROM puzzles WHERE puzzle_id = ?', [id]);
-  const blindThreshold = async () => (await cal.readSettings(db)).blind_submission_threshold;
+  const blindThreshold = async (source = db) => wp.normalizeBlindSubmissionThreshold((await cal.readSettings(source)).blind_submission_threshold);
+  const checkBlindAccess = async (blind: boolean) => { if (blind) await allowed('Blind tactics'); };
+  const packReply = async (row: wp.PuzzleRow, line: string[], silent: boolean): Promise<DrillReply> => {
+    await checkBlindAccess(silent);
+    const reply = await puzzleReply(row, line, silent, silent ? d.analysis ?? null : null, limits());
+    await checkBlindAccess(silent);
+    return reply;
+  };
+  const failedReview = createFailedReplay({
+    db, time, ids, ensureProfile: (tx) => cal.ensureProfile(tx, time), mutate: d.failedReplayMutation,
+    assertCustomAllowed: async () => {
+      if (!d.assertAnalysisAllowed) throw new Error('Custom analysis exercises are unavailable until the live-game safety check is connected.');
+      await d.assertAnalysisAllowed('Using a custom analysis exercise');
+    },
+    pack: {
+      async assertAllowed(id) {
+        const row = await puzzleRow(id);
+        if (row) await checkBlindAccess(wp.isBlindPuzzle(row.rating, await blindThreshold()));
+      },
+      async view(tx, id) {
+        const row = await tx.get<wp.PuzzleRow>('SELECT * FROM puzzles WHERE puzzle_id = ?', [id]);
+        return row ? toPuzzle(row, await blindThreshold(tx)) : null;
+      },
+      async matches(tx, id, exercise) {
+        const row = await tx.get<wp.PuzzleRow>('SELECT * FROM puzzles WHERE puzzle_id = ?', [id]);
+        if (!row) return false;
+        const { fen, solution } = wp.puzzleStart(row);
+        return fen === exercise.fen && solution.length === exercise.solutionUci.length && solution.every((move, index) => move === exercise.solutionUci[index]);
+      },
+      async reply(id, line) {
+        const row = await puzzleRow(id);
+        if (!row) throw new Error('The saved puzzle is unavailable.');
+        return packReply(row, line, wp.isBlindPuzzle(row.rating, await blindThreshold()));
+      },
+      async grade(tx, id, line) {
+        const row = await tx.get<wp.PuzzleRow>('SELECT * FROM puzzles WHERE puzzle_id = ?', [id]);
+        if (!row) throw new Error('The saved puzzle is unavailable.');
+        const blind = wp.isBlindPuzzle(row.rating, await blindThreshold(tx));
+        const { fen } = wp.puzzleStart(row);
+        const { correct, complete, solution } = wp.gradePuzzleSubmission(row, line, blind);
+        if (!line.length || !complete || line.length > solution.length) throw new Error('Complete the puzzle before sending an answer.');
+        if (!blind) wp.replayPuzzleLine(fen, line);
+        return { correct, solutionSan: uciLineToSan(fen, solution) };
+      },
+    },
+    exercise: {
+      reply: (puzzle, line) => journalReply(puzzle.fen, puzzle.solutionUci, line),
+      grade(puzzle, line) {
+        const step = journalReply(puzzle.fen, puzzle.solutionUci, line);
+        if (!line.length || !step.done || step.replyUci || line.length > puzzle.solutionUci.length) throw new Error('Complete the puzzle before sending an answer.');
+        return { correct: isCorrectJournalAnswer(puzzle.fen, puzzle.solutionUci, line), solutionSan: uciLineToSan(puzzle.fen, puzzle.solutionUci) };
+      },
+    },
+  });
 
   const status = async (): Promise<CalibrationStatus> => {
     const p = await cal.ensureProfile(db, time);
@@ -179,29 +278,30 @@ export function createRealTraining(d: RealTrainingDeps): RealTrainingFacade {
 
   const repertoireSummaries = async (): Promise<ArsenalSummary[]> => {
     const reps = await training.repertoire.list();
-    const now = time.nowIso();
+    const now = cal.endOfLocalDay(time.nowIso());
     const out: ArsenalSummary[] = [];
     for (const r of reps) {
       const leaves = await db.get<{ c: number }>(
         'SELECT COUNT(*) AS c FROM repertoire_nodes n WHERE n.repertoire_id = ? AND NOT EXISTS (SELECT 1 FROM repertoire_nodes c WHERE c.parent_id = n.id)', [r.id]);
-      const due = await db.get<{ c: number }>(
-        'SELECT COUNT(*) AS c FROM repertoire_nodes WHERE repertoire_id = ? AND is_player_move = 1 AND srs_next_review_at <= ?', [r.id, now]);
+      const due = await db.all<{ fen_before:string }>(
+        'SELECT fen_before FROM repertoire_nodes WHERE repertoire_id = ? AND is_player_move = 1 AND srs_next_review_at <= ?', [r.id, now]);
       out.push({ id: r.id, name: r.name, color: r.color, coverage: r.coverage, arsenalType: r.arsenal_type, lineCount: Number(leaves?.c ?? 0),
-        retentionPct: r.retention_pct, dueCount: Number(due?.c ?? 0), version: r.version });
+        retentionPct: r.retention_pct, dueCount: new Set(due.map((n)=>positionKey(n.fen_before))).size, version: r.version });
     }
     return out;
   };
 
-  const woodpeckerState = async (): Promise<WoodpeckerState> => {
-    const set = await db.get<wp.WoodpeckerSetRow>("SELECT * FROM woodpecker_sets WHERE status != 'COMPLETED' ORDER BY created_at DESC, rowid DESC LIMIT 1");
+  const woodpeckerState = async (source: Db = db): Promise<WoodpeckerState> => {
+    const set = await source.get<wp.WoodpeckerSetRow>("SELECT * FROM woodpecker_sets WHERE status != 'COMPLETED' ORDER BY created_at DESC, rowid DESC LIMIT 1");
     if (!set) return { setId: null, size: 0, cycle: 0, cycleDays: wp.INITIAL_CYCLE_DAYS, solved: 0, cooldownUntil: null, locked: false, overrideAllowed: true };
-    const size = Number((await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM woodpecker_set_puzzles WHERE set_id = ?', [set.id]))?.c ?? 0);
-    const cyc = set.locked_at ? await wp.currentCycle(db, set.id) : undefined;
-    const attempted = cyc ? Number((await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM woodpecker_attempts WHERE cycle_id = ?', [cyc.id]))?.c ?? 0) : 0;
+    const size = Number((await source.get<{ c: number }>('SELECT COUNT(*) AS c FROM woodpecker_set_puzzles WHERE set_id = ?', [set.id]))?.c ?? 0);
+    const cyc = set.locked_at ? await wp.currentCycle(source, set.id) : undefined;
+    const attempted = cyc ? Number((await source.get<{ c: number }>('SELECT COUNT(*) AS c FROM woodpecker_attempts WHERE cycle_id = ?', [cyc.id]))?.c ?? 0) : 0;
     return {
       setId: set.id, size, cycle: cyc?.cycle_number ?? 0, cycleDays: cyc?.target_duration_days ?? set.initial_cycle_days,
       solved: cyc?.solved_correct ?? 0, cooldownUntil: set.cooldown_until, locked: !!set.locked_at, overrideAllowed: true,
       status: set.status === 'DRAFT' || set.status === 'COOLDOWN' ? set.status : 'ACTIVE', attempted,
+      ...(cyc ? wp.cyclePace(cyc,attempted,time) : {}),
     };
   };
 
@@ -219,23 +319,31 @@ export function createRealTraining(d: RealTrainingDeps): RealTrainingFacade {
       },
       async puzzleTest() {
         const rating = await cal.currentPuzzleRating(db);
-        const rows = await db.all<wp.PuzzleRow>('SELECT * FROM puzzles ORDER BY ABS(rating - ?) LIMIT ?', [rating, cal.DEFAULT_PROTOCOL.puzzleTestCount]);
+        const rows = await db.all<wp.PuzzleRow>('SELECT * FROM puzzles ORDER BY ABS(rating - ?), puzzle_id LIMIT ?', [rating, cal.DEFAULT_PROTOCOL.puzzleTestCount]);
         if (!rows.length) throw new Error('No puzzles are installed yet, so the puzzle test cannot run.');
         const th = await blindThreshold();
-        return rows.sort((a, b) => a.rating - b.rating).map((p) => toPuzzle(p, th));
+        const puzzles = rows.sort((a, b) => a.rating - b.rating).map((p) => toPuzzle(p, th));
+        await checkBlindAccess(puzzles.some((p) => p.blind));
+        return puzzles;
       },
       async submitPuzzleTest(answers) {
         const open = await openRun();
         const run = open?.run_type === 'INITIAL' ? open.id : await training.calibration.start('INITIAL');
         const graded: cal.PuzzleTestAnswer[] = [];
+        const threshold = await blindThreshold();
+        let includesBlind = false;
         for (const a of answers) {
           const p = await puzzleRow(a.puzzleId);
           if (!p) continue;
+          const blind = wp.isBlindPuzzle(p.rating, threshold);
+          if (blind && !includesBlind) await checkBlindAccess(true);
+          includesBlind ||= blind;
           // The whole line is graded (your moves + the auto-played replies); a lone first move only solves one-move puzzles.
           const sub = a.uciLine ?? (a.uci ? [a.uci] : []);
-          graded.push({ puzzleId: p.puzzle_id, puzzleRating: p.rating, correct: wp.gradePuzzleLine(p.fen, json<string[]>(p.moves_uci, []), sub).correct, submittedMoves: sub, timeSpentMs: a.timeMs });
+          graded.push({ puzzleId: p.puzzle_id, puzzleRating: p.rating, correct: wp.gradePuzzleSubmission(p, sub, blind).correct, submittedMoves: sub, timeSpentMs: a.timeMs });
         }
         await training.calibration.submitPuzzleTest(run, graded);
+        await checkBlindAccess(includesBlind);
         return status();
       },
       async complete() {
@@ -248,6 +356,16 @@ export function createRealTraining(d: RealTrainingDeps): RealTrainingFacade {
     },
     repertoire: {
       list: repertoireSummaries,
+      tree: (arsenalId) => lab.repertoireTree(db, arsenalId),
+      addMove: (arsenalId, input) => repertoireMutation((tx) => lab.addTreeMove(tx, ids, time, arsenalId, input)),
+      saveNote: (arsenalId, nodeId, note) => repertoireMutation((tx) => lab.saveTreeNote(tx, time, arsenalId, nodeId, note)),
+      saveTrap: (arsenalId, nodeId, alerts) => repertoireMutation((tx) => lab.saveTreeTrap(tx, time, arsenalId, nodeId, alerts)),
+      pruneLeaf: (arsenalId, nodeId) => repertoireMutation((tx) => lab.pruneTreeLeaf(tx, ids, time, arsenalId, nodeId)),
+      async lines(arsenalId) {
+        return (await training.openings.lineRetention(arsenalId))
+          .sort((a, b) => (a.retentionPct ?? Infinity) - (b.retentionPct ?? Infinity) || b.firstTryReviews - a.firstTryReviews)
+          .map((line) => ({ lineId: line.leafNodeId, sanLine: line.sanLine, retentionPct: line.retentionPct, reviews: line.firstTryReviews }));
+      },
       async importPgn(arsenalId, pgn) {
         await training.repertoire.importPgn(arsenalId, pgn);
         await attachOpeningBriefings(db); // FR-OPEN-02: shipped briefings attach by FEN / ECO
@@ -257,8 +375,9 @@ export function createRealTraining(d: RealTrainingDeps): RealTrainingFacade {
       },
     },
     srs: {
-      async buildSession() {
-        session = await training.srs.buildSession();
+      async buildSession(options = {}) {
+        session = await training.srs.buildSession(options);
+        sessionLeaves = options.lineIds ? [...options.lineIds] : undefined;
         const cards: SrsCard[] = [];
         for (const it of session.items as readonly SessionItem[]) {
           if (it.kind === 'CARD') {
@@ -266,7 +385,7 @@ export function createRealTraining(d: RealTrainingDeps): RealTrainingFacade {
             const b = json<Record<string, unknown>>(node?.concept_briefing, {});
             const briefing = typeof b.summary === 'string' ? b.summary : undefined;
             cards.push({ nodeId: it.nodeId, arsenalId: it.repertoireId, fen: it.fen, playerColor: turnOf(it.fen), moveNumber: fullmove(it.fen),
-              ...(briefing ? { briefing } : {}), firstTime: it.isNew });
+              ...(briefing ? { briefing } : {}), firstTime: it.isNew, ...(it.isNew && node ? { expectedUci: node.uci, expectedSan: node.san } : {}) });
           } else {
             cards.push({ nodeId: `shock:${it.anchorNodeId}`, arsenalId: it.repertoireId, fen: it.fenAfterShock, playerColor: turnOf(it.fenAfterShock),
               moveNumber: fullmove(it.fenAfterShock), isShock: true });
@@ -278,31 +397,37 @@ export function createRealTraining(d: RealTrainingDeps): RealTrainingFacade {
         if (!session) throw new Error('Start an opening session first');
         if (nodeId.startsWith('shock:')) {
           const out = await session.answerShock(nodeId.slice(6), playedUci);
-          const ok = out.winProbDrop === null || out.winProbDrop < 7;
+          const ok = out.winProbDrop !== null && out.winProbDrop < SHOCK_SAVE_THRESHOLD;
           return { correct: ok, expectedSan: '', explanation: out.winProbDrop === null
-            ? `You answered the surprise move with ${out.playerReplySan}. (No engine check was possible.)`
-            : `You answered the surprise move with ${out.playerReplySan}; it cost ${out.winProbDrop.toFixed(1)}% winning chances.`, requeued: false };
+            ? `You answered with ${out.playerReplySan}. This answer has not been checked, so it is not scored.`
+            : `You answered the surprise move with ${out.playerReplySan}; your winning chance fell by ${out.winProbDrop.toFixed(1)} percentage points.`,
+            ...(ok ? { shockDrillId: out.shockDrillId } : {}), requeued: false };
         }
+        const leaves = sessionLeaves;
         const out = await session.review(nodeId, playedUci);
-        return { correct: out.correct, expectedSan: out.expectedSan, ...(out.explanation ? { explanation: out.explanation } : {}), requeued: !out.correct };
+        const offerBridgeFen = out.correct ? await bridgeTailForCard(db, nodeId, leaves) : undefined;
+        return { correct: out.correct, expectedSan: out.expectedSan, ...(out.explanation ? { explanation: out.explanation } : {}),
+          ...(offerBridgeFen ? { offerBridgeFen } : {}), requeued: !out.correct };
+      },
+      async saveShockToRepertoire(shockDrillId) {
+        await repertoireMutation(async (tx) => {
+          const checked = await tx.get(
+            `SELECT 1 FROM shock_drills s JOIN repertoire_nodes a ON a.id = s.repertoire_node_id
+             JOIN repertoires r ON r.id = a.repertoire_id WHERE s.id = ? AND r.is_active = 1
+             AND s.win_prob_drop >= 0 AND s.win_prob_drop < ?`, [shockDrillId, SHOCK_SAVE_THRESHOLD],
+          );
+          if (!checked) throw new Error('Choose a checked reply before saving this line.');
+          await addShockToRepertoire(tx, ids, time, shockDrillId);
+        });
       },
     },
     openings: {
       async debriefs() {
+        await allowed('Opening debrief');
         const rows = await db.all<{ id: string; repertoire_exit_ply: number | null; repertoire_exit_by: 'PLAYER' | 'OPPONENT' | 'NONE' }>(
-          'SELECT id, repertoire_exit_ply, repertoire_exit_by FROM games WHERE repertoire_exit_by IS NOT NULL ORDER BY started_at DESC LIMIT 20');
-        const out: OpeningDebrief[] = [];
-        for (const r of rows) {
-          const lineId = await lab.lineTestFor(db, r.id);
-          if (lineId) {
-            const rep = await lab.lineTestReport(db, r.id, lineId);
-            out.push({ gameId: r.id, exitPly: rep.exitPly, deviatedBy: rep.deviatedBy, ...(rep.playedSan ? { playedSan: rep.playedSan } : {}),
-              ...(rep.bookSan ? { bookSan: rep.bookSan } : {}), ...(rep.idea ? { idea: rep.idea } : {}), lineTest: { lineId, completedLine: rep.completedLine } });
-            continue;
-          }
-          const m = r.repertoire_exit_ply ? await db.get<{ san: string }>('SELECT san FROM game_moves WHERE game_id = ? AND ply = ?', [r.id, r.repertoire_exit_ply]) : undefined;
-          out.push({ gameId: r.id, exitPly: r.repertoire_exit_ply, deviatedBy: r.repertoire_exit_by, ...(m ? { playedSan: m.san } : {}) });
-        }
+          "SELECT id, repertoire_exit_ply, repertoire_exit_by FROM games WHERE status='COMPLETED' AND repertoire_exit_by IS NOT NULL ORDER BY started_at DESC LIMIT 20");
+        const out = await readStoredOpeningDebriefs(db, rows.map((row) => row.id));
+        await allowed('Showing opening debrief');
         return out;
       },
       async lineTestOptions() {
@@ -318,6 +443,7 @@ export function createRealTraining(d: RealTrainingDeps): RealTrainingFacade {
       },
     },
     scouting: {
+      startDrills: (dossierId) => storedKillPrep(db, dossierId),
       async buildDossier(i) {
         let pgnText = i.pgnText ?? '';
         const user = i.lichessUsername?.trim();
@@ -336,10 +462,20 @@ export function createRealTraining(d: RealTrainingDeps): RealTrainingFacade {
           `${dz.gamesAnalyzed} games analysed.`,
           ...dz.weakestLines.map((w) => `As ${w.opponentColor === 'WHITE' ? 'White' : 'Black'} they score ${Math.round(w.opponentScorePct)}% after ${w.sanLine.join(' ')} (${w.games} games).`),
         ];
-        return { id: dz.id, opponentName: dz.opponentName, summary, drillCount: dz.killPrep.length, minutes: dz.killPrep.reduce((n, k) => n + k.minutes, 0) };
+        const drills = playableKillPrep(dz.killPrep);
+        return { id: dz.id, opponentName: dz.opponentName, summary, drillCount: drills.length, minutes: drills.reduce((n, k) => n + k.minutes, 0) };
       },
     },
     middlegame: {
+      clockPressure: {
+        positions: (gameId) => readClockPractice((source) => listClockPressurePositions(source, gameId)),
+        async check(gameId, moveId, uci) {
+          const result = await readClockPractice((source) => checkClockPressureMove(source, gameId, moveId, uci));
+          return { ...result, explanation: 'This was the move saved by the game analysis.' };
+        },
+        published: () => readClockPractice(async (source) => (await listPublishedPressureExercises(source)).map((exercise) => exerciseView(exercise, 'ONLY_MOVE'))),
+        checkPublished: (exerciseId, uci) => readClockPractice((source) => checkPublishedPressureExercise(source, exerciseId, uci)),
+      },
       async list(kind, pillar, filter) {
         const rows = await mg.listExercises(db, { kind, ...(pillar ? { pillar } : {}), ...(filter ?? {}), rating: await cal.currentRating(db) });
         return rows.map((e) => exerciseView(e, kind));
@@ -350,8 +486,15 @@ export function createRealTraining(d: RealTrainingDeps): RealTrainingFacade {
         return mg.exerciseReply(ex, uciLine, { analysis: await engineIfAllowed(), limits: limits() });
       },
       async submit(exerciseId, answer) {
-        const r = await mg.submitAttempt(db, ids, time, { exerciseId, ...answer }, { analysis: await engineIfAllowed(), limits: limits() });
-        return { correct: r.correct, expectedSan: r.expectedSan, explanation: r.explanation, solutionSan: r.solutionSan, alignment: r.alignment, acceptedBy: r.acceptedBy };
+        const model = answer.planChoiceId !== undefined;
+        const assertModelAllowed = () => allowed('Checking and showing a model game decision');
+        if (model) await assertModelAllowed();
+        const r = await mg.submitAttempt(db, ids, time, { exerciseId, ...answer }, { analysis: await engineIfAllowed(), limits: limits(),
+          ...(model ? { beforeModelWrite: assertModelAllowed } : {}) });
+        if (model) await assertModelAllowed();
+        return { correct: r.correct, expectedSan: r.expectedSan, explanation: r.explanation, solutionSan: r.solutionSan,
+          ...(r.alignment === null ? {} : { alignment: r.alignment }), acceptedBy: r.acceptedBy,
+          ...(r.modelAssessment ? { modelAssessment: r.modelAssessment } : {}) };
       },
       pillars: () => mg.pillarProgress(db),
       async weeklyAssessment() {
@@ -373,40 +516,79 @@ export function createRealTraining(d: RealTrainingDeps): RealTrainingFacade {
       },
     },
     tactics: {
+      failedReview,
       async nextPuzzle(mode) {
         let row: wp.PuzzleRow | undefined;
+        let timing: Pick<ServedPuzzle, 'setId' | 'cycle' | 'warmupStartedAt'> = {};
         if (mode === 'ROUND') {
-          const w = await woodpeckerState();
-          row = w.setId && w.status === 'ACTIVE' ? await training.woodpecker.nextPuzzle(w.setId) : undefined;
+          const round = await db.transaction(async (tx) => {
+            const state = await woodpeckerState(tx);
+            if (!state.setId || state.status !== 'ACTIVE') return null;
+            return { row: await wp.nextSetPuzzle(tx, state.setId), setId: state.setId, cycle: state.cycle };
+          });
+          row = round?.row;
+          if (round) timing = { setId: round.setId, cycle: round.cycle };
         } else if (mode === 'LADDER') row = await training.tactics.nextLadder();
-        else if (mode === 'WARMUP') row = (await training.tactics.nextMotif())?.puzzle;
+        else if (mode === 'WARMUP') {
+          const w = await warmup();
+          if (time.nowMs() - Date.parse(w.startedAt) >= wp.WARMUP_CAP_MS) return null;
+          const attempted = new Set((await db.all<{ puzzle_id: string }>("SELECT puzzle_id FROM puzzle_attempts WHERE mode = 'WARMUP' AND attempted_at >= ?", [w.startedAt])).map((x) => x.puzzle_id));
+          const next = w.puzzleIds.find((id) => !attempted.has(id));
+          row = next ? await puzzleRow(next) : undefined;
+          timing = { warmupStartedAt: w.startedAt };
+        }
         else {
           const f = (await training.tactics.failedPuzzles())[0];
           row = f ? await puzzleRow(f.puzzle_id) : undefined;
         }
         if (!row) return null;
-        puzzleMode.set(row.puzzle_id, mode === 'FAILED' ? 'FAILED_SET' : mode);
-        return toPuzzle(row, await blindThreshold());
+        const puzzle = toPuzzle(row, await blindThreshold());
+        await checkBlindAccess(!!puzzle.blind);
+        const context: ServedPuzzle = { puzzleId: row.puzzle_id, mode: modeKey(mode), blind: puzzle.blind, ...timing };
+        const attemptId = await cal.audit(db, ids, time, 'PUZZLE_SERVED', { ...context });
+        await checkBlindAccess(!!puzzle.blind);
+        return { ...puzzle, attemptId };
       },
       async reply(puzzleId, uciLine, opts) {
         const p = await puzzleRow(puzzleId);
         if (!p) throw new Error('Unknown puzzle');
-        const silent = !!opts?.silent || wp.isBlindPuzzle(p.rating, await blindThreshold());
-        return puzzleReply(p, uciLine, silent, silent ? await engineIfAllowed() : null, limits());
+        // Level-check replies are silent without a tactics ticket and use their own assessment context.
+        const context = opts?.silent && opts.attempt === undefined ? null : await servedPuzzle(puzzleId, opts?.attempt);
+        const blind = context?.blind ?? wp.isBlindPuzzle(p.rating, await blindThreshold());
+        return packReply(p, uciLine, !!opts?.silent || blind);
       },
-      async submit(puzzleId, uciLine, timeMs) {
+      async submit(puzzleId, uciLine, timeMs, attempt) {
         const p = await puzzleRow(puzzleId);
         if (!p) throw new Error('Unknown puzzle');
-        const moves = json<string[]>(p.moves_uci, []);
-        const start = moves[0] ? playUci(p.fen, moves[0]) : p.fen;
-        if (puzzleMode.get(puzzleId) === 'ROUND') {
+        const { fen: start } = wp.puzzleStart(p);
+        const context = await servedPuzzle(puzzleId, attempt);
+        if (!context) throw new Error('Choose a puzzle before sending an answer.');
+        const blind = context.blind ?? wp.isBlindPuzzle(p.rating, await blindThreshold());
+        await checkBlindAccess(blind);
+        if (context.mode === 'WARMUP') {
+          const startedAt = Date.parse(context.warmupStartedAt ?? '');
+          if (!Number.isFinite(startedAt) || time.nowMs() - startedAt >= wp.WARMUP_CAP_MS) {
+            const receipt = blind && await db.get("SELECT 1 FROM puzzle_attempts WHERE id=? AND puzzle_id=? AND mode='WARMUP'", [context.attemptId, puzzleId]);
+            if (!receipt) throw new Error('The warm-up has ended. Your earlier answers are saved.');
+          }
+        }
+        if (context.mode === 'ROUND') {
           // A Repeat-rounds puzzle counts toward the round, never toward the puzzle rating.
           const w = await woodpeckerState();
-          if (!w.setId) throw new Error('There is no round in progress.');
-          const r = await training.woodpecker.submit({ setId: w.setId, puzzleId, submittedMoves: uciLine, timeSpentMs: timeMs });
+          if (!context.setId) throw new Error('There is no matching round in progress.');
+          if (w.setId !== context.setId || context.cycle === undefined) {
+            const knownRetry = blind && await db.get(`SELECT 1 FROM woodpecker_attempts a JOIN woodpecker_cycles c ON c.id=a.cycle_id
+              WHERE a.id=? AND a.puzzle_id=? AND c.set_id=?`, [context.attemptId, puzzleId, context.setId]);
+            if (!knownRetry) throw new Error('There is no matching round in progress.');
+          }
+          const r = await training.woodpecker.submit({ setId: context.setId, puzzleId, submittedMoves: uciLine, timeSpentMs: timeMs,
+            servedBlind: blind, expectedCycle: context.cycle, ...(blind ? { attemptId: context.attemptId } : {}) });
+          await checkBlindAccess(blind);
           return { correct: r.correct, solutionSan: uciLineToSan(start, r.solution) };
         }
-        const r = await training.tactics.submit({ puzzleId, mode: (puzzleMode.get(puzzleId) ?? 'LADDER') as 'LADDER' | 'WARMUP' | 'FAILED_SET', submittedMoves: uciLine, timeSpentMs: timeMs });
+        const r = await training.tactics.submit({ puzzleId, mode: context.mode, submittedMoves: uciLine, timeSpentMs: timeMs,
+          servedBlind: blind, ...(blind ? { attemptId: context.attemptId } : {}) });
+        await checkBlindAccess(blind);
         return { correct: r.correct, solutionSan: uciLineToSan(start, r.solution), newRating: r.ratingAfter };
       },
       rating: () => cal.currentPuzzleRating(db),
@@ -418,6 +600,11 @@ export function createRealTraining(d: RealTrainingDeps): RealTrainingFacade {
     },
     woodpecker: {
       state: woodpeckerState,
+      history: () => wp.listCompletedCycles(db),
+      async availableCount() {
+        const rating = await cal.currentPuzzleRating(db);
+        return wp.setInventory(db, rating);
+      },
       async createSet(size) {
         await training.woodpecker.createSet({ title: `Woodpecker ${time.nowIso().slice(0, 10)}`, size, puzzleRating: await cal.currentPuzzleRating(db) });
         return woodpeckerState();
@@ -435,26 +622,40 @@ export function createRealTraining(d: RealTrainingDeps): RealTrainingFacade {
         const rows = await training.journal.due();
         const out: JournalItem[] = [];
         for (const r of rows) {
-          const src = r.source_game_move_id ? await db.get<{ game_id: string }>('SELECT game_id FROM game_moves WHERE id = ?', [r.source_game_move_id]) : undefined;
+          const src = r.source_game_move_id ? await db.get<{ game_id: string; san: string; player_reflection: string | null }>(
+            'SELECT game_id, san, player_reflection FROM game_moves WHERE id = ?', [r.source_game_move_id],
+          ) : undefined;
           const tags = json<string[]>(r.mistake_tags, []);
           const phase: Phase = r.phase ?? detectPhase(r.fen);
           out.push({ id: r.id, fen: r.fen, playerColor: r.player_color, theme: tags[0] ?? phase.toLowerCase(), phase, tier: r.mistake_tier as MistakeTier,
-            streak: r.consecutive_clean_solves, dueAt: r.srs_next_review_at, ...(src ? { sourceGameId: src.game_id } : {}) });
+            streak: r.consecutive_clean_solves, dueAt: r.srs_next_review_at, moves: Math.ceil(json<string[]>(r.best_line_uci, []).length / 2),
+            ...(src ? { sourceGameId: src.game_id, playedSan: src.san } : {}),
+            ...(src?.player_reflection ? { reflection: src.player_reflection } : {}) });
         }
         return out;
       },
-      async submit(itemId, uci) {
+      async reply(itemId, line) {
+        const row = await db.get<{ fen: string; best_line_uci: string }>('SELECT fen, best_line_uci FROM mistake_journal WHERE id = ?', [itemId]);
+        if (!row) throw new Error('Choose a saved mistake to practise.');
+        return journalReply(row.fen, json<string[]>(row.best_line_uci, []), line);
+      },
+      async submit(itemId, line) {
         const row = await db.get<{ fen: string }>('SELECT fen FROM mistake_journal WHERE id = ?', [itemId]);
         if (!row) throw new Error('Unknown journal item');
-        const r = await training.journal.submit(itemId, [uci]);
-        return { correct: r.clean, streak: r.consecutiveCleanSolves, graduated: r.mastered, bestSan: uciLineToSan(row.fen, r.bestLineUci.slice(0, 1))[0] ?? '' };
+        const r = await training.journal.submit(itemId, typeof line === 'string' ? [line] : line);
+        const solutionSan = uciLineToSan(row.fen, r.bestLineUci);
+        return { correct: r.clean, streak: r.consecutiveCleanSolves, graduated: r.mastered, bestSan: solutionSan[0] ?? '', solutionSan };
       },
     },
     endgames: {
-      async curriculum() { return (await eg.curriculum(db)).map(endgameView); },
+      async curriculum() {
+        const positions = await eg.curriculum(db), progress = await eg.curriculumMastery(db, positions);
+        return positions.map((p) => endgameView(p, progress.get(p.id)));
+      },
       async torture() {
         const online = await d.isOnline();
-        return { online, positions: (await eg.tortureList(db, online)).map((p) => ({ ...endgameView(p), available: p.available, reason: p.reason })) };
+        const positions = await eg.tortureList(db, online), progress = await eg.curriculumMastery(db, positions);
+        return { online, positions: positions.map((p) => ({ ...endgameView(p, progress.get(p.id)), available: p.available, reason: p.reason })) };
       },
       async tortureFeedback(gameId) {
         await d.assertAnalysisAllowed?.('Tablebase feedback', { allowEndgameGameId: gameId });
@@ -490,18 +691,27 @@ export function createRealPlans(d: { db: Db; time: TimeSource; ids: IdSource; tr
     await cal.startBaselineIfNeeded(db, time); // D-29: the 30-day baseline starts on the first plan day
     const row = await db.get<{ item_results: string }>('SELECT item_results FROM training_sessions WHERE id = ?', [sessionId]);
     const done = new Set(json<unknown[]>(row?.item_results, []).map(String));
+    const cycle=await db.get<wp.WoodpeckerCycleRow>(`SELECT c.* FROM woodpecker_cycles c JOIN woodpecker_sets s ON s.id=c.set_id
+      WHERE s.status='ACTIVE' AND c.completed_at IS NULL ORDER BY c.started_at DESC,c.rowid DESC LIMIT 1`);
+    const roundAttempts=cycle?Number((await db.get<{n:number}>('SELECT COUNT(*) AS n FROM woodpecker_attempts WHERE cycle_id=?',[cycle.id]))?.n??0):0;
+    const pace=cycle?wp.cyclePace(cycle,roundAttempts,time):null;
     const steps = day.items.map((it) => {
       const kind = ITEM_KIND[it.type];
+      if(kind==='WARMUP'&&cycle&&pace&&cycle.total_puzzles>roundAttempts){
+        const targetCount=Math.min(cycle.total_puzzles-roundAttempts,pace.targetToday,Math.max(1,Math.floor(it.minutes/3)));
+        return{kind,title:`Round practice · pace ${pace.targetToday} puzzles today`,minutes:it.minutes,done:done.has(kind),target:'tactics' as const,targetTab:'woodpecker',targetCount};
+      }
       const target: RouteName = kind === 'WARMUP' ? 'tactics' : kind === 'SPARRING' ? 'play' : kind === 'REVIEW' ? 'review' : day.focus ? FOCUS_ROUTE[day.focus] : 'openings';
       const title = kind === 'FOCUS' && day.focus ? (/LIGHT/.test(it.module) ? 'Light opening review' : `${FOCUS_LABEL[day.focus]} practice`) : ITEM_TITLE[kind];
-      return { kind, title, minutes: it.minutes, done: done.has(kind), target };
+      return { kind, title, minutes: it.minutes, done: done.has(kind), target, ...(it.targetCount ? {targetCount:it.targetCount} : {}) };
     });
     return { date: day.date, steps, focus: day.focus ? FOCUS_LABEL[day.focus] : 'Rest', restDay: day.rest };
   };
   const tournament = async (): Promise<Tournament | null> => {
     const t = (await cal.readSettings(db)).tournament;
     if (!t) return null;
-    const daysLeft = Math.max(0, plan.daysBetween(plan.dateOnly(time.nowIso()), t.date));
+    const daysLeft = plan.daysBetween(plan.dateOnly(time.nowIso()), t.date);
+    if(daysLeft<0)return null;
     const ph = plan.countdownDay(daysLeft, false).phase;
     const phase: Tournament['phase'] = ph === 'SHARPEN' ? 'SHARPEN' : ph === 'TAPER' ? 'TAPER' : ph === 'BUILD' || ph === 'NONE' ? 'BUILD' : 'EVENT_WEEK';
     return { name: t.name, date: t.date, daysLeft, phase };
@@ -580,6 +790,12 @@ export function createRealAnalytics(d: { db: Db; time: TimeSource; training: Cor
     const series = async (source: string) => (await db.all<{ recorded_at: string; rating: number }>(
       'SELECT recorded_at, rating FROM rating_history WHERE source = ? AND recorded_at >= ? ORDER BY recorded_at', [source, since]))
       .map((r) => ({ date: r.recorded_at.slice(0, 10), value: r.rating }));
+    // Date arithmetic handles older ISO timestamps without fractional seconds too.
+    // Show actual saved estimates only: no current-profile seed or future samples.
+    const calibratedRating = await db.all<TrendPoint>(
+      `SELECT date(recorded_at) AS date, rating AS value FROM rating_history
+       WHERE source = 'APP_CALIBRATED' AND julianday(recorded_at) >= julianday(?)
+         AND julianday(recorded_at) <= julianday(?) ORDER BY julianday(recorded_at), id`, [since, time.nowIso()]);
     const byDay = new Map<string, number[]>();
     for (const m of mine) if (m.source.startsWith('IN_APP_')) { const k = m.started_at.slice(0, 10); byDay.set(k, [...(byDay.get(k) ?? []), moveAccuracy(m.win_prob_drop!)]); }
     const retention = (await db.all<{ d: string; pct: number }>(
@@ -594,7 +810,7 @@ export function createRealAnalytics(d: { db: Db; time: TimeSource; training: Cor
         .map((m) => ({ complexity: m.complexity_index!, seconds: Math.round(m.time_spent_ms! / 1000), flag: m.time_flag })),
       stamina,
       trends: {
-        retention, puzzleRating: await series('APP_PUZZLE'),
+        retention, calibratedRating, puzzleRating: await series('APP_PUZZLE'),
         sparringAccuracy: [...byDay.entries()].sort().map(([date, xs]) => ({ date, value: avg(xs)! })),
         lichessRating: await series('LICHESS_RAPID'),
       },
@@ -616,7 +832,7 @@ export function createRealAnalytics(d: { db: Db; time: TimeSource; training: Cor
       const phaseRows = w.phaseMatrix.map((r) => [r.phase.toLowerCase(), r.quiet === null ? '—' : `${r.quiet}%`, r.sharp === null ? '—' : `${r.sharp}%`]);
       if (format === 'pdf') {
         const blocks: PdfBlock[] = [
-          { kind: 'h1', text: 'Chess Instinct — self-report' },
+          { kind: 'h1', text: `${APP_NAME} — self-report` },
           { kind: 'small', text: `Generated ${date} on the phone from your own training data (last 30 days). Numbers are reported honestly; no app can promise results.` },
           { kind: 'p', text: `Readiness: ${w.readiness === null ? 'not measured yet' : `${w.readiness}/100`}${w.baselineDay !== null ? ` · baseline day ${w.baselineDay} of 30 (measuring, not judging)` : ''}` },
           { kind: 'h2', text: 'Targets (KPIs)' },
@@ -630,10 +846,10 @@ export function createRealAnalytics(d: { db: Db; time: TimeSource; training: Cor
           { kind: 'h2', text: 'Endgame sparring' },
           { kind: 'p', text: `${egS.games} games · conversion ${pct(egS.conversionRate)}${egS.avgConversionMoves !== null ? ` (avg ${egS.avgConversionMoves} moves)` : ''} · fortress/hold ${pct(egS.fortressRate)} · 50-move incidents ${egS.fiftyMoveIncidents}` },
         ];
-        return { fileName: `self-report-${date}.pdf`, mime: 'application/pdf', data: buildPdf(blocks, { title: 'Chess Instinct self-report', footer: `Chess Instinct self-report ${date}`, creationDate: new Date(time.nowMs()) }) };
+        return { fileName: `self-report-${date}.pdf`, mime: 'application/pdf', data: buildPdf(blocks, { title: `${APP_NAME} self-report`, footer: `${APP_NAME} self-report ${date}`, creationDate: new Date(time.nowMs()) }) };
       }
       const md = [
-        '# Chess Instinct — self-report', '', `Generated: ${date}`, `Readiness: ${w.readiness === null ? 'not measured yet' : `${w.readiness}/100`}`, '',
+        `# ${APP_NAME} — self-report`, '', `Generated: ${date}`, `Readiness: ${w.readiness === null ? 'not measured yet' : `${w.readiness}/100`}`, '',
         '## KPIs', ...w.kpis.map((k) => `- ${k.id} ${k.label}: ${k.current ?? '—'}${k.unit} (target ${k.target ?? '—'})`), '',
         '## Biggest leaks', ...(w.pareto.length ? w.pareto.map((p) => `- ${p.theme}: ${p.count} times`) : ['- No analysed mistakes yet.']), '',
         '## Middlegame (this week)', `- ${mgA.attempts} exercises, pass rate ${pct(mgA.passRate)}${mgA.needsWork ? ' (needs work)' : ''}`, '',

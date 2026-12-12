@@ -1,0 +1,1307 @@
+{
+  "source": "Original Chess Instinct beginner lessons; chess positions adapted from repository OWN-WORK content; legal moves replayed with chessops",
+  "levels": [
+    {
+      "number": 1,
+      "name": "Meet your pieces",
+      "goal": "A bishop slides across squares that touch at a corner.",
+      "lessonIds": [
+        "lesson-01",
+        "lesson-02",
+        "lesson-03"
+      ]
+    },
+    {
+      "number": 2,
+      "name": "Move the big pieces",
+      "goal": "A king takes one step and must stay out of danger.",
+      "lessonIds": [
+        "lesson-04",
+        "lesson-05",
+        "lesson-06"
+      ]
+    },
+    {
+      "number": 3,
+      "name": "Make safe captures",
+      "goal": "When the king is attacked, make it safe on this move.",
+      "lessonIds": [
+        "lesson-07",
+        "lesson-08",
+        "lesson-09"
+      ]
+    },
+    {
+      "number": 4,
+      "name": "Guard your team",
+      "goal": "Before taking a piece, check what can take yours back.",
+      "lessonIds": [
+        "lesson-10",
+        "lesson-11",
+        "lesson-12"
+      ]
+    },
+    {
+      "number": 5,
+      "name": "Find two threats",
+      "goal": "A skewer checks the front piece so you can take the piece behind it.",
+      "lessonIds": [
+        "lesson-13",
+        "lesson-14",
+        "lesson-15"
+      ]
+    },
+    {
+      "number": 6,
+      "name": "Keep kings safe",
+      "goal": "Get the king away from the open middle of the board.",
+      "lessonIds": [
+        "lesson-16",
+        "lesson-17",
+        "lesson-18"
+      ]
+    },
+    {
+      "number": 7,
+      "name": "Build an opening",
+      "goal": "Castling moves your king and rook together to safer squares.",
+      "lessonIds": [
+        "lesson-19",
+        "lesson-20",
+        "lesson-21"
+      ]
+    },
+    {
+      "number": 8,
+      "name": "Make a plan",
+      "goal": "Before moving, look at what the other side wants to do.",
+      "lessonIds": [
+        "lesson-22",
+        "lesson-23",
+        "lesson-24"
+      ]
+    },
+    {
+      "number": 9,
+      "name": "Finish the game",
+      "goal": "Your king must help your pawn reach the last row.",
+      "lessonIds": [
+        "lesson-25",
+        "lesson-26",
+        "lesson-27"
+      ]
+    },
+    {
+      "number": 10,
+      "name": "Use what you know",
+      "goal": "Name the threat before you choose your answer.",
+      "lessonIds": [
+        "lesson-28",
+        "lesson-29",
+        "lesson-30"
+      ]
+    }
+  ],
+  "lessons": [
+    {
+      "id": "lesson-01",
+      "level": 1,
+      "title": "Pawn steps",
+      "purpose": "Pawns move forward and take pieces across a corner.",
+      "minutes": 3,
+      "summary": "Pawns move forward and take pieces across a corner.",
+      "steps": [
+        {
+          "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the pawn to e4. Pawns move forward and take pieces across a corner.",
+          "acceptedUci": [
+            "e2e4"
+          ],
+          "hint": "Find the pawn on e2, then look at e4.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from e2 to e4."
+        },
+        {
+          "fen": "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
+          "playerColor": "BLACK",
+          "instruction": "Black: move the pawn to e5. Pawns move forward and take pieces across a corner.",
+          "acceptedUci": [
+            "e7e5"
+          ],
+          "hint": "Find the pawn on e7, then look at e5.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from e7 to e5."
+        },
+        {
+          "fen": "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2",
+          "playerColor": "WHITE",
+          "instruction": "White: move the pawn to d4. Pawns move forward and take pieces across a corner.",
+          "acceptedUci": [
+            "d2d4"
+          ],
+          "hint": "Find the pawn on d2, then look at d4.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from d2 to d4."
+        }
+      ]
+    },
+    {
+      "id": "lesson-02",
+      "level": 1,
+      "title": "Knight jumps",
+      "purpose": "A knight jumps two squares one way and one square sideways.",
+      "minutes": 3,
+      "summary": "A knight jumps two squares one way and one square sideways.",
+      "steps": [
+        {
+          "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the knight to f3. A knight jumps two squares one way and one square sideways.",
+          "acceptedUci": [
+            "g1f3"
+          ],
+          "hint": "Find the knight on g1, then look at f3.",
+          "wrongMove": "That move does not practise this idea. Move the knight from g1 to f3."
+        },
+        {
+          "fen": "rnbqkbnr/pppppppp/8/8/8/5N2/PPPPPPPP/RNBQKB1R b KQkq - 1 1",
+          "playerColor": "BLACK",
+          "instruction": "Black: move the knight to c6. A knight jumps two squares one way and one square sideways.",
+          "acceptedUci": [
+            "b8c6"
+          ],
+          "hint": "Find the knight on b8, then look at c6.",
+          "wrongMove": "That move does not practise this idea. Move the knight from b8 to c6."
+        },
+        {
+          "fen": "r1bqkbnr/pppppppp/2n5/8/8/5N2/PPPPPPPP/RNBQKB1R w KQkq - 2 2",
+          "playerColor": "WHITE",
+          "instruction": "White: move the knight to c3. A knight jumps two squares one way and one square sideways.",
+          "acceptedUci": [
+            "b1c3"
+          ],
+          "hint": "Find the knight on b1, then look at c3.",
+          "wrongMove": "That move does not practise this idea. Move the knight from b1 to c3."
+        }
+      ]
+    },
+    {
+      "id": "lesson-03",
+      "level": 1,
+      "title": "Bishop paths",
+      "purpose": "A bishop slides across squares that touch at a corner.",
+      "minutes": 3,
+      "summary": "A bishop slides across squares that touch at a corner.",
+      "steps": [
+        {
+          "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the pawn to e4. A bishop slides across squares that touch at a corner.",
+          "acceptedUci": [
+            "e2e4"
+          ],
+          "hint": "Find the pawn on e2, then look at e4.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from e2 to e4."
+        },
+        {
+          "fen": "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
+          "playerColor": "BLACK",
+          "instruction": "Black: move the pawn to e5. A bishop slides across squares that touch at a corner.",
+          "acceptedUci": [
+            "e7e5"
+          ],
+          "hint": "Find the pawn on e7, then look at e5.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from e7 to e5."
+        },
+        {
+          "fen": "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2",
+          "playerColor": "WHITE",
+          "instruction": "White: move the bishop to c4. A bishop slides across squares that touch at a corner.",
+          "acceptedUci": [
+            "f1c4"
+          ],
+          "hint": "Find the bishop on f1, then look at c4.",
+          "wrongMove": "That move does not practise this idea. Move the bishop from f1 to c4."
+        }
+      ]
+    },
+    {
+      "id": "lesson-04",
+      "level": 2,
+      "title": "Rook paths",
+      "purpose": "A rook slides along a row or a column.",
+      "minutes": 3,
+      "summary": "A rook slides along a row or a column.",
+      "steps": [
+        {
+          "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the pawn to h4. A rook slides along a row or a column.",
+          "acceptedUci": [
+            "h2h4"
+          ],
+          "hint": "Find the pawn on h2, then look at h4.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from h2 to h4."
+        },
+        {
+          "fen": "rnbqkbnr/pppppppp/8/8/7P/8/PPPPPPP1/RNBQKBNR b KQkq - 0 1",
+          "playerColor": "BLACK",
+          "instruction": "Black: move the pawn to h5. A rook slides along a row or a column.",
+          "acceptedUci": [
+            "h7h5"
+          ],
+          "hint": "Find the pawn on h7, then look at h5.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from h7 to h5."
+        },
+        {
+          "fen": "rnbqkbnr/ppppppp1/8/7p/7P/8/PPPPPPP1/RNBQKBNR w KQkq - 0 2",
+          "playerColor": "WHITE",
+          "instruction": "White: move the rook to h3. A rook slides along a row or a column.",
+          "acceptedUci": [
+            "h1h3"
+          ],
+          "hint": "Find the rook on h1, then look at h3.",
+          "wrongMove": "That move does not practise this idea. Move the rook from h1 to h3."
+        }
+      ]
+    },
+    {
+      "id": "lesson-05",
+      "level": 2,
+      "title": "Queen paths",
+      "purpose": "A queen can slide along a row, a column or across corners.",
+      "minutes": 3,
+      "summary": "A queen can slide along a row, a column or across corners.",
+      "steps": [
+        {
+          "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the pawn to e4. A queen can slide along a row, a column or across corners.",
+          "acceptedUci": [
+            "e2e4"
+          ],
+          "hint": "Find the pawn on e2, then look at e4.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from e2 to e4."
+        },
+        {
+          "fen": "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
+          "playerColor": "BLACK",
+          "instruction": "Black: move the pawn to e5. A queen can slide along a row, a column or across corners.",
+          "acceptedUci": [
+            "e7e5"
+          ],
+          "hint": "Find the pawn on e7, then look at e5.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from e7 to e5."
+        },
+        {
+          "fen": "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2",
+          "playerColor": "WHITE",
+          "instruction": "White: move the queen to h5. A queen can slide along a row, a column or across corners.",
+          "acceptedUci": [
+            "d1h5"
+          ],
+          "hint": "Find the queen on d1, then look at h5.",
+          "wrongMove": "That move does not practise this idea. Move the queen from d1 to h5."
+        }
+      ]
+    },
+    {
+      "id": "lesson-06",
+      "level": 2,
+      "title": "King steps",
+      "purpose": "A king takes one step and must stay out of danger.",
+      "minutes": 3,
+      "summary": "A king takes one step and must stay out of danger.",
+      "steps": [
+        {
+          "fen": "4k3/7p/8/8/8/8/P7/4K3 w - - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the king to f2. A king takes one step and must stay out of danger.",
+          "acceptedUci": [
+            "e1f2"
+          ],
+          "hint": "Find the king on e1, then look at f2.",
+          "wrongMove": "That move does not practise this idea. Move the king from e1 to f2."
+        },
+        {
+          "fen": "3k4/p7/8/8/8/8/7P/3K4 w - - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the king to c2. A king takes one step and must stay out of danger.",
+          "acceptedUci": [
+            "d1c2"
+          ],
+          "hint": "Find the king on d1, then look at c2.",
+          "wrongMove": "Move the king from d1 to c2 to practise this idea."
+        },
+        {
+          "fen": "4k3/p7/8/8/8/8/7P/4K3 b - - 0 1",
+          "playerColor": "BLACK",
+          "instruction": "Black: move the king to f7. A king takes one step and must stay out of danger.",
+          "acceptedUci": [
+            "e8f7"
+          ],
+          "hint": "Find the king on e8, then look at f7.",
+          "wrongMove": "Move the king from e8 to f7 to practise this idea."
+        }
+      ]
+    },
+    {
+      "id": "lesson-07",
+      "level": 3,
+      "title": "Take a pawn",
+      "purpose": "Land on an enemy piece to take it off the board.",
+      "minutes": 3,
+      "summary": "Land on an enemy piece to take it off the board.",
+      "steps": [
+        {
+          "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the pawn to e4. Land on an enemy piece to take it off the board.",
+          "acceptedUci": [
+            "e2e4"
+          ],
+          "hint": "Find the pawn on e2, then look at e4.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from e2 to e4."
+        },
+        {
+          "fen": "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
+          "playerColor": "BLACK",
+          "instruction": "Black: move the pawn to d5. Land on an enemy piece to take it off the board.",
+          "acceptedUci": [
+            "d7d5"
+          ],
+          "hint": "Find the pawn on d7, then look at d5.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from d7 to d5."
+        },
+        {
+          "fen": "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2",
+          "playerColor": "WHITE",
+          "instruction": "White: move the pawn to d5. Land on an enemy piece to take it off the board.",
+          "acceptedUci": [
+            "e4d5"
+          ],
+          "hint": "Find the pawn on e4, then look at d5.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from e4 to d5."
+        }
+      ]
+    },
+    {
+      "id": "lesson-08",
+      "level": 3,
+      "title": "Take with a knight",
+      "purpose": "A knight can jump over pieces to take a target.",
+      "minutes": 3,
+      "summary": "A knight can jump over pieces to take a target.",
+      "steps": [
+        {
+          "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the pawn to e4. A knight can jump over pieces to take a target.",
+          "acceptedUci": [
+            "e2e4"
+          ],
+          "hint": "Find the pawn on e2, then look at e4.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from e2 to e4."
+        },
+        {
+          "fen": "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2",
+          "playerColor": "WHITE",
+          "instruction": "White: move the knight to f3. A knight can jump over pieces to take a target.",
+          "acceptedUci": [
+            "g1f3"
+          ],
+          "hint": "Find the knight on g1, then look at f3.",
+          "wrongMove": "That move does not practise this idea. Move the knight from g1 to f3."
+        },
+        {
+          "fen": "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3",
+          "playerColor": "WHITE",
+          "instruction": "White: move the knight to e5. A knight can jump over pieces to take a target.",
+          "acceptedUci": [
+            "f3e5"
+          ],
+          "hint": "Find the knight on f3, then look at e5.",
+          "wrongMove": "That move does not practise this idea. Move the knight from f3 to e5."
+        }
+      ]
+    },
+    {
+      "id": "lesson-09",
+      "level": 3,
+      "title": "Get out of check",
+      "purpose": "When the king is attacked, make it safe on this move.",
+      "minutes": 3,
+      "summary": "When the king is attacked, make it safe on this move.",
+      "steps": [
+        {
+          "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the pawn to e4. When the king is attacked, make it safe on this move.",
+          "acceptedUci": [
+            "e2e4"
+          ],
+          "hint": "Find the pawn on e2, then look at e4.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from e2 to e4."
+        },
+        {
+          "fen": "rnbqkbnr/pppp1ppp/8/4p2Q/4P3/8/PPPP1PPP/RNB1KBNR b KQkq - 1 2",
+          "playerColor": "BLACK",
+          "instruction": "Black: move the knight to c6. When the king is attacked, make it safe on this move.",
+          "acceptedUci": [
+            "b8c6"
+          ],
+          "hint": "Find the knight on b8, then look at c6.",
+          "wrongMove": "That move does not practise this idea. Move the knight from b8 to c6."
+        },
+        {
+          "fen": "r1bqkbnr/pppp1Qpp/2n5/4p3/4P3/8/PPPP1PPP/RNB1KBNR b KQkq - 0 3",
+          "playerColor": "BLACK",
+          "instruction": "Black: move the king to f7. When the king is attacked, make it safe on this move.",
+          "acceptedUci": [
+            "e8f7"
+          ],
+          "hint": "Find the king on e8, then look at f7.",
+          "wrongMove": "That move does not practise this idea. Move the king from e8 to f7."
+        }
+      ]
+    },
+    {
+      "id": "lesson-10",
+      "level": 4,
+      "title": "Guard a pawn",
+      "purpose": "A piece is guarded when another piece could take back.",
+      "minutes": 3,
+      "summary": "A piece is guarded when another piece could take back.",
+      "steps": [
+        {
+          "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the pawn to e4. A piece is guarded when another piece could take back.",
+          "acceptedUci": [
+            "e2e4"
+          ],
+          "hint": "Find the pawn on e2, then look at e4.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from e2 to e4."
+        },
+        {
+          "fen": "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2",
+          "playerColor": "WHITE",
+          "instruction": "White: move the pawn to d3. A piece is guarded when another piece could take back.",
+          "acceptedUci": [
+            "d2d3"
+          ],
+          "hint": "Find the pawn on d2, then look at d3.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from d2 to d3."
+        },
+        {
+          "fen": "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/3P4/PPP2PPP/RNBQKBNR w KQkq - 1 3",
+          "playerColor": "WHITE",
+          "instruction": "White: move the knight to d2. A piece is guarded when another piece could take back.",
+          "acceptedUci": [
+            "b1d2"
+          ],
+          "hint": "Find the knight on b1, then look at d2.",
+          "wrongMove": "That move does not practise this idea. Move the knight from b1 to d2."
+        }
+      ]
+    },
+    {
+      "id": "lesson-11",
+      "level": 4,
+      "title": "Bring a friend",
+      "purpose": "Two pieces can work together to guard a square.",
+      "minutes": 3,
+      "summary": "Two pieces can work together to guard a square.",
+      "steps": [
+        {
+          "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the pawn to d4. Two pieces can work together to guard a square.",
+          "acceptedUci": [
+            "d2d4"
+          ],
+          "hint": "Find the pawn on d2, then look at d4.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from d2 to d4."
+        },
+        {
+          "fen": "rnbqkbnr/ppp1pppp/8/3p4/3P4/8/PPP1PPPP/RNBQKBNR w KQkq - 0 2",
+          "playerColor": "WHITE",
+          "instruction": "White: move the knight to f3. Two pieces can work together to guard a square.",
+          "acceptedUci": [
+            "g1f3"
+          ],
+          "hint": "Find the knight on g1, then look at f3.",
+          "wrongMove": "That move does not practise this idea. Move the knight from g1 to f3."
+        },
+        {
+          "fen": "rnbqkb1r/ppp1pppp/5n2/3p4/3P4/5N2/PPP1PPPP/RNBQKB1R w KQkq - 2 3",
+          "playerColor": "WHITE",
+          "instruction": "White: move the pawn to e3. Two pieces can work together to guard a square.",
+          "acceptedUci": [
+            "e2e3"
+          ],
+          "hint": "Find the pawn on e2, then look at e3.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from e2 to e3."
+        }
+      ]
+    },
+    {
+      "id": "lesson-12",
+      "level": 4,
+      "title": "Choose a fair trade",
+      "purpose": "Before taking a piece, check what can take yours back.",
+      "minutes": 3,
+      "summary": "Before taking a piece, check what can take yours back.",
+      "steps": [
+        {
+          "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the pawn to e4. Before taking a piece, check what can take yours back.",
+          "acceptedUci": [
+            "e2e4"
+          ],
+          "hint": "Find the pawn on e2, then look at e4.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from e2 to e4."
+        },
+        {
+          "fen": "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2",
+          "playerColor": "WHITE",
+          "instruction": "White: move the pawn to d5. Before taking a piece, check what can take yours back.",
+          "acceptedUci": [
+            "e4d5"
+          ],
+          "hint": "Find the pawn on e4, then look at d5.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from e4 to d5."
+        },
+        {
+          "fen": "rnb1kbnr/ppp1pppp/8/3q4/8/8/PPPP1PPP/RNBQKBNR w KQkq - 0 3",
+          "playerColor": "WHITE",
+          "instruction": "White: move the knight to c3. Before taking a piece, check what can take yours back.",
+          "acceptedUci": [
+            "b1c3"
+          ],
+          "hint": "Find the knight on b1, then look at c3.",
+          "wrongMove": "That move does not practise this idea. Move the knight from b1 to c3."
+        }
+      ]
+    },
+    {
+      "id": "lesson-13",
+      "level": 5,
+      "title": "Two targets at once",
+      "purpose": "A fork is one piece attacking two targets at once.",
+      "minutes": 3,
+      "summary": "A fork is one piece attacking two targets at once.",
+      "steps": [
+        {
+          "fen": "r1bq1rnk/6b1/3p2p1/PRpP1pp1/P1P1p2N/6P1/3BBP1P/3QR1K1 w - - 0 22",
+          "playerColor": "WHITE",
+          "instruction": "White: move the knight to g6. A fork is one piece attacking two targets at once.",
+          "acceptedUci": [
+            "h4g6"
+          ],
+          "hint": "Find the knight on h4, then look at g6.",
+          "wrongMove": "That move does not practise this idea. Move the knight from h4 to g6."
+        },
+        {
+          "fen": "knr1qb1r/1b6/1p2p3/1pp1PpRP/N2p1P1P/1P6/P1PBB3/1K1RQ3 w - - 0 22",
+          "playerColor": "WHITE",
+          "instruction": "White: move the knight to b6. A fork is one piece attacking two targets at once.",
+          "acceptedUci": [
+            "a4b6"
+          ],
+          "hint": "Find the knight on a4, then look at b6.",
+          "wrongMove": "Move the knight from a4 to b6 to practise this idea."
+        },
+        {
+          "fen": "3qr1k1/3bbp1p/6p1/p1p1P2n/prPp1PP1/3P2P1/6B1/R1BQ1RNK b - - 0 22",
+          "playerColor": "BLACK",
+          "instruction": "Black: move the knight to g3. A fork is one piece attacking two targets at once.",
+          "acceptedUci": [
+            "h5g3"
+          ],
+          "hint": "Find the knight on h5, then look at g3.",
+          "wrongMove": "Move the knight from h5 to g3 to practise this idea."
+        }
+      ]
+    },
+    {
+      "id": "lesson-14",
+      "level": 5,
+      "title": "A piece cannot move away",
+      "purpose": "A pin ties a piece to a more important piece behind it.",
+      "minutes": 3,
+      "summary": "A pin ties a piece to a more important piece behind it.",
+      "steps": [
+        {
+          "fen": "4b1k1/7p/4qpp1/p3P1r1/1p4P1/4Q2P/P4P1K/3B4 w - - 0 34",
+          "playerColor": "WHITE",
+          "instruction": "White: move the bishop to b3. A pin ties a piece to a more important piece behind it.",
+          "acceptedUci": [
+            "d1b3"
+          ],
+          "hint": "Find the bishop on d1, then look at b3.",
+          "wrongMove": "That move does not practise this idea. Move the bishop from d1 to b3."
+        },
+        {
+          "fen": "1k1b4/p7/1ppq4/1r1P3p/1P4p1/P2Q4/K1P4P/4B3 w - - 0 34",
+          "playerColor": "WHITE",
+          "instruction": "White: move the bishop to g3. A pin ties a piece to a more important piece behind it.",
+          "acceptedUci": [
+            "e1g3"
+          ],
+          "hint": "Find the bishop on e1, then look at g3.",
+          "wrongMove": "Move the bishop from e1 to g3 to practise this idea."
+        },
+        {
+          "fen": "3b4/p4p1k/4q2p/1P4p1/P3p1R1/4QPP1/7P/4B1K1 b - - 0 34",
+          "playerColor": "BLACK",
+          "instruction": "Black: move the bishop to b6. A pin ties a piece to a more important piece behind it.",
+          "acceptedUci": [
+            "d8b6"
+          ],
+          "hint": "Find the bishop on d8, then look at b6.",
+          "wrongMove": "Move the bishop from d8 to b6 to practise this idea."
+        }
+      ]
+    },
+    {
+      "id": "lesson-15",
+      "level": 5,
+      "title": "Move the front piece, win the one behind",
+      "purpose": "A skewer checks the front piece so you can take the piece behind it.",
+      "minutes": 3,
+      "summary": "A skewer checks the front piece so you can take the piece behind it.",
+      "steps": [
+        {
+          "fen": "4q3/4k3/8/8/8/8/8/R5K1 w - - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the rook to e1. A skewer checks the front piece so you can take the piece behind it.",
+          "acceptedUci": [
+            "a1e1"
+          ],
+          "hint": "Find the rook on a1, then look at e1.",
+          "wrongMove": "That move does not practise this idea. Move the rook from a1 to e1."
+        },
+        {
+          "fen": "3q4/3k4/8/8/8/8/8/1K5R w - - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the rook to d1. A skewer checks the front piece so you can take the piece behind it.",
+          "acceptedUci": [
+            "h1d1"
+          ],
+          "hint": "Find the rook on h1, then look at d1.",
+          "wrongMove": "Move the rook from h1 to d1 to practise this idea."
+        },
+        {
+          "fen": "r5k1/8/8/8/8/8/4K3/4Q3 b - - 0 1",
+          "playerColor": "BLACK",
+          "instruction": "Black: move the rook to e8. A skewer checks the front piece so you can take the piece behind it.",
+          "acceptedUci": [
+            "a8e8"
+          ],
+          "hint": "Find the rook on a8, then look at e8.",
+          "wrongMove": "Move the rook from a8 to e8 to practise this idea."
+        }
+      ]
+    },
+    {
+      "id": "lesson-16",
+      "level": 6,
+      "title": "Look for a finishing check",
+      "purpose": "Checkmate means a checked king has no safe answer.",
+      "minutes": 3,
+      "summary": "Checkmate means a checked king has no safe answer.",
+      "steps": [
+        {
+          "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the pawn to e4. Checkmate means a checked king has no safe answer.",
+          "acceptedUci": [
+            "e2e4"
+          ],
+          "hint": "Find the pawn on e2, then look at e4.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from e2 to e4."
+        },
+        {
+          "fen": "rnbqkbnr/pppp1ppp/8/4p3/2B1P3/8/PPPP1PPP/RNBQK1NR b KQkq - 1 2",
+          "playerColor": "BLACK",
+          "instruction": "Black: move the knight to c6. Checkmate means a checked king has no safe answer.",
+          "acceptedUci": [
+            "b8c6"
+          ],
+          "hint": "Find the knight on b8, then look at c6.",
+          "wrongMove": "That move does not practise this idea. Move the knight from b8 to c6."
+        },
+        {
+          "fen": "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4",
+          "playerColor": "WHITE",
+          "instruction": "White: move the queen to f7. Checkmate means a checked king has no safe answer.",
+          "acceptedUci": [
+            "h5f7"
+          ],
+          "hint": "Find the queen on h5, then look at f7.",
+          "wrongMove": "That move does not practise this idea. Move the queen from h5 to f7."
+        }
+      ]
+    },
+    {
+      "id": "lesson-17",
+      "level": 6,
+      "title": "Keep a way out",
+      "purpose": "Your king sometimes needs an empty square to escape.",
+      "minutes": 3,
+      "summary": "Your king sometimes needs an empty square to escape.",
+      "steps": [
+        {
+          "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the pawn to e4. Your king sometimes needs an empty square to escape.",
+          "acceptedUci": [
+            "e2e4"
+          ],
+          "hint": "Find the pawn on e2, then look at e4.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from e2 to e4."
+        },
+        {
+          "fen": "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3",
+          "playerColor": "WHITE",
+          "instruction": "White: move the bishop to c4. Your king sometimes needs an empty square to escape.",
+          "acceptedUci": [
+            "f1c4"
+          ],
+          "hint": "Find the bishop on f1, then look at c4.",
+          "wrongMove": "That move does not practise this idea. Move the bishop from f1 to c4."
+        },
+        {
+          "fen": "r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/3P1N2/PPP2PPP/RNBQK2R w KQkq - 1 5",
+          "playerColor": "WHITE",
+          "instruction": "White: move the pawn to h3. Your king sometimes needs an empty square to escape.",
+          "acceptedUci": [
+            "h2h3"
+          ],
+          "hint": "Find the pawn on h2, then look at h3.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from h2 to h3."
+        }
+      ]
+    },
+    {
+      "id": "lesson-18",
+      "level": 6,
+      "title": "Keep the king safe",
+      "purpose": "Get the king away from the open middle of the board.",
+      "minutes": 3,
+      "summary": "Get the king away from the open middle of the board.",
+      "steps": [
+        {
+          "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the pawn to e4. Get the king away from the open middle of the board.",
+          "acceptedUci": [
+            "e2e4"
+          ],
+          "hint": "Find the pawn on e2, then look at e4.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from e2 to e4."
+        },
+        {
+          "fen": "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2",
+          "playerColor": "BLACK",
+          "instruction": "Black: move the knight to c6. Get the king away from the open middle of the board.",
+          "acceptedUci": [
+            "b8c6"
+          ],
+          "hint": "Find the knight on b8, then look at c6.",
+          "wrongMove": "That move does not practise this idea. Move the knight from b8 to c6."
+        },
+        {
+          "fen": "r1bqk1nr/pppp1ppp/2n5/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4",
+          "playerColor": "WHITE",
+          "instruction": "White: move the king to h1. Get the king away from the open middle of the board.",
+          "acceptedUci": [
+            "e1g1"
+          ],
+          "hint": "Find the king on e1, then look at h1.",
+          "wrongMove": "That move does not practise this idea. Move the king from e1 to h1."
+        }
+      ]
+    },
+    {
+      "id": "lesson-19",
+      "level": 7,
+      "title": "Build your team",
+      "purpose": "Bring your knights and bishops out before launching an attack.",
+      "minutes": 3,
+      "summary": "Bring your knights and bishops out before launching an attack.",
+      "steps": [
+        {
+          "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the pawn to d4. Bring your knights and bishops out before launching an attack.",
+          "acceptedUci": [
+            "d2d4"
+          ],
+          "hint": "Find the pawn on d2, then look at d4.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from d2 to d4."
+        },
+        {
+          "fen": "rnbqkbnr/ppp1pppp/8/3p4/3P4/8/PPP1PPPP/RNBQKBNR w KQkq - 0 2",
+          "playerColor": "WHITE",
+          "instruction": "White: move the knight to f3. Bring your knights and bishops out before launching an attack.",
+          "acceptedUci": [
+            "g1f3"
+          ],
+          "hint": "Find the knight on g1, then look at f3.",
+          "wrongMove": "That move does not practise this idea. Move the knight from g1 to f3."
+        },
+        {
+          "fen": "rnbqkb1r/ppp1pppp/5n2/3p4/3P4/5N2/PPP1PPPP/RNBQKB1R w KQkq - 2 3",
+          "playerColor": "WHITE",
+          "instruction": "White: move the bishop to f4. Bring your knights and bishops out before launching an attack.",
+          "acceptedUci": [
+            "c1f4"
+          ],
+          "hint": "Find the bishop on c1, then look at f4.",
+          "wrongMove": "That move does not practise this idea. Move the bishop from c1 to f4."
+        }
+      ]
+    },
+    {
+      "id": "lesson-20",
+      "level": 7,
+      "title": "Hold the middle",
+      "purpose": "Pawns in the middle give your pieces more space.",
+      "minutes": 3,
+      "summary": "Pawns in the middle give your pieces more space.",
+      "steps": [
+        {
+          "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the pawn to d4. Pawns in the middle give your pieces more space.",
+          "acceptedUci": [
+            "d2d4"
+          ],
+          "hint": "Find the pawn on d2, then look at d4.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from d2 to d4."
+        },
+        {
+          "fen": "rnbqkbnr/ppp1pppp/8/3p4/3P4/8/PPP1PPPP/RNBQKBNR w KQkq - 0 2",
+          "playerColor": "WHITE",
+          "instruction": "White: move the pawn to c4. Pawns in the middle give your pieces more space.",
+          "acceptedUci": [
+            "c2c4"
+          ],
+          "hint": "Find the pawn on c2, then look at c4.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from c2 to c4."
+        },
+        {
+          "fen": "rnbqkbnr/ppp2ppp/4p3/3p4/2PP4/8/PP2PPPP/RNBQKBNR w KQkq - 0 3",
+          "playerColor": "WHITE",
+          "instruction": "White: move the knight to c3. Pawns in the middle give your pieces more space.",
+          "acceptedUci": [
+            "b1c3"
+          ],
+          "hint": "Find the knight on b1, then look at c3.",
+          "wrongMove": "That move does not practise this idea. Move the knight from b1 to c3."
+        }
+      ]
+    },
+    {
+      "id": "lesson-21",
+      "level": 7,
+      "title": "Make room for a rook",
+      "purpose": "Castling moves your king and rook together to safer squares.",
+      "minutes": 3,
+      "summary": "Castling moves your king and rook together to safer squares.",
+      "steps": [
+        {
+          "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the pawn to e4. Castling moves your king and rook together to safer squares.",
+          "acceptedUci": [
+            "e2e4"
+          ],
+          "hint": "Find the pawn on e2, then look at e4.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from e2 to e4."
+        },
+        {
+          "fen": "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2",
+          "playerColor": "BLACK",
+          "instruction": "Black: move the knight to c6. Castling moves your king and rook together to safer squares.",
+          "acceptedUci": [
+            "b8c6"
+          ],
+          "hint": "Find the knight on b8, then look at c6.",
+          "wrongMove": "That move does not practise this idea. Move the knight from b8 to c6."
+        },
+        {
+          "fen": "r1bqk1nr/pppp1ppp/2n5/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4",
+          "playerColor": "WHITE",
+          "instruction": "White: move the king to h1. Castling moves your king and rook together to safer squares.",
+          "acceptedUci": [
+            "e1g1"
+          ],
+          "hint": "Find the king on e1, then look at h1.",
+          "wrongMove": "That move does not practise this idea. Move the king from e1 to h1."
+        }
+      ]
+    },
+    {
+      "id": "lesson-22",
+      "level": 8,
+      "title": "A rook on an open path",
+      "purpose": "A column with no pawns gives a rook room to work.",
+      "minutes": 3,
+      "summary": "A column with no pawns gives a rook room to work.",
+      "steps": [
+        {
+          "fen": "4k3/2p5/8/8/8/8/2P5/R3K3 w - - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the rook to d1. A column with no pawns gives a rook room to work.",
+          "acceptedUci": [
+            "a1d1"
+          ],
+          "hint": "Find the rook on a1, then look at d1.",
+          "wrongMove": "That move does not practise this idea. Move the rook from a1 to d1."
+        },
+        {
+          "fen": "3k4/5p2/8/8/8/8/5P2/3K3R w - - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the rook to e1. A column with no pawns gives a rook room to work.",
+          "acceptedUci": [
+            "h1e1"
+          ],
+          "hint": "Find the rook on h1, then look at e1.",
+          "wrongMove": "Move the rook from h1 to e1 to practise this idea."
+        },
+        {
+          "fen": "r3k3/2p5/8/8/8/8/2P5/4K3 b - - 0 1",
+          "playerColor": "BLACK",
+          "instruction": "Black: move the rook to d8. A column with no pawns gives a rook room to work.",
+          "acceptedUci": [
+            "a8d8"
+          ],
+          "hint": "Find the rook on a8, then look at d8.",
+          "wrongMove": "Move the rook from a8 to d8 to practise this idea."
+        }
+      ]
+    },
+    {
+      "id": "lesson-23",
+      "level": 8,
+      "title": "Help a knight stay put",
+      "purpose": "A pawn can guard a square for a knight.",
+      "minutes": 3,
+      "summary": "A pawn can guard a square for a knight.",
+      "steps": [
+        {
+          "fen": "6k1/5ppp/8/8/2P2N2/8/5PPP/6K1 w - - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the knight to d5. A pawn can guard a square for a knight.",
+          "acceptedUci": [
+            "f4d5"
+          ],
+          "hint": "Find the knight on f4, then look at d5.",
+          "wrongMove": "That move does not practise this idea. Move the knight from f4 to d5."
+        },
+        {
+          "fen": "1k6/ppp5/8/8/2N2P2/8/PPP5/1K6 w - - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the knight to e5. A pawn can guard a square for a knight.",
+          "acceptedUci": [
+            "c4e5"
+          ],
+          "hint": "Find the knight on c4, then look at e5.",
+          "wrongMove": "Move the knight from c4 to e5 to practise this idea."
+        },
+        {
+          "fen": "6k1/5ppp/8/2p2n2/8/8/5PPP/6K1 b - - 0 1",
+          "playerColor": "BLACK",
+          "instruction": "Black: move the knight to d4. A pawn can guard a square for a knight.",
+          "acceptedUci": [
+            "f5d4"
+          ],
+          "hint": "Find the knight on f5, then look at d4.",
+          "wrongMove": "Move the knight from f5 to d4 to practise this idea."
+        }
+      ]
+    },
+    {
+      "id": "lesson-24",
+      "level": 8,
+      "title": "Wait, then strike",
+      "purpose": "Before moving, look at what the other side wants to do.",
+      "minutes": 3,
+      "summary": "Before moving, look at what the other side wants to do.",
+      "steps": [
+        {
+          "fen": "4r1k1/5ppp/8/8/8/N7/5PPP/6K1 w - - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the pawn to h3. Before moving, look at what the other side wants to do.",
+          "acceptedUci": [
+            "h2h3"
+          ],
+          "hint": "Find the pawn on h2, then look at h3.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from h2 to h3."
+        },
+        {
+          "fen": "1k1r4/ppp5/8/8/8/7N/PPP5/1K6 w - - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the pawn to a3. Before moving, look at what the other side wants to do.",
+          "acceptedUci": [
+            "a2a3"
+          ],
+          "hint": "Find the pawn on a2, then look at a3.",
+          "wrongMove": "Move the pawn from a2 to a3 to practise this idea."
+        },
+        {
+          "fen": "6k1/5ppp/n7/8/8/8/5PPP/4R1K1 b - - 0 1",
+          "playerColor": "BLACK",
+          "instruction": "Black: move the pawn to h6. Before moving, look at what the other side wants to do.",
+          "acceptedUci": [
+            "h7h6"
+          ],
+          "hint": "Find the pawn on h7, then look at h6.",
+          "wrongMove": "Move the pawn from h7 to h6 to practise this idea."
+        }
+      ]
+    },
+    {
+      "id": "lesson-25",
+      "level": 9,
+      "title": "Queen and king team",
+      "purpose": "Keep your queen guarded as you bring the other king to the edge.",
+      "minutes": 4,
+      "summary": "Keep your queen guarded as you bring the other king to the edge.",
+      "steps": [
+        {
+          "fen": "8/8/8/4k3/8/8/8/4K2Q w - - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the queen to c6. Keep your queen guarded as you bring the other king to the edge.",
+          "acceptedUci": [
+            "h1c6"
+          ],
+          "hint": "Find the queen on h1, then look at c6.",
+          "wrongMove": "That move does not practise this idea. Move the queen from h1 to c6."
+        },
+        {
+          "fen": "8/8/8/3k4/8/8/8/Q2K4 w - - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the queen to f6. Keep your queen guarded as you bring the other king to the edge.",
+          "acceptedUci": [
+            "a1f6"
+          ],
+          "hint": "Find the queen on a1, then look at f6.",
+          "wrongMove": "That move does not practise this idea. Move the queen from a1 to f6."
+        },
+        {
+          "fen": "4k2q/8/8/8/4K3/8/8/8 b - - 0 1",
+          "playerColor": "BLACK",
+          "instruction": "Black: move the queen to c3. Keep your queen guarded as you bring the other king to the edge.",
+          "acceptedUci": [
+            "h8c3"
+          ],
+          "hint": "Find the queen on h8, then look at c3.",
+          "wrongMove": "That move does not practise this idea. Move the queen from h8 to c3."
+        }
+      ]
+    },
+    {
+      "id": "lesson-26",
+      "level": 9,
+      "title": "Rook and king team",
+      "purpose": "Use your king and rook together to make the board smaller.",
+      "minutes": 4,
+      "summary": "Use your king and rook together to make the board smaller.",
+      "steps": [
+        {
+          "fen": "7k/5K2/R7/8/8/8/8/8 w - - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the rook to h6. Use your king and rook together to make the board smaller.",
+          "acceptedUci": [
+            "a6h6"
+          ],
+          "hint": "Find the rook on a6, then look at h6.",
+          "wrongMove": "That move does not practise this idea. Move the rook from a6 to h6."
+        },
+        {
+          "fen": "k7/2K5/7R/8/8/8/8/8 w - - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the rook to a6. Use your king and rook together to make the board smaller.",
+          "acceptedUci": [
+            "h6a6"
+          ],
+          "hint": "Find the rook on h6, then look at a6.",
+          "wrongMove": "That move does not practise this idea. Move the rook from h6 to a6."
+        },
+        {
+          "fen": "8/8/8/8/8/r7/5k2/7K b - - 0 1",
+          "playerColor": "BLACK",
+          "instruction": "Black: move the rook to h3. Use your king and rook together to make the board smaller.",
+          "acceptedUci": [
+            "a3h3"
+          ],
+          "hint": "Find the rook on a3, then look at h3.",
+          "wrongMove": "That move does not practise this idea. Move the rook from a3 to h3."
+        }
+      ]
+    },
+    {
+      "id": "lesson-27",
+      "level": 9,
+      "title": "Help your pawn",
+      "purpose": "Your king must help your pawn reach the last row.",
+      "minutes": 4,
+      "summary": "Your king must help your pawn reach the last row.",
+      "steps": [
+        {
+          "fen": "8/4k3/8/8/4K3/8/4P3/8 w - - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the king to d5. Your king must help your pawn reach the last row.",
+          "acceptedUci": [
+            "e4d5"
+          ],
+          "hint": "Find the king on e4, then look at d5.",
+          "wrongMove": "That move does not practise this idea. Move the king from e4 to d5."
+        },
+        {
+          "fen": "8/3k4/8/8/3K4/8/3P4/8 w - - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the king to e5. Your king must help your pawn reach the last row.",
+          "acceptedUci": [
+            "d4e5"
+          ],
+          "hint": "Find the king on d4, then look at e5.",
+          "wrongMove": "That move does not practise this idea. Move the king from d4 to e5."
+        },
+        {
+          "fen": "8/4p3/8/4k3/8/8/4K3/8 b - - 0 1",
+          "playerColor": "BLACK",
+          "instruction": "Black: move the king to d4. Your king must help your pawn reach the last row.",
+          "acceptedUci": [
+            "e5d4"
+          ],
+          "hint": "Find the king on e5, then look at d4.",
+          "wrongMove": "That move does not practise this idea. Move the king from e5 to d4."
+        }
+      ]
+    },
+    {
+      "id": "lesson-28",
+      "level": 10,
+      "title": "A bridge for the king",
+      "purpose": "In the Lucena ending, use your rook to block the checks.",
+      "minutes": 4,
+      "summary": "In the Lucena ending, use your rook to block the checks.",
+      "steps": [
+        {
+          "fen": "2K5/2P1k3/8/8/8/8/1r6/3R4 w - - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the rook to d7. In the Lucena ending, use your rook to block the checks.",
+          "acceptedUci": [
+            "d1d7"
+          ],
+          "hint": "Find the rook on d1, then look at d7.",
+          "wrongMove": "That move does not practise this idea. Move the rook from d1 to d7."
+        },
+        {
+          "fen": "5K2/3k1P2/8/8/8/8/6r1/4R3 w - - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the rook to e7. In the Lucena ending, use your rook to block the checks.",
+          "acceptedUci": [
+            "e1e7"
+          ],
+          "hint": "Find the rook on e1, then look at e7.",
+          "wrongMove": "That move does not practise this idea. Move the rook from e1 to e7."
+        },
+        {
+          "fen": "3r4/1R6/8/8/8/8/2p1K3/2k5 b - - 0 1",
+          "playerColor": "BLACK",
+          "instruction": "Black: move the rook to d2. In the Lucena ending, use your rook to block the checks.",
+          "acceptedUci": [
+            "d8d2"
+          ],
+          "hint": "Find the rook on d8, then look at d2.",
+          "wrongMove": "That move does not practise this idea. Move the rook from d8 to d2."
+        }
+      ]
+    },
+    {
+      "id": "lesson-29",
+      "level": 10,
+      "title": "Hold the rook ending",
+      "purpose": "In the Philidor ending, keep the other king out before checking.",
+      "minutes": 4,
+      "summary": "In the Philidor ending, keep the other king out before checking.",
+      "steps": [
+        {
+          "fen": "4k3/R7/1r6/4PK2/8/8/8/8 b - - 0 1",
+          "playerColor": "BLACK",
+          "instruction": "Black: move the rook to c6. In the Philidor ending, keep the other king out before checking.",
+          "acceptedUci": [
+            "b6c6"
+          ],
+          "hint": "Find the rook on b6, then look at c6.",
+          "wrongMove": "That move does not practise this idea. Move the rook from b6 to c6."
+        },
+        {
+          "fen": "3k4/7R/6r1/2KP4/8/8/8/8 b - - 0 1",
+          "playerColor": "BLACK",
+          "instruction": "Black: move the rook to f6. In the Philidor ending, keep the other king out before checking.",
+          "acceptedUci": [
+            "g6f6"
+          ],
+          "hint": "Find the rook on g6, then look at f6.",
+          "wrongMove": "That move does not practise this idea. Move the rook from g6 to f6."
+        },
+        {
+          "fen": "8/8/8/8/4pk2/1R6/r7/4K3 w - - 0 1",
+          "playerColor": "WHITE",
+          "instruction": "White: move the rook to c3. In the Philidor ending, keep the other king out before checking.",
+          "acceptedUci": [
+            "b3c3"
+          ],
+          "hint": "Find the rook on b3, then look at c3.",
+          "wrongMove": "That move does not practise this idea. Move the rook from b3 to c3."
+        }
+      ]
+    },
+    {
+      "id": "lesson-30",
+      "level": 10,
+      "title": "Check your plan",
+      "purpose": "Name the threat before you choose your answer.",
+      "minutes": 4,
+      "summary": "Name the threat before you choose your answer.",
+      "steps": [
+        {
+          "fen": "rnbqr1k1/1p3pbp/p2p1np1/2pP4/4P3/2N5/PP1NBPPP/R1BQ1RK1 w - - 0 11",
+          "playerColor": "WHITE",
+          "instruction": "White: move the pawn to a4. Name the threat before you choose your answer.",
+          "acceptedUci": [
+            "a2a4"
+          ],
+          "hint": "Find the pawn on a2, then look at a4.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from a2 to a4."
+        },
+        {
+          "fen": "1k1rqbnr/pbp3p1/1pn1p2p/4Pp2/3P4/5N2/PPPBN1PP/1KR1QB1R w - - 0 11",
+          "playerColor": "WHITE",
+          "instruction": "White: move the pawn to h4. Name the threat before you choose your answer.",
+          "acceptedUci": [
+            "h2h4"
+          ],
+          "hint": "Find the pawn on h2, then look at h4.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from h2 to h4."
+        },
+        {
+          "fen": "r1bq1rk1/pp1nbppp/2n5/4p3/2Pp4/P2P1NP1/1P3PBP/RNBQR1K1 b - - 0 11",
+          "playerColor": "BLACK",
+          "instruction": "Black: move the pawn to a5. Name the threat before you choose your answer.",
+          "acceptedUci": [
+            "a7a5"
+          ],
+          "hint": "Find the pawn on a7, then look at a5.",
+          "wrongMove": "That move does not practise this idea. Move the pawn from a7 to a5."
+        }
+      ]
+    }
+  ]
+}

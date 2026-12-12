@@ -268,7 +268,7 @@
       "source": "Grandmaster Forge original content (Claude-authored, engine-verified; result to be confirmed by Syzygy tablebase in CI)",
       "license": "OWN-WORK",
       "provenance_notes": "Constructed teaching position; original prose. Not from any game.",
-      "explanation": "The most important winning rook ending. White's king is stuck in front of its pawn, and the black king is cut off. The plan: a check with Rd7+ pushes the black king further away, then Rd4 puts the rook on the fourth rank. When the white king steps out, the rook will block the checks — this is called building a bridge.",
+      "explanation": "The most important winning rook ending. White's king is stuck in front of its pawn, and the black king is cut off. The plan: Rd7+ gives the rook time to reach the fourth rank with Rd4 after the king moves. When the white king steps out, the rook will block the checks — this is called building a bridge.",
       "positions": [
         {
           "id": "p1",
@@ -343,7 +343,7 @@
       "source": "Grandmaster Forge original content (Claude-authored, engine-verified; result to be confirmed by Syzygy tablebase in CI)",
       "license": "OWN-WORK",
       "provenance_notes": "Constructed teaching position; original prose. Not from any game.",
-      "explanation": "Same idea on a different file. Rd1+ drives the black king a step further away, then Rd4 prepares the bridge so the white king can come out from b8 and the rook shields it from checks.",
+      "explanation": "Same idea on a different file. Rd1+ gives a checking move before Rd4 prepares the bridge so the white king can come out from b8 and the rook shields it from checks.",
       "positions": [
         {
           "id": "p1",
@@ -378,6 +378,34 @@
           "tablebase": {
             "expected": "DRAW"
           }
+        }
+      ]
+    },
+    {
+      "id": "eg-vancura-lateral-checks",
+      "kind": "ENDGAME_LESSON",
+      "title": "Vančura defence with sideways checks",
+      "order": 15.5,
+      "level": "intermediate",
+      "theme": "rook endings",
+      "goal": "DRAW",
+      "source": "Vančura, 28. Říjen (1924). The position starts after White's Kb5 in diagram 7 of British Endgame Study News no. 63.",
+      "license": "PUBLIC-DOMAIN",
+      "needs_source_check": true,
+      "source_checked_by": "Codex against diagram 7 in John Beasley's British Endgame Study News no. 63 and against Lichess Syzygy",
+      "provenance_notes": "Historical study position, shifted to Black's turn for practice. The explanation was written for Chess Boy.",
+      "explanation": "White's king is trying to reach its a-pawn. Keep it back with Rf5+. If the king steps up with Kb6, check sideways again with Rf6+. Your rook stays out of the king's reach. Taking the pawn with Rxa6 loses your rook when White takes back.",
+      "positions": [
+        {
+          "id": "p1",
+          "fen": "R7/6k1/P4r2/1K6/8/8/8/8 b - - 0 1",
+          "side_to_move": "BLACK",
+          "best_move": "Rf5+",
+          "tablebase": {
+            "expected": "DRAW"
+          },
+          "line": ["Rf5+", "Kb6", "Rf6+", "Kb5"],
+          "wrong_moves": ["Rxa6"]
         }
       ]
     },

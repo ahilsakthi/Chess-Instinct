@@ -37,11 +37,20 @@ async function boot(outcome: () => ExportResult) {
     exportFile: async (bytes, fileName, o) => { sent.push({ fileName, bytes, ...(o?.via ? { via: o.via } : {}) }); return outcome(); },
   };
   const H: RealServicesHandle = await createRealServices(deps);
-  return { H, db, sent };
+  return { H, db, sent,deps };
 }
 
 describe('Settings on the real services', () => {
-  it.skip('Export backup hands the real backup file to the native layer; success text only when confirmed', async () => {
+  it('board feedback switches survive rebuilding the service from the persisted profile',async()=>{
+    const {H,deps}=await boot(()=>({ok:true,via:'saveAs'}));
+    expect(await H.services.settings.get()).toMatchObject({soundEnabled:true,hapticsEnabled:true});
+    await H.services.settings.update({soundEnabled:false,hapticsEnabled:false});H.dispose();
+    const restarted=await createRealServices(deps);
+    expect(await restarted.services.settings.get()).toMatchObject({soundEnabled:false,hapticsEnabled:false});
+    await restarted.services.settings.update({hapticsEnabled:true});
+    expect(await restarted.services.settings.get()).toMatchObject({soundEnabled:false,hapticsEnabled:true});restarted.dispose();
+  },60000);
+  it('Export backup hands the real backup file to the native layer; success text only when confirmed', async () => {
     let result: ExportResult = { ok: true, via: 'saveAs' };
     const { H, sent } = await boot(() => result);
     renderUi(<SettingsScreen />, { services: H.services });

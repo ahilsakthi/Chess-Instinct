@@ -109,7 +109,7 @@
       "license": "OWN-WORK",
       "provenance_notes": "Constructed position: a middlegame from engine self-play with pieces removed so that the material is level but the pieces differ in kind (no game attribution); original prose.",
       "prompt": "White to move. You have queen and rook against rook, bishop and two knights. Black stands a little better. How do you play for activity?",
-      "explanation": "A queen needs open lines and targets, and three minor pieces want to coordinate. Qf3 brings the queen out behind the pawn centre, prepares a rook move to the e-file and supports later pawn pushes. Black has an extra pawn and the engine prefers Black by about half a pawn, so White is playing for activity, not for an advantage.",
+      "explanation": "A queen needs open lines and targets, and three minor pieces want to coordinate. Qf3 brings the queen out behind the pawn centre, prepares a rook move to the e-file and supports later pawn pushes. Both sides have eight pawns. The different pieces and their activity matter here; White should look for open lines and safe targets.",
       "imbalance": "Q+R v R+B+2N",
       "positions": [
         {

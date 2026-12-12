@@ -22,7 +22,10 @@ export const STUDY_CHAPTER_URL = (studyId: string, chapterId: string) =>
 const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 
 /** chapter_map JSON layout (column is a free-form JSON object). */
-export interface ChapterMap { chapters: Record<string, string>; remoteHash: string | null; }
+export interface ChapterMap {
+  chapters: Record<string, string>; remoteHash: string | null;
+  pending?: { version: number; chapters?: Record<string, string>; deleteIds: string[]; expectedHash?: string };
+}
 
 export class StudySyncConflictError extends LichessError {
   constructor(readonly state: SyncState) { super(`Study and repertoire both changed (${state}); choose which to keep`); }
@@ -37,7 +40,7 @@ export function computeSyncState(p: {
   localVersion: number; localEmpty: boolean; remoteHash: string; remoteEmpty: boolean;
   record: { repertoireVersion: number; remoteHash: string | null } | null;
 }): SyncState {
-  if (!p.record) {
+  if (!p.record || p.record.remoteHash === null) {
     if (p.localEmpty && p.remoteEmpty) return 'IN_SYNC';
     if (p.remoteEmpty) return 'LOCAL_AHEAD';
     if (p.localEmpty) return 'REMOTE_AHEAD';
@@ -55,7 +58,12 @@ export function computeSyncState(p: {
 export async function studyContentHash(pgn: string): Promise<{ hash: string; empty: boolean }> {
   const games = parsePgn(pgn);
   const parts = games
-    .map((g) => makePgn({ headers: emptyHeaders(), moves: g.moves, comments: g.comments }).trim())
+    .map((g) => {
+      const headers = emptyHeaders();
+      // Setup/variant changes alter the position even if the SAN text happens to remain identical.
+      for (const key of ['FEN','SetUp','Variant']) { const value=g.headers.get(key);if(value) headers.set(key,value); }
+      return makePgn({ headers,moves: g.moves,comments: g.comments }).trim();
+    })
     .filter((s) => s !== '' && s !== '*');
   return { hash: await sha256Hex(parts.join('\n\n')), empty: parts.length === 0 };
 }
@@ -104,6 +112,8 @@ export interface SyncStatus {
 export class LichessStudies {
   private readonly time: TimeSource;
   private readonly ids: IdSource;
+  private mutationQueue: Promise<unknown> = Promise.resolve();
+  private mutate<T>(work: () => Promise<T>): Promise<T> { const run=this.mutationQueue.then(work,work);this.mutationQueue=run.catch(() => undefined);return run; }
   constructor(private readonly deps: LichessStudiesDeps) {
     this.time = deps.time ?? systemTime;
     this.ids = deps.ids ?? cryptoIds;
@@ -148,7 +158,7 @@ export class LichessStudies {
       [repertoireId, studyId]);
     if (!row) return null;
     const raw = JSON.parse(row.chapter_map) as Partial<ChapterMap>;
-    return { ...row, map: { chapters: raw.chapters ?? {}, remoteHash: raw.remoteHash ?? null } };
+    return { ...row, map: { chapters: raw.chapters ?? {}, remoteHash: raw.remoteHash ?? null, ...(raw.pending ? { pending: raw.pending } : {}) } };
   }
 
   private async saveRecord(repertoireId: string, studyId: string, fields: {
@@ -174,6 +184,9 @@ export class LichessStudies {
 
   /** Fetches the study, computes the state and records it (without changing the sync base). */
   async getSyncStatus(repertoireId: string, studyId: string): Promise<SyncStatus> {
+    return this.mutate(() => this.syncStatusImpl(repertoireId,studyId));
+  }
+  private async syncStatusImpl(repertoireId: string, studyId: string): Promise<SyncStatus> {
     const local = await repertoireToPgn(this.deps.db, repertoireId);
     const ver = await this.deps.db.get<{ version: number }>('SELECT version FROM repertoires WHERE id = ?', [repertoireId]);
     const remotePgn = await this.fetchStudyPgn(studyId);
@@ -193,21 +206,48 @@ export class LichessStudies {
    * REMOTE_AHEAD / CONFLICT are refused unless force=true (explicit "keep my repertoire").
    */
   async pushRepertoire(repertoireId: string, studyId: string, opts: { force?: boolean } = {}): Promise<{ pushed: boolean; state: SyncState }> {
-    const status = await this.getSyncStatus(repertoireId, studyId);
+    return this.mutate(() => this.pushRepertoireImpl(repertoireId,studyId,opts));
+  }
+  private async pushRepertoireImpl(repertoireId: string, studyId: string, opts: { force?: boolean }): Promise<{ pushed: boolean; state: SyncState }> {
+    // A durable mutation journal survives failure after import but before old-chapter cleanup. Never repeat
+    // an uncertain POST: Lichess has no idempotency-key contract for chapter import.
+    const existing = await this.record(repertoireId, studyId);
+    if (existing?.map.pending) return this.finishPendingPush(repertoireId, studyId, existing.map, !!opts.force);
+    const status = await this.syncStatusImpl(repertoireId, studyId);
     if (status.state === 'IN_SYNC') return { pushed: false, state: 'IN_SYNC' };
     if ((status.state === 'CONFLICT' || status.state === 'REMOTE_AHEAD') && !opts.force) throw new StudySyncConflictError(status.state);
     const local = await repertoireToPgn(this.deps.db, repertoireId);
     const rec = await this.record(repertoireId, studyId);
+    const map: ChapterMap = { chapters: rec?.map.chapters ?? {}, remoteHash: rec?.map.remoteHash ?? null,
+      pending: { version: status.localVersion, deleteIds: Object.values(rec?.map.chapters ?? {}) } };
+    await this.saveRecord(repertoireId, studyId, { state: status.state, map });
     const created = await this.importPgnToStudy(studyId, local.pgn, { name: local.name, orientation: local.color === 'WHITE' ? 'white' : 'black' });
-    for (const oldId of Object.values(rec?.map.chapters ?? {})) {
-      if (!created.some((c) => c.id === oldId)) await this.deleteChapter(studyId, oldId);
+    if (!created.length || created.some((chapter) => !chapter.id || !chapter.name)) throw new LichessError('Study upload returned no valid chapter IDs; review the study before retrying');
+    map.pending!.chapters = Object.fromEntries(created.map((chapter) => [chapter.name, chapter.id]));
+    await this.saveRecord(repertoireId, studyId, { state: 'LOCAL_AHEAD', map });
+    map.pending!.expectedHash = (await studyContentHash(await this.fetchStudyPgn(studyId))).hash;
+    await this.saveRecord(repertoireId, studyId, { state: 'LOCAL_AHEAD', map });
+    return this.finishPendingPush(repertoireId, studyId, map, false);
+  }
+
+  private async finishPendingPush(repertoireId: string, studyId: string, map: ChapterMap, force: boolean): Promise<{ pushed: boolean; state: SyncState }> {
+    const pending = map.pending!;
+    if (!pending.chapters) throw new LichessError('An earlier study upload has an uncertain result. Review the study before starting another upload.');
+    const before = await studyContentHash(await this.fetchStudyPgn(studyId));
+    if ((!pending.expectedHash || pending.expectedHash !== before.hash) && !force) throw new StudySyncConflictError('CONFLICT');
+    for (const oldId of [...pending.deleteIds]) {
+      if (!Object.values(pending.chapters).includes(oldId)) await this.deleteChapter(studyId, oldId);
+      pending.deleteIds = pending.deleteIds.filter((id) => id !== oldId);
+      // Persist IDs before the next fetch: a lost fetch never causes another import.
+      pending.expectedHash = undefined;
+      await this.saveRecord(repertoireId, studyId, { state: 'LOCAL_AHEAD', map });
+      pending.expectedHash = (await studyContentHash(await this.fetchStudyPgn(studyId))).hash;
+      await this.saveRecord(repertoireId, studyId, { state: 'LOCAL_AHEAD', map });
     }
     const after = await studyContentHash(await this.fetchStudyPgn(studyId));
-    const chapters: Record<string, string> = {};
-    for (const c of created) chapters[c.name] = c.id;
-    await this.saveRecord(repertoireId, studyId, {
-      state: 'IN_SYNC', repertoireVersion: status.localVersion, map: { chapters, remoteHash: after.hash }, pushed: true,
-    });
+    if (pending.expectedHash && pending.expectedHash !== after.hash && !force) throw new StudySyncConflictError('CONFLICT');
+    await this.saveRecord(repertoireId, studyId, { state: 'IN_SYNC', repertoireVersion: pending.version,
+      map: { chapters: pending.chapters, remoteHash: after.hash }, pushed: true });
     return { pushed: true, state: 'IN_SYNC' };
   }
 
@@ -223,6 +263,9 @@ export class LichessStudies {
 
   /** Called after the pulled PGN was applied locally; `appliedVersion` = repertoires.version after the merge. */
   async confirmPull(repertoireId: string, studyId: string, remoteHash: string, appliedVersion: number): Promise<void> {
+    return this.mutate(() => this.confirmPullImpl(repertoireId,studyId,remoteHash,appliedVersion));
+  }
+  private async confirmPullImpl(repertoireId: string, studyId: string, remoteHash: string, appliedVersion: number): Promise<void> {
     const rec = await this.record(repertoireId, studyId);
     await this.saveRecord(repertoireId, studyId, {
       state: 'IN_SYNC', repertoireVersion: appliedVersion, map: { chapters: rec?.map.chapters ?? {}, remoteHash }, pulled: true,
@@ -231,7 +274,26 @@ export class LichessStudies {
 
   /** FR-LICH-10: push one annotated game into a study as a new chapter. */
   async pushGamePgn(studyId: string, pgn: string, name: string, orientation?: 'white' | 'black'): Promise<string | null> {
+    return this.mutate(() => this.pushGamePgnImpl(studyId,pgn,name,orientation));
+  }
+  private async pushGamePgnImpl(studyId: string, pgn: string, name: string, orientation?: 'white' | 'black'): Promise<string | null> {
+    const beforePgn = await this.fetchStudyPgn(studyId);
+    const before = await studyContentHash(beforePgn);
     const created = await this.importPgnToStudy(studyId, pgn, { name, orientation });
+    const after = await studyContentHash(await this.fetchStudyPgn(studyId));
+    const expected = await studyContentHash(`${beforePgn}\n\n${pgn}`);
+    // Only our exact append advances a known common base. Other edits, including edits made during
+    // the request, remain visible to the next three-way conflict check.
+    if (after.hash === expected.hash) {
+      const rows = await this.deps.db.all<{ id: string; chapter_map: string }>('SELECT id,chapter_map FROM study_sync_records WHERE lichess_study_id=?', [studyId]);
+      for (const row of rows) {
+        const map = JSON.parse(row.chapter_map) as ChapterMap;
+        if (!map.pending && map.remoteHash === before.hash) {
+          map.remoteHash = after.hash;
+          await this.deps.db.run('UPDATE study_sync_records SET chapter_map=? WHERE id=?', [JSON.stringify(map), row.id]);
+        }
+      }
+    }
     return created[0]?.id ?? null;
   }
 }

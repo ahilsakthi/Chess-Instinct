@@ -116,7 +116,9 @@ function normalizeForGuard(text: string): string {
     .replace(/[×✕✖⨯]/g, 'x')
     .replace(/[‐-―−]/g, '-')
     // A piece letter, file and rank split by spaces or hyphens is still one move ("N f 3", "N-f3", "Q h-5"); so is "e-4".
-    .replace(/(?<![A-Za-z0-9])([KQRBN])[ \t\u00a0-]*([a-h])[ \t\u00a0-]*([1-8])(?![A-Za-z0-9])/g, '$1$2$3')
+    .replace(/(?<![A-Za-z0-9])([KQRBN])[ \t\u00a0-]*([a-h])[ \t\u00a0-]*([1-8])(?![A-Za-z0-9])/g,
+      (match: string, piece: string, file: string, rank: string, offset: number, source: string) =>
+        /\bplan\s+$/i.test(source.slice(0, offset)) && /^B\s+[a-h][1-8]$/.test(match) ? match : `${piece}${file}${rank}`)
     // Castling split by spaces (a bare hyphen is the normal spelling and is left alone) ("O O", "O - O - O", "0 - 0", "o -o"): written back as the bare "OO" / "OOO", which the SAN
     // shapes reject and which never equals a whitelisted "O-O" (like the unsplit "OO", a split spelling is never the whitelisted move).
     .replace(/(?<![A-Za-z0-9])([Oo0])(?:[ \t\u00a0]+-?[ \t\u00a0]*|-[ \t\u00a0]+)([Oo0])(?:(?:[ \t\u00a0]+-?[ \t\u00a0]*|-[ \t\u00a0]+)([Oo0]))?(?![A-Za-z0-9])/g,
@@ -297,7 +299,7 @@ export function renderAutopsy(fs: CoachingFactSheet, opts: RenderOptions = {}): 
       for (const code of codes) {
         const t = pick(lib, layer, code, fs.error_tier, fs.phase, false);
         if (!t) emit({ event: 'TEMPLATE_GAP', template_id: null, note: `layer ${layer}: no template for ${code} (${fs.error_tier}, ${fs.phase})` });
-        else chosen ??= t;
+        else { chosen = t; break; }
       }
       if (!codes.length) {
         chosen = pick(lib, layer, CODE_NONE, fs.error_tier, fs.phase, false);
@@ -346,7 +348,7 @@ export function render(fs: CoachingFactSheet, opts: RenderOptions = {}): Rendere
 /** Writes template QA events to `template_events` (BRD §4). */
 export async function persistTemplateEvents(db: Db, events: TemplateEvent[], ids: IdSource = cryptoIds): Promise<void> {
   if (!events.length) return;
-  await db.transaction(async () => {
+  await db.transaction(async (db) => {
     for (const e of events) {
       await db.run(
         'INSERT INTO template_events (id, event, note, template_id, fact_sheet) VALUES (?, ?, ?, ?, ?)',

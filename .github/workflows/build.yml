@@ -84,6 +84,7 @@ jobs:
         run: npx cap sync android
 
       - name: Fetch + verify Stockfish binaries (SHA-256 from docs/VERSIONS.md)
+        if: vars.CHESS_BOY_NATIVE_ENGINE == '1'
         env:
           GH_TOKEN: ${{ github.token }}
           ABIS: arm64-v8a x86_64

@@ -30,6 +30,7 @@ export interface MoveRecord {
   isRootCause: boolean;
   linkedTerminalMoveId: string | null;
   phase: Phase | null;
+  reflection: string | null;
   createdAt: string;
 }
 
@@ -105,6 +106,7 @@ export function mapMoveRow(r: Row): MoveRecord {
     isRootCause: bool(r.is_root_cause),
     linkedTerminalMoveId: strOrNull(r.linked_terminal_move_id),
     phase: (r.phase ?? null) as Phase | null,
+    reflection: strOrNull(r.player_reflection),
     createdAt: String(r.created_at),
   };
 }
@@ -157,5 +159,17 @@ export class MovesRepo {
       'UPDATE game_moves SET win_prob_drop = ?, mistake_tier = ?, is_near_equal = ?, best_move_san = ?, phase = COALESCE(?, phase) WHERE id = ?',
       [f.winProbDrop, f.mistakeTier, int01(f.isNearEqual), f.bestMoveSan, f.phase, id],
     );
+  }
+
+  async setReflection(gameId: string, moveId: string, text: string): Promise<string | null> {
+    const reflection = text.trim() || null;
+    if (reflection && reflection.length > 500) throw new Error('Keep your note to 500 characters.');
+    const result = await this.db.run(
+      `UPDATE game_moves SET player_reflection = ? WHERE id = ? AND game_id = ? AND EXISTS (
+         SELECT 1 FROM games g WHERE g.id = game_moves.game_id AND g.status = 'COMPLETED' AND g.player_color = game_moves.side
+       )`, [reflection, moveId, gameId],
+    );
+    if (result.changes !== 1) throw new Error('Choose your move from a finished game.');
+    return reflection;
   }
 }

@@ -12,7 +12,7 @@ export interface NavState {
 }
 
 export const useNav = create<NavState>((set) => ({
-  route: 'play',
+  route: 'today',
   params: {},
   locked: false,
   go: (route, params = {}) => set({ route, params }),

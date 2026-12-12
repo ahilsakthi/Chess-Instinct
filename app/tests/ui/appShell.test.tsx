@@ -9,7 +9,7 @@ beforeEach(() => resetUiStores());
 test('four tabs, each reaches its screen, and Profile is not one of them', async () => {
   render(<App services={createDemoServices()} />);
   const nav = screen.getByRole('navigation', { name: 'Main' });
-  expect(within(nav).getAllByRole('button').map((b) => b.textContent)).toEqual(['Play', 'Today', 'Train', 'Progress']);
+  expect(within(nav).getAllByRole('button').map((b) => b.textContent)).toEqual(['Today', 'Play', 'Train', 'Progress']);
   for (const label of ['Play', 'Train', 'Progress', 'Today']) {
     fireEvent.click(within(nav).getByRole('button', { name: label }));
     expect(await screen.findByRole('heading', { level: 1, name: label })).toBeTruthy();
@@ -25,8 +25,8 @@ test('starting a game hides the bottom navigation; the live screen is board, clo
   await waitFor(() => expect(screen.queryByRole('navigation', { name: 'Main' })).toBeNull());
   expect(await screen.findByRole('button', { name: /resign/i })).toBeTruthy();
   expect(screen.queryByText(/take-?backs?|tournament rules/i)).toBeNull();
-  expect(screen.getByRole('button', { name: 'Hint' })).toBeTruthy();
-  expect(screen.queryByRole('button', { name: /back|settings/i })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Hint' })).toBeNull();
+  expect(screen.queryByRole('button', { name: /^(back|settings)$/i })).toBeNull();
 });
 
 test('an active game is restored on app start', async () => {

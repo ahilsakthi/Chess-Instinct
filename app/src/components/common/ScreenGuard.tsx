@@ -2,10 +2,15 @@
 import { Component, type ReactNode } from 'react';
 
 interface State { failed: boolean }
-export class ScreenGuard extends Component<{ children: ReactNode }, State> {
+/** Exception messages and stacks can contain imported names or moves; report a fixed name only. */
+export function safeRenderErrorName(error: unknown): string {
+  const allowed = new Set(['Error','TypeError','RangeError','SyntaxError','ReferenceError','URIError','EvalError']);
+  return error instanceof Error && allowed.has(error.name) ? error.name : 'Error';
+}
+export class ScreenGuard extends Component<{ children: ReactNode; onError?(error: unknown): void }, State> {
   override state: State = { failed: false };
   static getDerivedStateFromError(): State { return { failed: true }; }
-  override componentDidCatch(e: unknown) { try { console.error('screen failed', e); } catch { /* ignore */ } }
+  override componentDidCatch(error: unknown) { try { this.props.onError?.(error); } catch { /* Reporting must not replace the recovery screen. */ } }
   override render() {
     if (!this.state.failed) return this.props.children;
     return (

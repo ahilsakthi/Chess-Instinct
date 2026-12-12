@@ -10,6 +10,8 @@ import { createRealServices } from '../../src/integration/realServices';
 import { createAppUpdater } from '../../src/platform/appUpdate';
 import { createNodeEngine } from '../../src/engine/nodeEngine';
 import { EngineBridge } from '../../src/engine/engineBridge';
+import { sha256Hex, unpackBackup } from '../../src/services/backup';
+import type { ExportResult } from '../../src/platform/backupShare';
 import { FakeTime, MemorySecretStore, seqIds } from '../data/helpers';
 import type { UciEngine } from '../../src/shared/types';
 
@@ -47,7 +49,7 @@ test('newer version, online, idle: full-screen Update now that cannot be dismiss
   await waitFor(() => expect(f.calls).toContain('start'));
   expect(await screen.findByText(/Downloading… 40%/)).toBeTruthy();
   act(() => f.emit({ phase: 'CONFIRM' }));
-  expect(await screen.findByText(/Install/)).toBeTruthy();
+  expect(await screen.findByText('Install', { selector: 'strong', exact: true })).toBeTruthy();
   act(() => f.emit({ phase: 'FAILED', message: 'The download stopped.' }));
   expect((await screen.findByRole('alert')).textContent).toMatch(/stopped/);
   expect(screen.getByRole('button', { name: 'Update now' })).toBeTruthy(); // try again; the gate stays
@@ -141,32 +143,41 @@ const releaseJson = (tag: string) => JSON.stringify({
   ],
 });
 
-async function realWith(opts: { online: boolean; installed: number; tag: string }) {
+async function realWith(opts: {
+  online: boolean; installed: number; tag: string; latestStatus?: number; canInstall?: boolean; noFileExport?: boolean;
+  save?: () => Promise<ExportResult>; finishDownload?: Promise<void>;
+}, secrets = new MemorySecretStore()) {
   const db = await openSqlJsDb();
   await migrate(db);
   const sha = 'a'.repeat(64);
   const events: string[] = [];
+  const backups: Uint8Array[] = [];
   const plugin = {
     async getInstalledVersion() { return { versionCode: opts.installed, versionName: 'v1.0.0' }; },
-    async canInstall() { return { allowed: true }; },
+    async canInstall() { return { allowed: opts.canInstall ?? true }; },
     async openInstallSettings() { events.push('settings'); },
-    async download() { events.push('download'); return { size: 1, sha256: sha, host: 'x' }; },
+    async download() { events.push('download'); await opts.finishDownload; return { size: 1, sha256: sha, host: 'x' }; },
     async install() { events.push('install'); return { started: true, sessionId: 1 }; },
     async cancelDownload() { events.push('cancel'); },
     async addListener(_e: string, fn: (x: never) => void) { (plugin as { fn?: unknown }).fn = fn; return { remove: async () => undefined }; },
   };
   const H = await createRealServices({
-    db, engine: new EngineBridge({ wasm: async () => eng }), secrets: new MemorySecretStore(), time: new FakeTime(), ids: seqIds(`v${Math.random().toString(36).slice(2, 6)}`),
+    db, engine: new EngineBridge({ wasm: async () => eng }), secrets, time: new FakeTime(), ids: seqIds(`v${Math.random().toString(36).slice(2, 6)}`),
     http: { async request(r) {
-      if (r.url.endsWith('/releases/latest')) return { status: 200, headers: {}, body: releaseJson(opts.tag) };
+      if (r.url.endsWith('/releases/latest')) return { status: opts.latestStatus ?? 200, headers: {}, body: releaseJson(opts.tag) };
       return { status: 200, headers: {}, body: `${sha}  chessboom-${opts.tag}-arm64-v8a.apk\n` };
     } },
     connectivity: { isOnline: async () => opts.online },
     openBytes: (b) => openSqlJsDb(b), timers: { setInterval: () => 1, clearInterval: () => undefined },
     benchmarkOptions: { nodes: 20_000, maxMs: 2000 }, analyseOnStart: false, maintenanceOnStart: false,
+    exportFile: opts.noFileExport ? undefined : async (bytes, _name, options) => {
+      expect(options).toEqual({ via: 'saveAs', mimeType: 'application/octet-stream' });
+      events.push('backup'); backups.push(bytes);
+      return opts.save?.() ?? { ok: true, via: 'saveAs', uri: 'content://test/backup' };
+    },
     updater: createAppUpdater(plugin as never, () => true),
   });
-  return { H, events, plugin };
+  return { H, db, events, plugin, backups };
 }
 
 describe('real services: update policy wiring', () => {
@@ -181,22 +192,135 @@ describe('real services: update policy wiring', () => {
   });
   it('a game in progress -> ASK_LATER', async () => {
     const { H } = await realWith({ online: true, installed: 1_000_000, tag: 'v1.1.0' });
-    await H.services.gameService.createGame({ mode: 'SPARRING', engineProfile: 'LADDER_MASTER', playerColor: 'WHITE', timeControl: { initialSec: 900, incrementSec: 10, preset: '15+10' } });
+    await H.core.games.createGame({ mode: 'SPARRING', engineProfile: 'LADDER_MASTER', playerColor: 'WHITE', timeControl: { initialSec: 900, incrementSec: 10, preset: '15+10' } });
     expect((await H.services.appUpdate!.check()).gate).toBe('ASK_LATER');
+  });
+  it('blocks creation before the first UI check and only opens after the installed version is confirmed', async () => {
+    const state = { online: true, installed: 1_000_000, tag: 'v1.1.0', latestStatus: 200 };
+    const { H } = await realWith(state);
+    const options = { mode: 'SPARRING', engineProfile: 'LADDER_MASTER', playerColor: 'WHITE', timeControl: { initialSec: 900, incrementSec: 10 } } as const;
+    const onRequired = vi.fn();
+    const remove = H.services.appUpdate!.subscribe?.(onRequired);
+    try {
+      await expect(H.services.gameService.createGame(options)).rejects.toThrow(/Update Chess Boy/);
+      expect(onRequired).toHaveBeenLastCalledWith(expect.objectContaining({ gate: 'BLOCK', versionName: 'v1.1.0' }));
+      expect(await H.services.gameService.getActiveGame()).toBeNull();
+      state.latestStatus = 429;
+      expect((await H.services.appUpdate!.check()).gate).toBe('BLOCK');
+      await expect(H.services.gameService.createGame(options)).rejects.toThrow(/Update Chess Boy/);
+      state.installed = 1_001_000;
+      expect(await H.services.appUpdate!.check()).toMatchObject({ gate: 'NONE', policyResolved: true });
+      await expect(H.services.gameService.createGame(options)).resolves.toMatchObject({ status: 'ACTIVE' });
+    } finally { remove?.(); H.dispose(); }
+  });
+  it('keeps the confirmed requirement after restart when the release server is unavailable', async () => {
+    const state = { online: true, installed: 1_000_000, tag: 'v1.1.0', latestStatus: 200 };
+    const secrets = new MemorySecretStore();
+    const a = await realWith(state, secrets);
+    expect((await a.H.services.appUpdate!.check()).gate).toBe('BLOCK');
+    a.H.dispose();
+    state.latestStatus = 503;
+    const b = await realWith(state, secrets);
+    try {
+      expect((await b.H.services.appUpdate!.check()).gate).toBe('BLOCK');
+      await expect(b.H.services.gameService.createGame({ mode: 'SPARRING', engineProfile: 'LADDER_MASTER', playerColor: 'WHITE',
+        timeControl: { initialSec: 900, incrementSec: 10 } })).rejects.toThrow(/Update Chess Boy/);
+      state.installed = 1_001_000;
+      expect(await b.H.services.appUpdate!.check()).toMatchObject({ gate: 'NONE', policyResolved: true });
+    } finally { b.H.dispose(); }
   });
   it('same version -> NONE', async () => {
     const { H } = await realWith({ online: true, installed: 1_001_000, tag: 'v1.1.0' });
     expect((await H.services.appUpdate!.check()).gate).toBe('NONE');
   });
-  it('start downloads (hash verified natively), then installs, and reports Install confirmation', async () => {
-    const { H, events, plugin } = await realWith({ online: true, installed: 1_000_000, tag: 'v1.1.0' });
-    const u = H.services.appUpdate!;
-    await u.check();
-    const seen: string[] = [];
-    await u.start((p) => seen.push(p.phase));
-    expect(events).toEqual(['download', 'install']);
-    (plugin as unknown as { fn: (r: unknown) => void }).fn({ status: 'pending_user_action', code: 0, message: '' });
-    expect(seen).toContain('CONFIRM');
+  const offered = { online: true, installed: 1_000_000, tag: 'v1.1.0' };
+
+  it('confirms a complete native backup before downloading and opening the installer', async () => {
+    const { H, db, events, plugin, backups } = await realWith(offered);
+    try {
+      const u = H.services.appUpdate!;
+      await u.check();
+      const seen: string[] = [];
+      await u.start((p) => seen.push(p.phase));
+      expect(events).toEqual(['backup', 'download', 'install']);
+      const file = unpackBackup(backups[0]!)!;
+      expect(file.manifest.sha256).toBe(await sha256Hex(file.dbBytes));
+      expect(file.manifest.tableCounts).toMatchObject({ player_profile: 1, games: 0, puzzles: expect.any(Number) });
+      expect(await db.get("SELECT json_extract(detail,'$.sha256') AS sha FROM audit_log WHERE event='BACKUP_EXPORTED'")).toEqual({ sha: file.manifest.sha256 });
+      (plugin as unknown as { fn: (r: unknown) => void }).fn({ status: 'pending_user_action', code: 0, message: '' });
+      expect(seen).toEqual(expect.arrayContaining(['BACKING_UP', 'BACKUP_SAVED', 'DOWNLOADING', 'CONFIRM']));
+    } finally { H.dispose(); await db.close(); }
+  });
+
+  it.each([
+    ['a cancelled backup', { ok: false, via: 'saveAs', cancelled: true }, 'BACKUP_CANCELLED'],
+    ['a denied backup destination', { ok: false, via: 'saveAs', error: 'Permission denied' }, 'FAILED'],
+    ['a failed backup write', { ok: false, via: 'saveAs', error: 'Storage is full' }, 'FAILED'],
+    ['an unconfirmed backup', { ok: true, via: 'saveAs' }, 'FAILED'],
+    ['a browser download', { ok: true, via: 'download' }, 'FAILED'],
+  ] as const)('does not download or install after %s', async (_name, outcome, phase) => {
+    const { H, db, events } = await realWith({ ...offered, save: async () => outcome });
+    try {
+      const u = H.services.appUpdate!;
+      const seen: string[] = [];
+      await u.start((p) => seen.push(p.phase));
+      expect(events).toEqual(['backup']);
+      expect(seen).toEqual(['BACKING_UP', phase]);
+      expect(await H.services.backup.lastSuccessfulExport?.()).toBeNull();
+      expect(await u.check()).toMatchObject({ gate: 'BLOCK' });
+    } finally { H.dispose(); await db.close(); }
+  });
+
+  it('blocks a direct start when Android denies installation or native file export is missing', async () => {
+    for (const options of [{ canInstall: false }, { noFileExport: true }]) {
+      const { H, db, events } = await realWith({ ...offered, ...options });
+      try {
+        const seen: AppUpdatePhase[] = [];
+        await H.services.appUpdate!.start((p) => seen.push(p));
+        expect(events).toEqual([]);
+        expect(seen.at(-1)?.phase).toBe('FAILED');
+      } finally { H.dispose(); await db.close(); }
+    }
+  });
+
+  it('ignores a late successful picker result after an update is cancelled and requires a fresh backup', async () => {
+    let finish!: (result: ExportResult) => void;
+    let started!: () => void;
+    const firstPicker = new Promise<ExportResult>((resolve) => { finish = resolve; });
+    const entered = new Promise<void>((resolve) => { started = resolve; });
+    const confirmed: ExportResult = { ok: true, via: 'saveAs', uri: 'content://test/fresh' };
+    const save = vi.fn<() => Promise<ExportResult>>().mockImplementationOnce(() => { started(); return firstPicker; }).mockResolvedValue(confirmed);
+    const { H, db, events } = await realWith({ ...offered, save });
+    try {
+      const updater = H.services.appUpdate!;
+      const first: string[] = [];
+      const pending = updater.start((p) => first.push(p.phase));
+      await entered;
+      await updater.cancel();
+      finish(confirmed);
+      await pending;
+      expect(first).toEqual(['BACKING_UP', 'BACKUP_CANCELLED']);
+      expect(events).toEqual(['backup']);
+      await updater.start(() => undefined);
+      expect(events).toEqual(['backup', 'backup', 'download', 'install']);
+    } finally { H.dispose(); await db.close(); }
+  });
+
+  it('does not install if Android completes a download after the player cancels it', async () => {
+    let complete!: () => void;
+    const finishDownload = new Promise<void>((resolve) => { complete = resolve; });
+    const { H, db, events } = await realWith({ ...offered, finishDownload });
+    try {
+      const updater = H.services.appUpdate!;
+      const seen: string[] = [];
+      const pending = updater.start((p) => seen.push(p.phase));
+      await waitFor(() => expect(events).toEqual(['backup', 'download']));
+      await updater.cancel();
+      complete();
+      await pending;
+      expect(events).toEqual(['backup', 'download', 'cancel']);
+      expect(seen).toEqual(['BACKING_UP', 'BACKUP_SAVED', 'DOWNLOADING', 'CANCELLED']);
+    } finally { H.dispose(); await db.close(); }
   });
   it('without the native plugin there is no update service', async () => {
     const db = await openSqlJsDb(); await migrate(db);

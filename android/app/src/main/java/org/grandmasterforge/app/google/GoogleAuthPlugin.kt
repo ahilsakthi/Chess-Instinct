@@ -1,0 +1,283 @@
+package org.grandmasterforge.app.google
+
+import android.accounts.Account
+import android.app.Activity
+import android.content.MutableContextWrapper
+import android.os.CancellationSignal
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.credentials.ClearCredentialStateRequest
+import androidx.credentials.CredentialManager
+import androidx.credentials.CredentialManagerCallback
+import androidx.credentials.CustomCredential
+import androidx.credentials.GetCredentialRequest
+import androidx.credentials.GetCredentialResponse
+import androidx.credentials.exceptions.ClearCredentialException
+import androidx.credentials.exceptions.GetCredentialException
+import com.getcapacitor.JSObject
+import com.getcapacitor.Plugin
+import com.getcapacitor.PluginCall
+import com.getcapacitor.PluginMethod
+import com.getcapacitor.annotation.CapacitorPlugin
+import com.google.android.gms.auth.api.identity.AuthorizationRequest
+import com.google.android.gms.auth.api.identity.AuthorizationResult
+import com.google.android.gms.auth.api.identity.ClearTokenRequest
+import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.Scope
+import com.google.android.gms.tasks.Tasks
+import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
+import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
+import org.grandmasterforge.app.secure.SecureStore
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.URI
+import java.net.URL
+import java.nio.charset.StandardCharsets
+import java.security.SecureRandom
+import java.util.Base64
+import java.util.Collections
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+/** Google credentials stay inside Credential Manager/Play services. JS receives only profile data and API responses. */
+@CapacitorPlugin(name = "GoogleAuth")
+class GoogleAuthPlugin : Plugin() {
+    @PluginMethod
+    fun consumeCrash(call: PluginCall) {
+        val crash = NativeCrashBreadcrumb.consume(context)
+        call.resolve(JSObject().apply { put("crash", crash ?: JSONObject.NULL) })
+    }
+    private val executor = Executors.newFixedThreadPool(2)
+    private val signingIn = AtomicBoolean(false)
+    private val consentInFlight = AtomicBoolean(false)
+    private val generation = AtomicInteger(0)
+    private val connections = Collections.synchronizedSet(mutableSetOf<HttpURLConnection>())
+    private var signal: CancellationSignal? = null
+    private var signInCall: PluginCall? = null
+    private var authorizationComplete: ((AuthorizationResult) -> Unit)? = null
+    private lateinit var authorizationLauncher: ActivityResultLauncher<IntentSenderRequest>
+    private val credentialManager by lazy { CredentialManager.create(context) }
+    private val authorizationClient by lazy { Identity.getAuthorizationClient(activity) }
+
+    override fun load() {
+        authorizationLauncher = bridge.registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+            consentInFlight.set(false)
+            val callback = authorizationComplete
+            authorizationComplete = null
+            if (callback == null) return@registerForActivityResult
+            if (result.resultCode != Activity.RESULT_OK || result.data == null) {
+                finishSignInError("Google sign-in was cancelled", "GOOGLE_CANCELLED")
+            } else {
+                try { callback?.invoke(authorizationClient.getAuthorizationResultFromIntent(result.data)) }
+                catch (_: Exception) { finishSignInError("Google could not give permission to save your games", "GOOGLE_AUTHORIZATION_FAILED") }
+            }
+        }
+    }
+
+    @PluginMethod fun signIn(call: PluginCall) {
+        if (consentInFlight.get() || !signingIn.compareAndSet(false, true)) { call.reject("Google sign-in is already open", "GOOGLE_BUSY"); return }
+        signInCall = call
+        val attempt = generation.incrementAndGet()
+        signal = CancellationSignal()
+        val random = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        val nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(random)
+        val option = GetSignInWithGoogleOption.Builder(WEB_CLIENT_ID).setNonce(nonce).build()
+        val request = GetCredentialRequest.Builder().addCredentialOption(option).build()
+        activity.runOnUiThread {
+            credentialManager.getCredentialAsync(MutableContextWrapper(activity), request, signal, ContextCompat.getMainExecutor(context), object : CredentialManagerCallback<GetCredentialResponse, GetCredentialException> {
+                override fun onError(e: GetCredentialException) { if (attempt == generation.get()) finishSignInError("Google sign-in was cancelled or is unavailable. Please try again.", "GOOGLE_SIGN_IN_FAILED") }
+                override fun onResult(result: GetCredentialResponse) {
+                    if (attempt != generation.get()) return
+                    val credential = result.credential
+                    if (credential !is CustomCredential || credential.type != GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
+                        finishSignInError("Google did not return an account", "GOOGLE_IDENTITY_FAILED"); return
+                    }
+                    executor.execute {
+                        try {
+                            val google = GoogleIdTokenCredential.createFrom(credential.data)
+                            val claims = GoogleIdTokenVerifier.verify(google.idToken, WEB_CLIENT_ID, nonce)
+                            require(claims.getString("email").equals(google.id, ignoreCase = true)) { "Google account did not match" }
+                            val profile = JSObject().apply {
+                                put("subject", claims.getString("sub"))
+                                put("email", claims.getString("email"))
+                                put("name", google.displayName ?: claims.optString("name").ifBlank { "Player" })
+                                val picture = google.profilePictureUri?.toString() ?: claims.optString("picture")
+                                if (safePhoto(picture)) put("photoUrl", picture)
+                            }
+                            if (attempt != generation.get()) return@execute
+                            activity.runOnUiThread { authorizeSignIn(profile, attempt) }
+                        } catch (_: Exception) { if (attempt == generation.get()) finishSignInError("Google could not check this account. Please try again when you are online.", "GOOGLE_IDENTITY_FAILED") }
+                    }
+                }
+            })
+        }
+    }
+
+    private fun authorizationRequest(email: String) = AuthorizationRequest.builder()
+        .setAccount(Account(email, "com.google"))
+        .setRequestedScopes(listOf(Scope(DRIVE_FILE_SCOPE)))
+        .setOptOutIncludingGrantedScopes(true)
+        .build()
+
+    private fun authorizeSignIn(profile: JSObject, attempt: Int) {
+        if (attempt != generation.get()) return
+        authorizationClient.authorize(authorizationRequest(requireNotNull(profile.getString("email"))))
+            .addOnSuccessListener { result ->
+                if (attempt != generation.get()) return@addOnSuccessListener
+                if (result.hasResolution()) {
+                    val pending = result.pendingIntent
+                    if (pending == null) { finishSignInError("Google could not open the permission screen", "GOOGLE_AUTHORIZATION_FAILED"); return@addOnSuccessListener }
+                    authorizationComplete = { completed -> finishSignIn(profile, completed, attempt) }
+                    try { consentInFlight.set(true); authorizationLauncher.launch(IntentSenderRequest.Builder(pending.intentSender).build()) }
+                    catch (_: Exception) { consentInFlight.set(false); finishSignInError("Google could not open the permission screen", "GOOGLE_AUTHORIZATION_FAILED") }
+                } else finishSignIn(profile, result, attempt)
+            }
+            .addOnFailureListener { if (attempt == generation.get()) finishSignInError("Google could not give permission to save your games", "GOOGLE_AUTHORIZATION_FAILED") }
+    }
+
+    private fun finishSignIn(profile: JSObject, authorization: AuthorizationResult, attempt: Int) {
+        if (attempt != generation.get()) return
+        if (authorization.accessToken.isNullOrBlank() || !authorization.grantedScopes.contains(DRIVE_FILE_SCOPE)) {
+            finishSignInError("Allow this app to save its files in your Drive to continue", "GOOGLE_PERMISSION_REQUIRED"); return
+        }
+        try {
+            SecureStore.set(context, ACCOUNT_KEY, profile.toString()) // Profile metadata only, never any token.
+            val call = signInCall
+            signInCall = null; authorizationComplete = null; signingIn.set(false); signal = null
+            call?.resolve(profile)
+        } catch (_: Exception) { finishSignInError("This phone could not remember the account", "GOOGLE_STORAGE_FAILED") }
+    }
+
+    private fun finishSignInError(message: String, code: String) {
+        val call = signInCall
+        signInCall = null; authorizationComplete = null; signingIn.set(false); signal = null
+        call?.reject(message, code) // Deliberately omit provider exceptions, which may contain private details.
+    }
+
+    private fun cachedProfile(): JSObject? = try {
+        val raw = SecureStore.get(context, ACCOUNT_KEY)
+        if (raw == null) null else {
+            val stored = JSONObject(raw)
+            if (stored.optString("subject").isBlank() || stored.optString("email").isBlank()) null
+            else JSObject().apply {
+                put("subject", stored.getString("subject")); put("name", stored.optString("name", "Player")); put("email", stored.getString("email"))
+                val photo = stored.optString("photoUrl"); if (safePhoto(photo)) put("photoUrl", photo)
+            }
+        }
+    } catch (_: Exception) { null }
+
+    @PluginMethod fun restore(call: PluginCall) { call.resolve(JSObject().apply { put("account", cachedProfile() ?: JSONObject.NULL) }) }
+
+    @PluginMethod fun signOut(call: PluginCall) {
+        generation.incrementAndGet(); signal?.cancel(); finishSignInError("Google sign-in was cancelled", "GOOGLE_CANCELLED")
+        synchronized(connections) { connections.toList().forEach { it.disconnect() }; connections.clear() }
+        SecureStore.remove(context, ACCOUNT_KEY)
+        credentialManager.clearCredentialStateAsync(ClearCredentialStateRequest(), null, ContextCompat.getMainExecutor(context), object : CredentialManagerCallback<Void?, ClearCredentialException> {
+            override fun onResult(result: Void?) { call.resolve() }
+            override fun onError(e: ClearCredentialException) { call.resolve() } // Local sign-out already succeeded; no token/profile remains in this app.
+        })
+    }
+
+    private fun tokenFor(profile: JSObject, attempt: Int): String {
+        check(attempt == generation.get()) { "Account changed" }
+        val authorization = Tasks.await(authorizationClient.authorize(authorizationRequest(requireNotNull(profile.getString("email")))), 30, TimeUnit.SECONDS)
+        check(!authorization.hasResolution() && authorization.grantedScopes.contains(DRIVE_FILE_SCOPE)) { "Sign in again to allow saving to Drive" }
+        val token = authorization.accessToken
+        check(!token.isNullOrBlank()) { "Sign in again to allow saving to Drive" }
+        check(attempt == generation.get()) { "Account changed" }
+        return token
+    }
+
+    @PluginMethod fun request(call: PluginCall) {
+        val rawUrl = call.getString("url") ?: ""
+        val url = GoogleUrlPolicy.parseAllowed(rawUrl)
+        val method = call.getString("method") ?: "GET"
+        val headers = call.getObject("headers") ?: JSObject()
+        val safeHeaders = mutableMapOf<String, String>()
+        val iterator = headers.keys()
+        while (iterator.hasNext()) {
+            val name = iterator.next()
+            val value = headers.optString(name)
+            if (name.lowercase() !in setOf("accept", "content-type", "if-match") || value.contains('\r') || value.contains('\n')) { call.reject("This Google request is not allowed", "BAD_ARGS"); return }
+            safeHeaders[name] = value
+        }
+        if (url == null || method !in setOf("GET", "POST", "PATCH", "PUT") || signingIn.get()) { call.reject("This Google request is not allowed now", "BAD_ARGS"); return }
+        val profile = cachedProfile()
+        if (profile == null) { call.reject("Sign in to save your games", "GOOGLE_SIGNED_OUT"); return }
+        val body = call.getString("body")
+        val attempt = generation.get()
+        executor.execute {
+            try {
+                var token = tokenFor(profile, attempt)
+                var response = http(url, method, safeHeaders, body, token, attempt)
+                if (response.getInteger("status") == 401) {
+                    Tasks.await(authorizationClient.clearToken(ClearTokenRequest.builder().setToken(token).build()), 30, TimeUnit.SECONDS)
+                    token = tokenFor(profile, attempt) // SDK refresh, once; no backend code or refresh token enters the app.
+                    response = http(url, method, safeHeaders, body, token, attempt)
+                }
+                check(attempt == generation.get()) { "Account changed" }
+                call.resolve(response)
+            } catch (_: Exception) { call.reject("Google could not finish saving. Your games are still on this phone. Try again, or sign in again if permission changed.", "GOOGLE_REQUEST_FAILED") }
+        }
+    }
+
+    private fun http(initial: URL, method: String, headers: Map<String, String>, body: String?, token: String, attempt: Int): JSObject {
+        var url = initial
+        val encodedBody = body?.toByteArray(StandardCharsets.UTF_8)
+        require((encodedBody?.size ?: 0) <= MAX_BYTES) { "Save is too large" }
+        for (redirect in 0..5) {
+            check(attempt == generation.get()) { "Account changed" }
+            val connection = url.openConnection() as HttpURLConnection
+            connections.add(connection)
+            connection.instanceFollowRedirects = false
+            connection.connectTimeout = 30_000; connection.readTimeout = 30_000
+            connection.requestMethod = method
+            headers.forEach { (name, value) -> connection.setRequestProperty(name, value) }
+            connection.setRequestProperty("Authorization", "Bearer $token")
+            connection.setRequestProperty("Accept-Encoding", "identity")
+            try {
+                if (encodedBody != null && method != "GET") { connection.doOutput = true; connection.setFixedLengthStreamingMode(encodedBody.size); connection.outputStream.use { it.write(encodedBody) } }
+                val status = connection.responseCode
+                if (status in setOf(301, 302, 303, 307, 308)) {
+                    require(redirect < 5 && (method == "GET" || status == 307 || status == 308)) { "Unexpected redirect" }
+                    url = GoogleUrlPolicy.resolveRedirect(url, connection.getHeaderField("Location") ?: "") ?: throw IllegalArgumentException("Redirect not allowed")
+                    continue
+                }
+                val output = ByteArrayOutputStream()
+                val input = if (status >= 400) connection.errorStream else connection.inputStream
+                input?.use { stream ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) { val count = stream.read(buffer); if (count < 0) break; require(output.size().toLong() + count <= MAX_BYTES) { "Response too large" }; output.write(buffer, 0, count) }
+                }
+                val responseHeaders = JSObject()
+                for (name in listOf("ETag", "Content-Type", "Retry-After")) connection.getHeaderField(name)?.let { responseHeaders.put(name.lowercase(), it) }
+                return JSObject().apply { put("status", status); put("headers", responseHeaders); put("body", output.toString(StandardCharsets.UTF_8.name())) }
+            } finally { connections.remove(connection); connection.disconnect() }
+        }
+        throw IllegalArgumentException("Too many redirects")
+    }
+
+    override fun handleOnDestroy() {
+        generation.incrementAndGet(); signal?.cancel(); finishSignInError("The sign-in screen closed. Please try again.", "GOOGLE_CANCELLED")
+        synchronized(connections) { connections.toList().forEach { it.disconnect() }; connections.clear() }
+        executor.shutdownNow()
+        super.handleOnDestroy()
+    }
+
+    private fun safePhoto(raw: String): Boolean = try { val uri = URI(raw); uri.scheme == "https" && uri.userInfo == null && Regex("lh[0-9]+\\.googleusercontent\\.com").matches(uri.host ?: "") } catch (_: Exception) { false }
+
+    companion object {
+        // Sponsor-provided public ID: BRD v17+ PDF page4/R17.1; tmp/pdfs/brd-v17.txt lines91–96.
+        // External package/signing-SHA registration and real-device consent are not verified by compilation.
+        // There is deliberately no client secret.
+        const val WEB_CLIENT_ID = "1025930961394-vsq1fqn0pq93c9c7qv75v9pslgj49cjo.apps.googleusercontent.com"
+        const val DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
+        private const val ACCOUNT_KEY = "google_account"
+        private const val MAX_BYTES = 200L * 1024 * 1024 // Same explicit upper file bound as the existing complete local backup bridge.
+    }
+}

@@ -8,7 +8,7 @@
 // already have a tablebase_verified row can be used (TablebasePort answers from that table without network).
 import { Chess, SquareSet } from 'chessops';
 import { makeFen, parseFen } from 'chessops/fen';
-import type { Db } from '../shared/platform';
+import type { Db, IdSource, TimeSource } from '../shared/platform';
 import type { TablebasePort, TablebaseResult } from '../shared/ports';
 import type { Color } from '../shared/types';
 import { detectPhase } from './featureExtractor';
@@ -46,13 +46,14 @@ interface LessonBody {
 export async function curriculum(db: Db): Promise<CurriculumPosition[]> {
   const rows = await db.all<{ id: string; title: string; body: string }>(
     "SELECT id, title, body FROM content_items WHERE content_type = 'ENDGAME_LESSON' AND published = 1");
+  const verified = new Map((await db.all<{ fen_normalized: string; wdl: number }>('SELECT fen_normalized, wdl FROM tablebase_verified')).map((r) => [r.fen_normalized, r]));
   const out: CurriculumPosition[] = [];
   for (const r of rows) {
     const b = JSON.parse(r.body) as LessonBody;
     const goal: EndgameGoal = b.goal === 'DRAW' ? 'DRAW' : 'WIN';
     for (const p of b.positions ?? []) {
       const fen = p.solve_fen ?? p.fen;
-      const row = pieceCount(fen) <= MAX_TB_PIECES ? await tbRow(db, fen) : undefined;
+      const row = pieceCount(fen) <= MAX_TB_PIECES ? verified.get(normFen(fen)) : undefined;
       const verification: EndgameVerification = row && wdlMatchesGoal(row.wdl, goal) ? 'TABLEBASE' : 'ENGINE';
       out.push({
         id: `${r.id}:${p.id}`, itemId: r.id, positionId: p.id, title: r.title, fen, playerColor: p.side_to_move ?? sideOf(fen), goal,
@@ -62,6 +63,95 @@ export async function curriculum(db: Db): Promise<CurriculumPosition[]> {
     }
   }
   return out.sort((a, b) => a.order - b.order || (a.id < b.id ? -1 : 1));
+}
+
+const CURRICULUM_STARTED = 'ENDGAME_CURRICULUM_STARTED';
+const MASTERY_TARGET = 3;
+const CLEAN_DRAW_REASONS = new Set(['STALEMATE', 'INSUFFICIENT_MATERIAL', 'THREEFOLD_CLAIM', 'FIFTY_MOVE_CLAIM', 'FIVEFOLD', 'SEVENTY_FIVE_MOVE']);
+
+export interface EndgameMastery { cleanCompletions: number; required: typeof MASTERY_TARGET; mastered: boolean }
+
+function chessAt(fen: string): Chess | null {
+  const setup = parseFen(fen);
+  if (setup.isErr) return null;
+  const position = Chess.fromSetup(setup.value);
+  return position.isOk ? position.value : null;
+}
+
+function masteryKey(fen: string, color: Color): string | null {
+  const position = chessAt(fen);
+  return position ? `${color}|${makeFen(position.toSetup())}` : null;
+}
+
+interface MasteryGame { id: string; starting_fen: string; current_fen: string; player_color: Color; result: string; termination_reason: string }
+
+function cleanCompletion(game: MasteryGame, goal: EndgameGoal): boolean {
+  if (goal === 'WIN') {
+    const playerWin = game.player_color === 'WHITE' ? '1-0' : '0-1';
+    if (game.result !== playerWin || game.termination_reason !== 'CHECKMATE') return false;
+    const end = chessAt(game.current_fen);
+    return !!end?.isCheckmate() && (end.turn === 'white' ? 'BLACK' : 'WHITE') === game.player_color;
+  }
+  if (game.result !== '1/2-1/2' || !CLEAN_DRAW_REASONS.has(game.termination_reason)) return false;
+  const end = chessAt(game.current_fen);
+  return !!end && (game.termination_reason !== 'STALEMATE' || end.isStalemate());
+}
+
+/** Call inside the game-created transaction, once the stored ENDGAME row is available. */
+export async function recordCurriculumStart(db: Db, ids: IdSource, time: TimeSource, gameId: string, lessonId: string): Promise<void> {
+  const game = await db.get<{ starting_fen: string; player_color: Color }>(
+    "SELECT starting_fen, player_color FROM games WHERE id = ? AND source = 'IN_APP_ENDGAME' AND status = 'ACTIVE'", [gameId]);
+  const lesson = (await curriculum(db)).find((p) => p.id === lessonId);
+  if (!game || !lesson) throw new Error('Start the selected endgame lesson first.');
+  const key = masteryKey(game.starting_fen, game.player_color);
+  if (!key || key !== masteryKey(lesson.fen, lesson.playerColor)) throw new Error('The game must use the lesson’s starting position and side.');
+  const markers = await db.all<{ lesson_id: string | null }>(
+    "SELECT json_extract(detail, '$.lessonId') AS lesson_id FROM audit_log WHERE event = ? AND json_extract(detail, '$.gameId') = ?", [CURRICULUM_STARTED, gameId]);
+  if (markers.length) {
+    if (markers.every((marker) => marker.lesson_id === lessonId)) return;
+    throw new Error('This game already belongs to a different endgame lesson.');
+  }
+  await db.run('INSERT INTO audit_log (id, event, detail, created_at) VALUES (?, ?, ?, ?)', [ids.newId(), CURRICULUM_STARTED, JSON.stringify({ gameId, lessonId }), time.nowIso()]);
+}
+
+/** F098: clean progress comes from unique, completed games that actually reached the lesson goal on the board. */
+export async function curriculumMastery(db: Db, published?: readonly CurriculumPosition[]): Promise<Map<string, EndgameMastery>> {
+  const positions = published ?? await curriculum(db);
+  const byStart = new Map<string, CurriculumPosition[]>();
+  for (const lesson of positions) {
+    const key = masteryKey(lesson.fen, lesson.playerColor);
+    if (!key) continue;
+    const matching = byStart.get(key) ?? [];
+    matching.push(lesson);
+    byStart.set(key, matching);
+  }
+  const markerRows = await db.all<{ game_id: string | null; lesson_id: string | null }>(
+    "SELECT json_extract(detail, '$.gameId') AS game_id, json_extract(detail, '$.lessonId') AS lesson_id FROM audit_log WHERE event = ?", [CURRICULUM_STARTED]);
+  const markers = new Map<string, string | null>();
+  for (const row of markerRows) {
+    if (typeof row.game_id !== 'string') continue;
+    const id = typeof row.lesson_id === 'string' ? row.lesson_id : null;
+    const previous = markers.get(row.game_id);
+    markers.set(row.game_id, previous === undefined || previous === id ? id : null);
+  }
+  const games = await db.all<MasteryGame>(
+    `SELECT g.id, g.starting_fen, g.current_fen, g.player_color, g.result, g.termination_reason FROM games g
+     WHERE g.source = 'IN_APP_ENDGAME' AND g.status = 'COMPLETED' AND g.completed_at IS NOT NULL AND g.termination_reason IS NOT NULL
+       AND EXISTS (SELECT 1 FROM game_moves m WHERE m.game_id = g.id AND m.side = g.player_color)`);
+  const counts = new Map<string, number>();
+  for (const game of games) {
+    const key = masteryKey(game.starting_fen, game.player_color);
+    const candidates = key ? byStart.get(key) : undefined;
+    if (!candidates) continue;
+    const marker = markers.get(game.id);
+    // A legacy game can earn credit only when exactly one lesson matches. A marker always limits credit to its lesson.
+    const lesson = marker === undefined ? (candidates.length === 1 ? candidates[0] : undefined) : candidates.find((p) => p.id === marker);
+    if (lesson && cleanCompletion(game, lesson.goal)) counts.set(lesson.id, (counts.get(lesson.id) ?? 0) + 1);
+  }
+  return new Map(positions.map((lesson) => {
+    const cleanCompletions = counts.get(lesson.id) ?? 0;
+    return [lesson.id, { cleanCompletions, required: MASTERY_TARGET, mastered: cleanCompletions >= MASTERY_TARGET }];
+  }));
 }
 
 // ------------------------------------------------------------------------------------------------ Syzygy Torture
@@ -106,7 +196,7 @@ export async function tortureFeedback(db: Db, tb: TablebasePort, online: boolean
   const halfmoves = Number(mv.fen_after.split(' ')[4] ?? '0') || 0;
   const fiftyMoveWarning = wa > 0 && after.dtz !== null && Math.abs(after.dtz) + halfmoves > 100;
   const resultKept = wa >= wb;
-  const parts = [resultKept ? `Good: the position is still ${WDL_WORD[wa] ?? 'unchanged'}.` : `That move changed the result: ${WDL_WORD[wb]} → ${WDL_WORD[wa]}.`];
+  const parts = [resultKept ? `${wa >= 0 ? 'Good: the position' : 'The position'} is still ${WDL_WORD[wa] ?? 'unchanged'}.` : `That move changed the result: ${WDL_WORD[wb]} → ${WDL_WORD[wa]}.`];
   if (after.dtz !== null && wa !== 0) parts.push(`DTZ ${Math.abs(after.dtz)}.`);
   if (fiftyMoveWarning) parts.push('Careful: at this pace the 50-move rule would make it a draw.');
   return {
@@ -172,9 +262,14 @@ export async function decompositionSources(db: Db, limit = 20): Promise<Decompos
   const games = await db.all<{ id: string; player_color: Color; eco_code: string | null }>(
     "SELECT id, player_color, eco_code FROM games WHERE status = 'COMPLETED' AND source != 'IN_APP_ENDGAME' ORDER BY COALESCE(completed_at, started_at) DESC LIMIT 200");
   const out: DecompositionSource[] = [];
+  const allMoves = await db.all<{ game_id: string; ply: number; fen_before: string; phase: string | null; eval_before_cp: number | null; side: Color }>(
+    `SELECT m.game_id, m.ply, m.fen_before, m.phase, m.eval_before_cp, m.side FROM game_moves m JOIN games g ON g.id = m.game_id
+     WHERE m.game_id IN (SELECT id FROM games WHERE status = 'COMPLETED' AND source != 'IN_APP_ENDGAME' ORDER BY COALESCE(completed_at, started_at) DESC LIMIT 200)
+       AND m.side = g.player_color ORDER BY m.ply`);
+  const movesByGame = new Map<string, typeof allMoves>();
+  for (const m of allMoves) { const list = movesByGame.get(m.game_id) ?? []; list.push(m); movesByGame.set(m.game_id, list); }
   for (const g of games) {
-    const moves = await db.all<{ ply: number; fen_before: string; phase: string | null; eval_before_cp: number | null; side: Color }>(
-      'SELECT ply, fen_before, phase, eval_before_cp, side FROM game_moves WHERE game_id = ? AND side = ? ORDER BY ply', [g.id, g.player_color]);
+    const moves = movesByGame.get(g.id) ?? [];
     const m = moves.find((x) => (x.phase ?? detectPhase(x.fen_before)) === 'ENDGAME' && pieceCount(x.fen_before) >= 4);
     if (!m) continue;
     const fromRepertoire = !!g.eco_code && ecos.has(g.eco_code.toUpperCase());
@@ -184,17 +279,24 @@ export async function decompositionSources(db: Db, limit = 20): Promise<Decompos
   return out.sort((a, b) => Number(b.fromRepertoire) - Number(a.fromRepertoire)).slice(0, limit);
 }
 
-async function stepDone(db: Db, fen: string): Promise<boolean> {
-  const rows = await db.all<{ starting_fen: string }>("SELECT starting_fen FROM games WHERE source = 'IN_APP_ENDGAME' AND status = 'COMPLETED'");
-  return rows.some((r) => normFen(r.starting_fen) === normFen(fen));
-}
-
 /** Next undone decomposition step (of `sourceId`, or of the best source that still has one). */
 export async function decompositionNext(db: Db, sourceId?: string): Promise<DecompositionStep | null> {
   const sources = await decompositionSources(db);
   const ordered = sourceId ? sources.filter((s) => s.id === sourceId) : sources;
+  const verified = new Map((await db.all<{ fen_normalized: string; wdl: number }>('SELECT fen_normalized, wdl FROM tablebase_verified')).map((r) => [r.fen_normalized, r.wdl]));
+  const finished = await db.all<{ starting_fen: string; result: string; player_color: Color }>("SELECT starting_fen, result, player_color FROM games WHERE source = 'IN_APP_ENDGAME' AND status = 'COMPLETED'");
   for (const src of ordered) {
-    for (const st of decompositionSteps(src)) if (!(await stepDone(db, st.fen))) return { ...st, done: false };
+    for (const st of decompositionSteps(src)) {
+      let goal = src.goal;
+      if (normFen(st.fen) !== normFen(src.fen)) {
+        const exact = verified.get(normFen(st.fen));
+        if (exact === undefined || exact < 0) continue; // Removing pieces changes the result: never copy the full-position claim.
+        goal = exact === 2 ? 'WIN' : 'DRAW';
+      }
+      const done = finished.some((g) => normFen(g.starting_fen) === normFen(st.fen) && g.player_color === st.playerColor
+        && (g.result === (g.player_color === 'WHITE' ? '1-0' : '0-1') || goal === 'DRAW' && g.result === '1/2-1/2'));
+      if (!done) return { ...st, goal, done: false };
+    }
   }
   return null;
 }

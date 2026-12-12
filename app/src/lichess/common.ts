@@ -21,6 +21,8 @@ export class LichessHttpError extends LichessError {
   constructor(readonly status: number, path: string) { super(`Lichess HTTP ${status} for ${path}`); }
 }
 export class NotSignedInError extends LichessError { constructor() { super('Sign in with Lichess first'); } }
+/** Invalid exported input is recoverable from quarantine; transport/database failures must be retried. */
+export class PermanentGameImportError extends LichessError {}
 
 /** Path part of a URL without query string (safe for error messages). */
 export function safePath(url: string): string {

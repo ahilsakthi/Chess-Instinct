@@ -1,15 +1,17 @@
-# 15-minute player smoke test (BRD §10 M8 gate)
+# Chess Boy v1.0.17 · Android release checks
 
-Do this on **your own phone** with the release APK, after installing it (see SIDELOAD.md). It checks the
-things the free test machines cannot: the real phone engine, real interruptions, and your files.
+Use a test phone and a disposable test account. Keep personal devices and accounts out of deletion and restore tests.
+Record the build hash, Android version, pass or failure and evidence for each check. Never record passwords or tokens.
 **Any "No" blocks the release** — write down which step failed and what you saw.
 
 Tick each box. Times are a guide.
 
 ## 1. Install and first launch (2 min)
-- [ ] The app installs from the `-arm64-v8a.apk` file and opens with Wi-Fi **and** mobile data switched off.
+- [ ] Start with the signed previous release and sample games. Record the rating, history, lesson progress and settings. Check the package, signing certificate and increasing version code before upgrading.
+- [ ] On the approved release channel, verify the required update blocks the next game. Cancel installation, reopen and verify the gate remains. Install through the existing updater without uninstalling. Check saved data against the baseline.
+- [ ] On a separate clean installation, connect to the internet, sign in with Google and verify the correct account loads.
 - [ ] The Today screen appears with four tabs at the bottom (Today, Play, Train, Progress) (no error banner about the engine). The phone speed test does **not** run by itself: you start it in section 2.
-- [ ] Progress → gear icon (top right) → Settings → *About & licences* shows the licence line and the source-code link; **Licences and source code** opens the About screen with the component list (Stockfish, GPLv3).
+- [ ] Settings → About Chess Boy shows Mrityun Labs and developer Ahil Prasanth S.
 
 ## 2. Level check (2 min)
 - [ ] Progress → **Level check** (or the big button on Today) → card *1 · Phone speed test* → tap **Run speed test** (about 10 seconds, the button says "Measuring…"). The card gets a tick. (Settings → *Engine* also has **Re-run phone speed test**.)
@@ -18,11 +20,10 @@ Tick each box. Times are a guide.
 ## 3. One game with a force-stop and resume (4 min)
 - [ ] Play tab → **Play** (optionally open *Options* to pick a time control). The opponent is chosen automatically. The screen stays on while you think.
 - [ ] Play 5 moves. The computer replies each time within a few seconds.
-- [ ] Note the position and both clocks. Press Home, then open the phone's Settings → Apps → Chess Instinct
-      Forge → **Force stop**. Wait 30 seconds.
+- [ ] Note the position and both clocks. Press Home, then open Settings → Apps → Chess Boy → **Force stop**. Wait 30 seconds.
 - [ ] Open the app again: you are back in the **same game**, same position, and the clocks show the same
       times as when you left (frozen while away). No move is missing or doubled.
-- [ ] During the game the screen shows only the board, both clocks and **Resign**: no Undo / Take back / Hint / evaluation anywhere.
+- [ ] Check that a casual bot game offers three takebacks, rejects a fourth and gives a free first hint. Serious and live online games must not expose those aids or an evaluation.
 - [ ] Ask a friend to phone you mid-game (or receive any call): after the call the clock was frozen and the
       app says "Paused — tap to resume".
 - [ ] Finish the game (or resign). The review screen opens with free navigation.
@@ -35,9 +36,11 @@ Tick each box. Times are a guide.
 ## 5. One puzzle (1 min)
 - [ ] Train → **Puzzles**: solve (or fail) one puzzle; the result is recorded.
 
-## 6. Airplane mode (2 min)
-- [ ] Switch on airplane mode. Play, a puzzle, an opening drill, the game review (Progress → Game history) and Progress → Detailed stats all still work.
-- [ ] Lichess screens show a banner "… needs internet (Lichess). Everything else keeps working offline." (and the message "Lichess features need internet" if you tap a Lichess action) instead of an error.
+## 6. Connection loss and cloud recovery
+- [ ] Disconnect during a save. Verify a clear reconnect route, retained local progress and safe retry after the network returns.
+- [ ] Confirm the Drive save restores the correct games, progress and rating on a second phone. Conflicting changes must prompt a choice before overwriting data.
+- [ ] Check one row per game in the correct monthly Sheet and a sanitised test error in the Errors tab. Switching accounts must not expose the first player's records.
+- [ ] Stop one game analysis while another job waits. Confirm the notification changes to the next job, stale taps cannot stop it and the original game can be restarted from Review.
 
 ## 7. Backup and restore (3 min)
 - [ ] Settings → *Backup & restore* → **Export backup**, save to Google Drive (or Files). The app says "Backup saved: <file name>" only after the file really exists there (if you close the save window it says "Not saved" instead).

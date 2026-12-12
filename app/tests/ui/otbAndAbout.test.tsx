@@ -40,7 +40,7 @@ describe('OTB PGN import (FR-LICH-05)', () => {
     useUi.getState().setSharedPgn(GOOD);
     renderUi(<ReviewScreen />);
     await waitFor(() => expect((screen.getByLabelText('Game moves') as HTMLTextAreaElement).value).toBe(GOOD));
-    expect(useUi.getState().sharedPgn).toBeNull();
+    expect(useUi.getState().sharedPgn).toBe(GOOD); // retained until successfully imported
   });
 
   it('import button is disabled until there is text', () => {
@@ -85,24 +85,13 @@ describe('PGN export (FR-LICH-10)', () => {
 });
 
 describe('About (M-4)', () => {
-  it('shows the NOTICES.md content: GPL, source link, component table', async () => {
-    renderUi(<AboutScreen />);
-    const notices = await screen.findByLabelText('Licences and source code');
-    expect(notices.textContent).toMatch(/GNU General Public License v3\.0 or later/);
-    expect(notices.textContent).toMatch(/Stockfish 19 chess engine/);
-    expect(notices.textContent).toMatch(/SQLCipher/);
-    expect(notices.textContent).toMatch(/no warranty/i);
-    expect(notices.querySelectorAll('table tbody tr').length).toBeGreaterThanOrEqual(8);
-    const links = [...notices.querySelectorAll('a')].map((a) => a.getAttribute('href'));
-    expect(links).toContain('https://github.com/ahilsakthi/Chess-Instinct');
-    expect(links).toContain('https://github.com/official-stockfish/Stockfish');
-    for (const a of notices.querySelectorAll('a')) expect(a.getAttribute('rel')).toMatch(/noreferrer/);
-  });
-
-  it('shows the app licence and source link from the licences service', async () => {
-    renderUi(<AboutScreen />);
-    expect((await screen.findAllByText('GPL-3.0-or-later')).length).toBeGreaterThan(0);
-    expect(screen.getAllByRole('link', { name: /github\.com\/ahilsakthi\/Chess-Instinct/ }).length).toBeGreaterThan(0);
+  it('shows the product and developer credits without software licence text or source links', () => {
+    const { container } = renderUi(<AboutScreen />);
+    expect(screen.getByRole('heading', { name: 'Chess Boy' })).toBeTruthy();
+    expect(screen.getByText('Mrityun Labs')).toBeTruthy();
+    expect(screen.getByText('Ahil Prasanth S')).toBeTruthy();
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(container.textContent).not.toMatch(/software licence|GPL|source code/i);
   });
 });
 

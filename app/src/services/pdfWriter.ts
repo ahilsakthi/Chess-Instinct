@@ -1,6 +1,7 @@
 // Minimal PDF 1.4 writer for the self-report (FR-STAT-04): text headings, wrapped paragraphs and simple ruled tables on
 // A4 pages, using the built-in Helvetica / Helvetica-Bold fonts (no embedding, no dependencies, no network).
 // Text is encoded as WinAnsi (Latin-1 plus typographic quotes/dashes); anything else becomes "?".
+import { APP_NAME } from '../shared/branding';
 
 export type PdfBlock =
   | { kind: 'h1' | 'h2' | 'p' | 'small'; text: string }
@@ -178,7 +179,7 @@ export function buildPdf(blocks: PdfBlock[], opts: { title?: string; footer?: st
   const d = opts.creationDate ?? new Date(0);
   const pad = (n: number) => String(n).padStart(2, '0');
   const date = `D:${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}Z`;
-  const info = add(`<< /Title (${escapePdf(toWinAnsi(opts.title ?? 'Report'))}) /Producer (Chess Instinct) /CreationDate (${date}) >>`);
+  const info = add(`<< /Title (${escapePdf(toWinAnsi(opts.title ?? 'Report'))}) /Producer (${APP_NAME}) /CreationDate (${date}) >>`);
 
   let out = '%PDF-1.4\n%âãÏÓ\n';
   const offsets: number[] = [];

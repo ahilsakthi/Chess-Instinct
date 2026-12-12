@@ -41,7 +41,7 @@ test('his move is on the board before the engine has answered', async () => {
   // The board already shows the pawn on e4 while commitMove is still unresolved.
   expect(rec.last().fen).toBe(AFTER_E4);
   expect(s.gameService.commitMove).toHaveBeenCalledTimes(1);
-  expect(screen.getByTestId('turn-status').textContent).toMatch(/they are thinking/i);
+  expect(screen.getByTestId('turn-status').textContent).toMatch(/Opponent to move/i);
 
   await act(async () => { release(); });
   await waitFor(() => expect(rec.last().fen).toBe(AFTER_BOTH));

@@ -82,7 +82,7 @@ export async function seedContent(db: Db, opts: { bundle?: SeedBundle; time?: Ti
     }
   }
   const publishedIds = new Set(publishable.map((c) => c.id));
-  await db.transaction(async () => {
+  await db.transaction(async (db) => {
     for (const it of bundle.content_items) {
       const pub = publishedIds.has(it.id) ? 1 : 0;
       await db.run(

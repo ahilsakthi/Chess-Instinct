@@ -9,7 +9,7 @@ import { createDemoServices } from '../../src/ui/demoServices';
 import { positionFromFen } from '../../src/domain/featureExtractor';
 import type { CreateGameOptions, LiveGameView, MoveView } from '../../src/ui/services';
 import { resetUiStores } from '../../src/ui/stores';
-import { liveGame, renderUi } from './helpers';
+import { liveGame, recorder, renderUi } from './helpers';
 
 const keep = vi.hoisted(() => ({ on: vi.fn(async () => undefined), off: vi.fn(async () => undefined) }));
 vi.mock('../../src/platform/keepAwake', () => ({ keepScreenOn: keep.on, allowScreenOff: keep.off }));
@@ -99,6 +99,39 @@ describe('Fatigue Gauntlet: Only-Move sprint right after the game (FR-TOUR-02)',
   it('a non-Fatigue game has no sprint button', async () => {
     renderUi(<LiveGame initial={liveGame({ mode: 'SPARRING', status: 'COMPLETED', result: '1-0', terminationReason: 'CHECKMATE' })} onExit={() => undefined} />);
     expect(screen.queryByRole('button', { name: /sprint/i })).toBeNull();
+  });
+
+  it.each([
+    { status: 'COMPLETED', result: '*', terminationReason: 'ABORT_BEFORE_FIRST_MOVE' },
+    { status: 'COMPLETED', result: '0-1', terminationReason: 'ABORT_BEFORE_FIRST_MOVE' },
+    { status: 'COMPLETED', result: '*', terminationReason: 'ABORTED' },
+    { status: 'ABORTED_SYSTEM', result: '0-1', terminationReason: 'RESIGNATION' },
+  ] as const)('keeps the sprint unavailable after an unscored or aborted Fatigue game ($status $result $terminationReason)', async (end) => {
+    renderUi(<LiveGame initial={liveGame({ mode: 'FATIGUE', ...end })} onExit={() => undefined} />);
+    await act(async () => {});
+    expect(screen.queryByText('Part 2:')).toBeNull();
+    expect(screen.queryByRole('button', { name: /start the sprint/i })).toBeNull();
+  });
+
+  it('labels all Fatigue tries as attempts while comparing only the first try on the same board per half', async () => {
+    vi.useFakeTimers();
+    try {
+      const services = createDemoServices(), board = recorder();
+      const submit = vi.spyOn(services.training.middlegame, 'submit');
+      renderUi(<OnlyMoveSprint durationMs={10_000} onDone={() => undefined} />, { services, adapter: board.factory });
+      await act(async () => {});
+      const play = (to: 'h7' | 'h8') => act(async () => board.last().movable!.events!.after!('h2', to, {} as never));
+      await play('h7');
+      fireEvent.click(screen.getByRole('button', { name: 'Next position' }));
+      await play('h8');
+      fireEvent.click(screen.getByRole('button', { name: 'Next position' }));
+      act(() => vi.advanceTimersByTime(5000));
+      await play('h8');
+      act(() => vi.advanceTimersByTime(5000));
+      expect(submit.mock.calls.map(([id]) => id)).toEqual(['x4', 'x4', 'x4']);
+      expect(screen.getByRole('status').textContent).toMatch(/2 of 3 attempts/);
+      expect(screen.getByText('Same boards · First half 0/1 · Second half 1/1')).toBeTruthy();
+    } finally { vi.useRealTimers(); }
   });
 
   it('sprint ends when the time is up and reports solved / attempted', async () => {

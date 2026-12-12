@@ -159,8 +159,10 @@ export interface BotBridgeDeps {
 
 export interface ChallengeOptions {
   initialSec: number; incrementSec: number; color?: 'white' | 'black' | 'random';
-  /** Awaited right before the challenge request is sent (after the bot was verified): the caller persists its lock row here. */
+  /** After bot verification and before enqueue. The caller persists its intent here. */
   beforeSend?: () => Promise<void>;
+  /** Final policy check at the actual request boundary, after queue delays. */
+  beforeDispatch?: () => void;
 }
 
 export class BotBridge {
@@ -232,7 +234,7 @@ export class BotBridge {
         rated: false, 'clock.limit': opts.initialSec, 'clock.increment': opts.incrementSec,
         color: opts.color ?? 'random', variant: 'standard',
       }),
-    }, { priority: 'INTERACTIVE' });
+    }, { priority: 'INTERACTIVE', beforeDispatch: opts.beforeDispatch });
     if (res.status !== 200 && res.status !== 201) throw new LichessHttpError(res.status, safePath(url));
     const json = JSON.parse(res.body) as { id?: string; challenge?: { id: string } };
     const challengeId = json.challenge?.id ?? json.id;

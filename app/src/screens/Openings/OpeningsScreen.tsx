@@ -7,17 +7,31 @@ import { useServices } from '../../ui/ServicesContext';
 import { useStartGame } from '../../ui/useStartGame';
 import { useNav } from '../../ui/stores';
 import { FINISH_RULES, useOnceWhen, useStepCompletion } from '../../ui/useStepCompletion';
-import type { ArsenalSummary, Coverage, Dossier, NoveltyJobStatus, SrsCard, StudySyncView } from '../../ui/services';
+import type { ArsenalSummary, Coverage, Dossier, NoveltyJobStatus, SrsCard, StudySyncView,ScoutingDrill } from '../../ui/services';
 import { DrillBoard } from '../../components/board/DrillBoard';
 import { Card, EmptyState, ErrorNote, Loading, OfflineBanner, Screen, Tabs } from '../../components/common/ui';
+import { BeginnerOpenings } from './BeginnerOpenings';
+import { pickFile } from '../../platform/backupShare';
+import { ScoutingPractice } from './ScoutingPractice';
+import { FirstExposure } from './FirstExposure';
+import { OpeningLineList } from './OpeningLineList';
+import { RepertoireEditor } from './RepertoireEditor';
+import { SaveShockLine } from './SaveShockLine';
 
 type Tab = 'arsenals' | 'srs' | 'debrief' | 'novelty' | 'scouting';
 /** One opening set the player tapped, so the drill can be scoped to it. */
-interface DrillTarget { id: string; name: string; lineCount: number }
+interface DrillTarget { id: string; name: string; lineCount: number; lineIds?: string[] }
 const ARSENAL_NAME = { CLASSICAL_PRIMARY: 'Main (Classical)', SHARP_MUST_WIN: 'Aggressive (must-win)', BULLETPROOF_SOLID: 'Safe (solid)', SURPRISE_SIDELINE: 'Surprise' } as const;
 const COVERAGE_NAME: Record<Coverage, string> = { WHITE_ALL: 'all first moves', BLACK_VS_E4: 'vs 1.e4', BLACK_VS_D4_C4_NF3: 'vs 1.d4 / 1.c4 / 1.Nf3' };
 
 export function OpeningsScreen() {
+  const s = useServices();
+  const [more, setMore] = useState(false);
+  const target = useNav((n) => n.params.tab);
+  return s.practice && !more && !target ? <BeginnerOpenings onMore={() => setMore(true)} /> : <LegacyOpeningsScreen />;
+}
+
+function LegacyOpeningsScreen() {
   const initial = useNav((n) => n.params.tab) as Tab | undefined;
   const [tab, setTab] = useState<Tab>(initial ?? 'arsenals');
   const [drill, setDrill] = useState<DrillTarget | null>(null);
@@ -27,8 +41,8 @@ export function OpeningsScreen() {
         { id: 'arsenals', label: 'My openings' }, { id: 'srs', label: 'Practice' }, { id: 'debrief', label: 'After games' },
         { id: 'novelty', label: 'New ideas' }, { id: 'scouting', label: 'Opponent prep' },
       ]} />
-      {tab === 'arsenals' && <Arsenals onDrill={(a) => { setDrill({ id: a.id, name: a.name, lineCount: a.lineCount }); setTab('srs'); }} />}
-      {tab === 'srs' && <SrsSessionView drill={drill} onClear={() => setDrill(null)} />}
+      {tab === 'arsenals' && <Arsenals onDrill={(a,lineIds) => { setDrill({ id: a.id, name: a.name, lineCount: lineIds?.length ?? a.lineCount,...(lineIds ? { lineIds } : {}) }); setTab('srs'); }} />}
+      {tab === 'srs' && <SrsSessionView key={`${drill?.id ?? 'all'}:${drill?.lineIds?.join(',') ?? ''}`} drill={drill} onClear={() => setDrill(null)} />}
       {tab === 'debrief' && <Debrief />}
       {tab === 'novelty' && <NoveltyLab />}
       {tab === 'scouting' && <Scouting />}
@@ -52,9 +66,9 @@ function AddLines({ arsenals, onAdded }: { arsenals: ArsenalSummary[]; onAdded()
   return (
     <Card title="Add lines">
       {arsenals.length === 0 ? (
-        <p className="muted small">Your opening sets are still loading. Close the app and open it again to get the starter sets.</p>
+        <p className="muted small">Opening sets are loading. Reopen the app if they stay empty.</p>
       ) : (
-      <p className="muted small">Paste the moves of a game as PGN (the standard text for chess moves). They are added to the set you pick here, and you practise them in the Practice tab.</p>
+      <p className="muted small">Paste PGN (chess moves as text) into a set, then open Practice.</p>
       )}
       <label className="field">Add to
         <select value={target} onChange={(e) => setId(e.target.value)}>
@@ -69,10 +83,12 @@ function AddLines({ arsenals, onAdded }: { arsenals: ArsenalSummary[]; onAdded()
   );
 }
 
-function Arsenals({ onDrill }: { onDrill(a: ArsenalSummary): void }) {
+function Arsenals({ onDrill }: { onDrill(a: ArsenalSummary,lineIds?: string[]): void }) {
   const s = useServices();
   const [rev, setRev] = useState(0);
+  const [editor,setEditor] = useState<ArsenalSummary | null>(null);
   const list = useAsync(() => s.training.repertoire.list(), [rev]);
+  if (editor) return <RepertoireEditor arsenal={list.data?.find((a) => a.id === editor.id) ?? editor} onBack={() => setEditor(null)} onChanged={() => setRev((n) => n + 1)} />;
   if (list.loading) return <Loading />;
   const by = (c: Color) => (list.data ?? []).filter((a) => a.color === c);
   const group = (c: Color) => {
@@ -81,8 +97,10 @@ function Arsenals({ onDrill }: { onDrill(a: ArsenalSummary): void }) {
       const items = by(c).filter((a) => a.arsenalType === t);
       return (
         <Card key={`${c}-${t}`} title={ARSENAL_NAME[t]}>
-          {items.length === 0 && <p className="muted small">No lines in this set yet. Add some in the box at the bottom of this page.</p>}
-          {items.map((a) => <ArsenalRow key={a.id} a={a} onOpen={onDrill} />)}
+          {items.length === 0 && <p className="muted small">No lines yet. Add moves below.</p>}
+          {items.map((a) => <div key={a.id}><ArsenalRow a={a} onOpen={(a) => onDrill(a)} /><OpeningLineList arsenal={a} onPractice={(id) => onDrill(a,[id])} />
+            {s.training.repertoire.tree && s.training.repertoire.addMove && s.training.repertoire.saveNote && <button type="button" className="btn btn-small" aria-label={`Edit ${a.name}`} onClick={() => setEditor(a)}>Edit opening</button>}
+          </div>)}
         </Card>
       );
     });
@@ -90,7 +108,6 @@ function Arsenals({ onDrill }: { onDrill(a: ArsenalSummary): void }) {
   return (
     <>
       <ErrorNote error={list.error} />
-      <p className="muted small">Your opening sets. A set is a group of opening lines (the moves you have chosen to play). Each set opens its own practice session.</p>
       <h2 className="section-title">White</h2>{group('WHITE')}
       <h2 className="section-title">Black</h2>{group('BLACK')}
       <AddLines arsenals={list.data ?? []} onAdded={() => setRev((n) => n + 1)} />
@@ -117,7 +134,7 @@ function StudySync({ arsenals }: { arsenals: ArsenalSummary[] }) {
   const study = studyId.trim().replace(/^https?:\/\/lichess\.org\/study\//, '').split(/[/?#]/)[0] ?? '';
   return (
     <Card title="Copy to a Lichess study">
-      <p className="small muted">A study is a set of moves you keep on Lichess. This copies lines between the two.</p>
+      <p className="small muted">Copy lines between your opening set and a Lichess study.</p>
       <OfflineBanner online={online} feature="Study sync" />
       {arsenals.length === 0 ? <p className="muted small">No openings to sync yet.</p> : (
         <>
@@ -166,11 +183,12 @@ function ModelGameLinks({ nodeId }: { nodeId: string }) {
   const s = useServices();
   const go = useNav((n) => n.go);
   const games = useAsync(() => s.training.openings.modelGames(nodeId), [nodeId]);
+  if(games.loading)return <p className="small muted">Loading model games…</p>;
+  if(games.error)return <><ErrorNote error={games.error}/><button type="button" className="btn btn-small" onClick={games.reload}>Retry model games</button></>;
   if (!games.data || games.data.length === 0) return null;
   return (
     <p className="small" aria-label="Model games for this line">
-      Model game{games.data.length === 1 ? '' : 's'}: {games.data.map((g) => `${g.gameTitle ?? g.title}${g.moveNumber ? ` (from move ${g.moveNumber})` : ''}`).join('; ')}.{' '}
-      <button type="button" className="btn btn-small" onClick={() => go('middlegame')}>Open GM Solitaire</button>
+      Model game{games.data.length === 1 ? '' : 's'}: {games.data.map((g)=><button key={`${g.exerciseId}:${g.moveNumber??0}`} type="button" className="btn btn-small" aria-label={`Open model game ${g.gameTitle??g.title}`} onClick={()=>go('middlegame',{tab:'solitaire',exerciseId:g.exerciseId})}>{g.gameTitle??g.title}{g.moveNumber?` · move ${g.moveNumber}`:''}</button>)}
     </p>
   );
 }
@@ -190,13 +208,15 @@ function ArsenalRow({ a, onOpen }: { a: ArsenalSummary; onOpen(a: ArsenalSummary
 
 function SrsSessionView({ drill, onClear }: { drill: DrillTarget | null; onClear(): void }) {
   const s = useServices();
-  const sess = useAsync(() => s.training.srs.buildSession(drill ? { repertoireId: drill.id } : {}), [drill?.id]);
+  const sess = useAsync(() => s.training.srs.buildSession(drill ? { repertoireId: drill.id,...(drill.lineIds ? { lineIds: drill.lineIds } : {}) } : {}), [drill?.id,drill?.lineIds?.join(',')]);
   const [queue, setQueue] = useState<SrsCard[] | null>(null);
-  const [briefed, setBriefed] = useState<Set<string>>(new Set());
+  const [learned,setLearned] = useState(0);
   const [bridge, setBridge] = useState<{ fen: string; color: Color } | null>(null);
+  const [attemptedBridge,setAttemptedBridge]=useState<string|null>(null);
   const [requeue, setRequeue] = useState(false);
   const [seq, setSeq] = useState(0);
-  const { start } = useStartGame();
+  const { start,error:startError,busy:starting } = useStartGame();
+  const reloadSession=()=>{setQueue(null);setBridge(null);setAttemptedBridge(null);sess.reload();};
   // Plan step (PM-08): the Practice session counts when it reaches "Session complete" after at least one line was drilled.
   const finish = useStepCompletion();
   const drilled = useRef(0);
@@ -206,32 +226,27 @@ function SrsSessionView({ drill, onClear }: { drill: DrillTarget | null; onClear
   const q = queue ?? sess.data.cards;
   const card = q[0];
   if (!card) {
-    const finished = drilled.current > 0;
+    const finished = drilled.current > 0 || learned > 0;
     return (
       <Card title={!drill || finished ? 'Session complete' : `Nothing due in ${drill.name}`} tone="ok">
-        <p>{!drill || finished
+        <p>{learned > 0 && drilled.current === 0 ? `${learned} new ${learned === 1 ? 'move learned. It' : 'moves learned. They'} will come back for recall.` : !drill || finished
           ? 'All due lines reviewed.'
           : `${drill.name} has ${drill.lineCount} line${drill.lineCount === 1 ? '' : 's'}, and none of them are due today. They come back when they are due.`}</p>
-        {bridge && <button type="button" className="btn" onClick={() => void start({ mode: 'BRIDGE', engineProfile: 'LADDER_CLUB_PLUS', playerColor: bridge.color, timeControl: { initialSec: 900, incrementSec: 10, preset: '15+10' }, startingFen: bridge.fen })}>Play on from the end of the line (Bridge)</button>}
-        {drill && <button type="button" className="btn" onClick={onClear}>Practise all my sets instead</button>}
-        <button type="button" className="btn" onClick={() => { setQueue(null); sess.reload(); }}>{!drill || finished ? 'New session' : 'Check again'}</button>
+        {bridge && <><button type="button" className="btn" disabled={starting} onClick={() => {
+          if(starting)return;setAttemptedBridge(bridge.fen);void start({ mode: 'BRIDGE', engineProfile: 'LADDER_CLUB_PLUS', playerColor: bridge.color, timeControl: { initialSec: 900, incrementSec: 10, preset: '15+10' }, startingFen: bridge.fen });
+        }}>Play on from the end of the line (Bridge)</button><ErrorNote error={attemptedBridge===bridge.fen?startError:null} /></>}
+        {drill && <button type="button" className="btn" disabled={starting} onClick={onClear}>Practise all my sets instead</button>}
+        <button type="button" className="btn" disabled={starting} onClick={reloadSession}>{!drill || finished ? 'New session' : 'Check again'}</button>
       </Card>
     );
   }
-  if (card.briefing && card.firstTime && !briefed.has(card.nodeId)) {
-    return (
-      <Card title="Before you drill this line">
-        <p>{card.briefing}</p>
-        {card.traps && card.traps.length > 0 && (
-          <div className="banner banner-warn" role="note" aria-label="Trap alert">
-            <strong>Trap alert:</strong>
-            <ul className="plain">{card.traps.map((t) => <li key={t}>{t}</li>)}</ul>
-          </div>
-        )}
-        <button type="button" className="btn btn-primary" onClick={() => setBriefed(new Set([...briefed, card.nodeId]))}>Got it, start the drill</button>
-      </Card>
-    );
-  }
+  if (card.firstTime) return <FirstExposure key={card.nodeId} card={card} onRetry={reloadSession} onLearn={async () => {
+    if (!card.expectedUci) throw new Error('The opening move could not load.');
+    const result = await s.training.srs.review(card.nodeId,card.expectedUci);
+    if (!result.correct) throw new Error(result.explanation ?? 'The new move could not be saved. Reload the lesson.');
+    if(result.offerBridgeFen)setBridge({fen:result.offerBridgeFen,color:card.playerColor});
+    setLearned((n) => n + 1); setQueue(q.slice(1)); setSeq((n) => n + 1);
+  }} />;
   return (
     <DrillBoard key={`${card.nodeId}-${seq}`} fen={card.fen} playerColor={card.playerColor}
       header={<>
@@ -248,9 +263,11 @@ function SrsSessionView({ drill, onClear }: { drill: DrillTarget | null; onClear
       onAnswer={async (uci) => {
         const r = await s.training.srs.review(card.nodeId, uci);
         drilled.current += 1;
-        if (r.offerBridgeFen) setBridge({ fen: r.offerBridgeFen, color: card.playerColor });
+        if (r.correct && r.offerBridgeFen) setBridge({ fen: r.offerBridgeFen, color: card.playerColor });
         setRequeue(r.requeued);
-        return { correct: r.correct, text: r.explanation ?? `Repertoire move: ${r.expectedSan}` };
+        return { correct: r.correct, text: <>{r.explanation ?? `Repertoire move: ${r.expectedSan}`}
+          {r.shockDrillId && s.training.srs.saveShockToRepertoire && <SaveShockLine shockDrillId={r.shockDrillId} onSave={(id)=>s.training.srs.saveShockToRepertoire!(id)} />}
+        </> };
       }}
       onNext={() => { setQueue(requeue ? [...q.slice(1), { ...card, firstTime: false }] : q.slice(1)); setRequeue(false); setSeq(seq + 1); }} />
   );
@@ -264,13 +281,19 @@ function Debrief() {
   return (
     <>
       <Card title="Opening debriefs">
+        {d.loading && <Loading />}
+        <ErrorNote error={d.error} />
+        {d.error && <button type="button" className="btn" onClick={d.reload}>Retry debriefs</button>}
         <p className="small muted">Book means the moves in your opening set.</p>
-        {d.data?.length === 0 && <EmptyState title="No games to go over yet"><p>Finish a game and it lands here, ready to go over.</p></EmptyState>}
+        {d.data?.length === 0 && <EmptyState title="No games to go over yet"><p>Finish a game to review it here.</p></EmptyState>}
         <ul className="list">
           {d.data?.map((x) => (
             <li key={x.gameId} className="list-static">
               {x.lineTest && <span className="chip-static">Line test</span>}{' '}
-              {x.exitPly === null ? (x.lineTest?.completedLine ? 'Played the whole line correctly.' : 'Stayed in book.') : <>Left the book at move {Math.ceil(x.exitPly / 2)}: {x.deviatedBy === 'PLAYER' ? 'you' : 'opponent'} played <strong>{x.playedSan}</strong>{x.bookSan && <> (book: <strong>{x.bookSan}</strong>)</>}. <span className="small">{x.idea}</span></>}
+              {x.lineTest?.completedLine ? 'Played the whole line correctly.' : x.deviatedBy === 'NONE' ? 'No player or opponent departure was recorded here.'
+                : x.exitPly !== null ? <>Left the book at move {Math.ceil(x.exitPly / 2)}: {x.deviatedBy === 'PLAYER' ? 'you' : 'opponent'} played <strong>{x.playedSan}</strong>.</> : 'No opening departure is recorded for this game.'}
+              {x.bookSan && <p className="small">{x.lineTest ? 'Move in the selected line:' : 'Current preparation:'} <strong>{x.bookSan}</strong>.</p>}
+              {x.idea && <p className="small">{x.lineTest ? 'Selected-line idea:' : 'Current preparation idea:'} {x.idea}</p>}
             </li>
           ))}
         </ul>
@@ -318,7 +341,7 @@ function NoveltyLab() {
       </form>
       {running && <p className="small muted" role="status">Looked at {job.lookups} positions · {job.found} line{job.found === 1 ? '' : 's'} found so far.</p>}
       {job.state === 'CANCELLED' && <p className="small muted" role="status">Cancelled. Lines found so far are shown below.</p>}
-      {job.state === 'DONE' && !job.complete && <p className="small muted" role="status">Stopped at the lookup limit: the lines below come from the most promising part of this opening.</p>}
+      {job.state === 'DONE' && !job.complete && <p className="small muted" role="status">Lookup limit reached. Showing the most promising lines checked.</p>}
       <ErrorNote error={error ?? (job.state === 'FAILED' ? job.message : null)} />
       {res && !running && (res.length === 0 ? <p className="muted">No lines passed the filters.</p> : (
         <ul className="list">{res.map((l, i) => <li key={i} className="list-static"><code>{l.sanLine.join(' ')}</code> <span className="small">eval {(l.evalCp / 100).toFixed(2)} · scores {l.scorePct}% · {l.games} games</span></li>)}</ul>
@@ -335,18 +358,31 @@ function Scouting() {
   const [pgn, setPgn] = useState('');
   const [dossier, setDossier] = useState<Dossier | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [fileName,setFileName] = useState<string | null>(null);
+  const [busy,setBusy] = useState(false);
+  const [drills,setDrills] = useState<ScoutingDrill[] | null>(null);
+  if (drills) return <ScoutingPractice drills={drills} onBack={() => setDrills(null)} />;
   return (
     <Card title="Opponent prep">
-      <p className="small">A Lichess username (needs internet) or pasted games as PGN.</p>
+      <p className="small">Use an opponent's Lichess username, or choose their game file.</p>
       <form onSubmit={async (e) => {
-        e.preventDefault(); setError(null);
-        try { setDossier(await s.training.scouting.buildDossier({ opponentName: name || user || 'Opponent', lichessUsername: user || undefined, pgnText: pgn || undefined })); } catch (err) { setError(errorText(err)); }
+        e.preventDefault(); setError(null); setDossier(null); setBusy(true);
+        try { setDossier(await s.training.scouting.buildDossier({ opponentName: name || user || 'Opponent', lichessUsername: user || undefined, pgnText: pgn || undefined })); } catch (err) { setError(errorText(err)); } finally { setBusy(false); }
       }}>
         <label className="field">Opponent name<input value={name} onChange={(e) => setName(e.target.value)} /></label>
         <label className="field">Lichess username (online)<input value={user} onChange={(e) => setUser(e.target.value)} disabled={!online} /></label>
         {!online && <OfflineBanner online={online} feature="Username lookup" />}
-        <label className="field">…or paste their games (PGN)<textarea rows={3} value={pgn} onChange={(e) => setPgn(e.target.value)} /></label>
-        <button type="submit" className="btn btn-primary" disabled={!user && !pgn}>Build prep</button>
+        <label className="field">…or paste their games (PGN)<textarea rows={3} value={pgn} onChange={(e) => { setPgn(e.target.value); setFileName(null); }} /></label>
+        <button type="button" className="btn" disabled={busy} onClick={() => {
+          setBusy(true); setError(null);
+          void pickFile(['application/x-chess-pgn','text/plain','.pgn']).then((file) => {
+            if (!file) return;
+            setPgn(new TextDecoder().decode(file.bytes)); setFileName(file.name ?? 'Selected PGN file'); setUser(''); setDossier(null);
+          }).catch((e: unknown) => setError(errorText(e))).finally(() => setBusy(false));
+        }}>Choose opponent PGN file</button>
+        {fileName && <p className="small" role="status">{fileName}</p>}
+        <p className="small muted">Use the opponent's exact name from the file.</p>
+        <button type="submit" className="btn btn-primary" disabled={busy || !user.trim() && (!pgn.trim() || !name.trim())}>{busy ? 'Preparing…' : 'Build prep'}</button>
       </form>
       <ErrorNote error={error} />
       {dossier && (
@@ -354,6 +390,13 @@ function Scouting() {
           <h3>{dossier.opponentName}</h3>
           <ul>{dossier.summary.map((l) => <li key={l}>{l}</li>)}</ul>
           <p className="small">{dossier.drillCount} drills · about {dossier.minutes} minutes</p>
+          {s.training.scouting.startDrills && <button type="button" className="btn btn-primary" disabled={busy} onClick={() => {
+            setBusy(true); setError(null);
+            void s.training.scouting.startDrills!(dossier.id).then((items) => {
+              if (!items.length) throw new Error('No replayable drills were found. Build the prep again.');
+              setDrills(items);
+            }).catch((e: unknown) => setError(errorText(e))).finally(() => setBusy(false));
+          }}>{busy ? 'Starting…' : 'Start prep drills'}</button>}
         </div>
       )}
     </Card>

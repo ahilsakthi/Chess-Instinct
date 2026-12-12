@@ -1,4 +1,7 @@
 node_modules/
+/Claude files/
+/output/
+tmp/
 dist/
 android/app/build/
 android/.gradle/

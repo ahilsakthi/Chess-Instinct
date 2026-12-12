@@ -8,9 +8,10 @@ import { Icon } from '../../components/common/icons';
 import { plainTheme } from '../../domain/themeNames';
 
 export const TRAIN_ITEMS: { route: RouteName; title: string; note: string }[] = [
-  { route: 'openings', title: 'Openings', note: 'Learn and review your lines' },
+  { route: 'learn', title: 'Learn', note: 'Short lessons' },
+  { route: 'openings', title: 'Openings', note: 'Practise your lines' },
   { route: 'middlegame', title: 'Middlegames', note: 'Plans and calculation' },
-  { route: 'tactics', title: 'Puzzles', note: 'Tactics and your own mistakes' },
+  { route: 'tactics', title: 'Puzzles', note: 'Tactics and mistakes' },
   { route: 'endgames', title: 'Endgames', note: 'Win it or hold it' },
   { route: 'modes', title: 'Special games', note: 'Games with a twist' },
 ];
@@ -37,27 +38,27 @@ export function TrainScreen() {
   const alerts = d.data?.alerts ?? null;
 
   const openingsNote = dueLines === null
-    ? 'Your opening sets could not load. Try again from Every area below.'
+    ? 'Your opening sets could not load. Try the practice list below.'
     : dueLines === 0
-      ? 'Nothing is due today. Your sets are under Every area below.'
+      ? 'Nothing due today.'
       : `${count(dueLines, 'line', 'lines')} due today${firstSet ? `, most of them in ${firstSet.name}` : ''}.`;
   const afterNote = due === null
-    ? 'Your game mistakes could not load. Try again from Every area below.'
+    ? 'Your game mistakes could not load. Try the practice list below.'
     : due.length === 0
-      ? 'No mistake from your games is due. Play a game and this fills in.'
+      ? 'No mistakes due.'
       : `${count(due.length, 'mistake', 'mistakes')} from your games ${due.length === 1 ? 'is' : 'are'} due${topTheme ? `. The one that keeps coming back: ${topTheme}` : ''}.`;
   const ideasNote = alerts === null
-    ? 'Trap alerts could not load. Try again from Every area below.'
+    ? 'Trap alerts could not load. Try the practice list below.'
     : alerts.length === 0
-      ? 'No trap or new line found in the openings you play yet.'
+      ? 'No new lines yet.'
       : `${count(alerts.length, 'trap or new line', 'traps and new lines')} found in the openings you play.`;
 
   // A card is only a button when there is something behind it: nothing due means no drill to start, so it reads as a
   // plain note instead of a tap that leads nowhere.
-  const card = (title: string, note: string, goTo: RouteName | null, loading: boolean) => (
+  const card = (title: string, note: string, goTo: RouteName | null, loading: boolean, tab: string) => (
     <li>
       {goTo ? (
-        <button type="button" className="big-card" onClick={() => go(goTo)}>
+        <button type="button" className="big-card" onClick={() => go(goTo,{ tab })}>
           <span className="big-card-text"><strong>{title}</strong><span className="muted small">{note}</span></span>
           <Icon name="chevron" />
         </button>
@@ -70,16 +71,19 @@ export function TrainScreen() {
   );
 
   return (
-    <Screen title="Train" subtitle="What to work on now, then the areas that are always open.">
+    <Screen title="Train">
+      <details className="options" open={!!(dueLines || due?.length || alerts?.length) || !!d.error}>
+      <summary>Reviews due{dueLines || due?.length || alerts?.length ? ` · ${(dueLines ?? 0) + (due?.length ?? 0) + (alerts?.length ?? 0)}` : ''}</summary>
       <ul className="card-grid">
-        {card('My openings', openingsNote, dueLines && dueLines > 0 ? 'openings' : null, !!d.loading && !d.data)}
-        {card('After games', afterNote, due && due.length > 0 ? 'tactics' : null, !!d.loading && !d.data)}
-        {card('New ideas', ideasNote, alerts && alerts.length > 0 ? 'openings' : null, !!d.loading && !d.data)}
+        {card('My openings', openingsNote, dueLines && dueLines > 0 ? 'openings' : null, !!d.loading && !d.data,'srs')}
+        {card('After games', afterNote, due && due.length > 0 ? 'tactics' : null, !!d.loading && !d.data,'journal')}
+        {card('New ideas', ideasNote, alerts && alerts.length > 0 ? 'openings' : null, !!d.loading && !d.data,'arsenals')}
       </ul>
       {due && due.length === 0 && (
-        <p className="small muted">Your finished games are on Progress, under Game history.</p>
+        <button type="button" className="btn btn-small" onClick={() => go('review')}>Game history</button>
       )}
-      <h2 className="section-title">Every area</h2>
+      </details>
+      <h2 className="section-title">Practice</h2>
       <ul className="card-grid">
         {TRAIN_ITEMS.map((i) => (
           <li key={i.route}>

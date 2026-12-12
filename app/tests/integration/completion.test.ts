@@ -13,6 +13,8 @@ import { FakeTime, MemorySecretStore, seqIds } from '../data/helpers';
 import { MockHttp, deferred, flush, json } from '../lichess/helpers';
 import { insertPuzzle } from '../training/helpers';
 import { playUci } from '../../src/domain/drawRules';
+import { importPgn } from '../../src/lichess/gamesSync';
+import { exportGamePgn } from '../../src/lichess/pgnExport';
 
 const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 
@@ -60,8 +62,85 @@ describe('completion features (real services)', () => {
   beforeAll(async () => { eng = await createNodeEngine(); }, 60000);
   afterAll(async () => { await eng.quit(); });
 
+  it('offers a Bridge only from the exact end of a practised repertoire line', async () => {
+    const { db, H, s } = await make(eng);
+    try {
+      const arsenal = await H.core.training.repertoire.create({ name: 'One line', color: 'WHITE', coverage: 'WHITE_ALL', arsenalType: 'CLASSICAL_PRIMARY' });
+      await s.training.repertoire.importPgn(arsenal, '1. e4 e5 2. Nf3 Nc6 *');
+      const first = (await s.training.srs.buildSession({ repertoireId: arsenal })).cards[0]!;
+      const firstAnswer = await s.training.srs.review(first.nodeId, 'e2e4');
+      expect(firstAnswer).toMatchObject({ correct: true });
+      expect(firstAnswer).not.toHaveProperty('offerBridgeFen');
+      const last = (await s.training.srs.buildSession({ repertoireId: arsenal })).cards[0]!;
+      const end = ['e2e4', 'e7e5', 'g1f3', 'b8c6'].reduce((fen, move) => playUci(fen, move), START_FEN);
+      expect(await s.training.srs.review(last.nodeId, 'g1f3')).toMatchObject({ correct: true, offerBridgeFen: end });
+      const game = await s.gameService.createGame({ mode: 'BRIDGE', engineProfile: 'LADDER_CLUB_PLUS', playerColor: 'WHITE',
+        startingFen: end, timeControl: { initialSec: 900, incrementSec: 10 } });
+      expect(game.startingFen).toBe(end);
+    } finally { H.dispose(); await db.close(); }
+  });
+
+  it('saves one checked surprise branch and handles retries without creating a duplicate', async () => {
+    const { db, H, s } = await make(eng);
+    try {
+      const arsenal = await H.core.training.repertoire.create({ name: 'One line', color: 'WHITE', coverage: 'WHITE_ALL', arsenalType: 'CLASSICAL_PRIMARY' });
+      await s.training.repertoire.importPgn(arsenal, '1. e4 e5 2. Nf3 Nc6 *');
+      const anchor = await db.get<{ id: string }>('SELECT id FROM repertoire_nodes WHERE repertoire_id = ? AND uci = ?', [arsenal, 'g1f3']);
+      await db.run(`INSERT INTO shock_drills (id, repertoire_node_id, injected_uci, source, explorer_popularity_pct, player_reply_uci)
+        VALUES (?, ?, ?, 'CACHED_EXPLORER', 8, ?)`, ['surprise', anchor!.id, 'e7e6', 'd2d4']);
+      const save = s.training.srs.saveShockToRepertoire!;
+      await expect(save('surprise')).rejects.toThrow(/checked reply/);
+      await db.run('UPDATE shock_drills SET win_prob_drop = 3 WHERE id = ?', ['surprise']);
+      await save('surprise');
+      const version = await db.get('SELECT version FROM repertoires WHERE id = ?', [arsenal]);
+      await save('surprise');
+      expect(await db.get('SELECT version FROM repertoires WHERE id = ?', [arsenal])).toEqual(version);
+      const branch = await db.all(`SELECT child.uci FROM repertoire_nodes child JOIN repertoire_nodes parent ON child.parent_id = parent.id
+        WHERE parent.repertoire_id = ? AND parent.uci = ?`, [arsenal, 'e7e6']);
+      expect(branch).toEqual([{ uci: 'd2d4' }]);
+    } finally { H.dispose(); await db.close(); }
+  });
+
+  it('retains a private reflection on the chosen finished move and links it to the mistake journal', async () => {
+    const { db, H, s } = await make(eng);
+    try {
+      const pgn = '[White "Me"]\n[Black "Other"]\n[Result "1/2-1/2"]\n\n1. e4 e5 1/2-1/2';
+      const [id] = (await importPgn(db, pgn, { playerName: 'Me' })).gameIds;
+      const before = await s.gameService.getReview(id!);
+      expect(before.mistakesReady).toBe(false);
+      const [mine, other] = before.moves;
+      const save = s.gameService.saveReflection!;
+      await expect(save(id!, other!.id, 'Wrong side')).rejects.toThrow(/your move/i);
+      await expect(save('different-game', mine!.id, 'Wrong game')).rejects.toThrow(/your move/i);
+      await expect(save(id!, mine!.id, 'x'.repeat(501))).rejects.toThrow(/500/i);
+      expect(await save(id!, mine!.id, '  I wanted to open the centre.  ')).toBe('I wanted to open the centre.');
+      const journalId = await H.core.training.journal.createFromMove({ sourceGameMoveId: mine!.id, fen: mine!.fenBefore,
+        playerColor: 'WHITE', tier: 'BLUNDER', winProbDrop: 35, bestLineUci: ['d2d4', 'd7d5', 'c2c4'] });
+      await db.run('UPDATE mistake_journal SET srs_next_review_at = ? WHERE id = ?', ['2020-01-01T00:00:00Z', journalId]);
+      const after = await s.gameService.getReview(id!);
+      expect(after.mistakesReady).toBe(true);
+      expect(after.moves[0]?.reflection).toBe('I wanted to open the centre.');
+      expect((await s.training.journal.due())[0]).toMatchObject({ moves: 2, playedSan: 'e4', reflection: 'I wanted to open the centre.' });
+      expect(await s.training.journal.reply!(journalId!, ['d2d4'])).toEqual({ replyUci: 'd7d5', done: false });
+      expect(await s.training.journal.submit(journalId!, ['d2d4', 'd7d5', 'c2c4'])).toMatchObject({ correct: true,
+        solutionSan: ['d4', 'd5', 'c4'] });
+      expect(await exportGamePgn(db, id!)).not.toContain('I wanted to open the centre.');
+      expect(await save(id!, mine!.id, '   ')).toBeNull();
+      expect((await s.gameService.getReview(id!)).moves[0]?.reflection).toBeUndefined();
+    } finally {
+      H.dispose();
+      await db.close();
+    }
+  });
+
   it('puzzles: replies auto-played, the whole line graded; blind needs the full line; calibration grades lines', async () => {
     const { db, H, s } = await make(eng);
+    expect(await s.settings.get()).toMatchObject({ blindSubmissionThreshold: 2200 });
+    await expect(s.settings.update({ blindSubmissionThreshold: -1 })).rejects.toThrow(/whole puzzle rating/i);
+    expect(await s.settings.update({ blindSubmissionThreshold: 1800 })).toMatchObject({ blindSubmissionThreshold: 1800 });
+    expect(await db.get("SELECT json_extract(settings,'$.blind_submission_threshold') AS threshold FROM player_profile WHERE id=1"))
+      .toEqual({ threshold: 1800 });
+    await s.settings.update({ blindSubmissionThreshold: 2200 });
     await insertPuzzle(db, { id: 'mm1', rating: 1500, fen: PZ_FEN, moves: PZ_MOVES, themes: ['backRankMate'] });
     const p = (await s.training.tactics.nextPuzzle('LADDER'))!;
     expect(p).toMatchObject({ id: 'mm1', moves: 2, playerColor: 'WHITE', blind: false });
@@ -74,6 +153,8 @@ describe('completion features (real services)', () => {
 
     // Blind submission (rating ≥ 2200): no early stop, engine replies off the solution, partial lines refused.
     await insertPuzzle(db, { id: 'bl1', rating: 2300, fen: PZ_FEN, moves: PZ_MOVES });
+    await db.run('UPDATE player_profile SET calibrated_puzzle_rating=2300 WHERE id=1');
+    expect((await s.training.tactics.nextPuzzle('LADDER'))?.id).toBe('bl1');
     const off = await s.training.tactics.reply('bl1', ['d2d7']);
     expect(off.done).toBe(false);
     expect(off.replyUci).toMatch(/^[a-h][1-8][a-h][1-8]/);
@@ -89,6 +170,60 @@ describe('completion features (real services)', () => {
     const rows = await db.all<{ puzzle_id: string; is_correct: number }>("SELECT puzzle_id, is_correct FROM puzzle_attempts WHERE mode = 'CALIBRATION' ORDER BY puzzle_id");
     expect(rows).toEqual([{ puzzle_id: 'cal1', is_correct: 1 }, { puzzle_id: 'cal2', is_correct: 0 }]);
     H.dispose();
+  }, 60000);
+
+  it('keeps a blind Warm-up answer unrated when Ladder serves the same puzzle later', async () => {
+    const { db, H, s } = await make(eng, { online: false });
+    try {
+      await insertPuzzle(db, { id: 'shared-blind', rating: 2300, fen: PZ_FEN, moves: PZ_MOVES });
+      await db.run('UPDATE player_profile SET calibrated_puzzle_rating=2300 WHERE id=1');
+      const warm = (await s.training.tactics.nextPuzzle('WARMUP'))!;
+      const ladder = (await s.training.tactics.nextPuzzle('LADDER'))!;
+      expect(warm.id).toBe(ladder.id);
+      await s.training.tactics.submit(warm.id, ['d2d8', 'c8d8', 'd1d8'], 1000,
+        { attemptId: warm.attemptId!, mode: 'WARMUP' });
+      expect(await db.all('SELECT mode,rating_before,rating_after FROM puzzle_attempts')).toEqual([
+        { mode: 'WARMUP', rating_before: 2300, rating_after: 2300 },
+      ]);
+      expect(warm.attemptId).toBeTruthy();
+      expect(warm.attemptId).not.toBe(ladder.attemptId);
+    } finally { H.dispose(); await db.close(); }
+  }, 60000);
+
+  it('grades at most one of two outstanding blind Ladder tickets for the same puzzle', async () => {
+    const { db, H, s } = await make(eng, { online: false });
+    try {
+      await insertPuzzle(db, { id: 'ladder-race', rating: 2300, fen: PZ_FEN, moves: PZ_MOVES });
+      await db.run('UPDATE player_profile SET calibrated_puzzle_rating=2300 WHERE id=1');
+      const first = (await s.training.tactics.nextPuzzle('LADDER'))!;
+      const second = (await s.training.tactics.nextPuzzle('LADDER'))!;
+      expect(first.id).toBe(second.id);
+      expect(first.attemptId).not.toBe(second.attemptId);
+      const submit = (p: typeof first) => s.training.tactics.submit(p.id, ['d2d8', 'c8d8', 'd1d8'], 1000,
+        { attemptId: p.attemptId!, mode: 'LADDER' });
+      const results = await Promise.allSettled([submit(first), submit(second)]);
+      expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+      expect(results.find((result) => result.status === 'rejected')?.reason).toMatchObject({ message: expect.stringMatching(/already answered/i) });
+      const accepted = await db.get<{ id: string; rating_after: number }>("SELECT id,rating_after FROM puzzle_attempts WHERE mode='LADDER'");
+      expect(accepted).toMatchObject({ rating_after: 2316 });
+      expect(await submit(accepted?.id === first.attemptId ? first : second)).toMatchObject({ correct: true, newRating: 2316 });
+      expect(await db.all("SELECT id FROM puzzle_attempts WHERE mode='LADDER'")).toEqual([{ id: accepted?.id }]);
+      expect(await db.all("SELECT rating FROM rating_history WHERE source='APP_PUZZLE'")).toEqual([{ rating: 2316 }]);
+    } finally { H.dispose(); await db.close(); }
+  }, 60000);
+
+  it('persists only valid future-round cooldown settings in the existing player profile', async () => {
+    const { db, H, s } = await make(eng, { online: false });
+    try {
+      expect(await s.settings.get()).toMatchObject({ woodpeckerCooldownHours: 48 });
+      for (const hours of [47, 73, 60.5]) {
+        await expect(s.settings.update({ woodpeckerCooldownHours: hours })).rejects.toThrow(/48 to 72/);
+      }
+      expect(await s.settings.update({ woodpeckerCooldownHours: 72 })).toMatchObject({ woodpeckerCooldownHours: 72 });
+      await s.settings.update({ touchMoveDefault: true });
+      expect(await s.settings.get()).toMatchObject({ woodpeckerCooldownHours: 72, touchMoveDefault: true });
+      expect(await db.get("SELECT json_extract(settings,'$.woodpecker_cooldown_hours') AS hours FROM player_profile WHERE id=1")).toEqual({ hours: 72 });
+    } finally { H.dispose(); await db.close(); }
   }, 60000);
 
   it('scouting by Lichess username uses the games export via the queue; offline gives a clear message, PGN still works', async () => {

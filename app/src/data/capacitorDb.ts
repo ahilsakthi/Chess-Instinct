@@ -4,6 +4,7 @@
 import type { ISQLiteConnection, ISQLiteDBConnection } from '@capacitor-community/sqlite';
 import type { Db } from '../shared/platform';
 import { splitSqlStatements } from './sqlSplit';
+import { serializeDb } from './serializedDb';
 
 /** The subset of SQLiteConnection this adapter needs (lets tests pass a small fake). */
 export type SqliteConnectionLike = Pick<
@@ -38,7 +39,7 @@ async function defaultReadFile(fileUrl: string): Promise<Uint8Array> {
 /**
  * Opens (or re-uses) a plugin connection, enables foreign keys + WAL, and returns a Db.
  * Statements are sent with the plugin's per-call auto-transaction turned OFF (`transaction=false`)
- * because transactions are managed here (with nesting: inner calls join the outer transaction).
+ * because transactions are managed by serializeDb (only the callback's scoped handle joins a transaction).
  */
 export async function openCapacitorDb(opts: CapacitorDbOptions): Promise<Db> {
   const { sqlite, database } = opts;
@@ -63,11 +64,11 @@ export async function openCapacitorDb(opts: CapacitorDbOptions): Promise<Db> {
   const rtRow = (rt.values ?? [])[0] as Record<string, unknown> | undefined;
   if (!rtRow || Number(rtRow.recursive_triggers) !== 1) throw new Error('capacitorDb: PRAGMA recursive_triggers could not be enabled');
 
-  let depth = 0;
   let closed = false;
   const ensureOpen = () => { if (closed) throw new Error('capacitorDb: connection is closed'); };
 
   const api: Db = {
+    exclusive: (fn) => fn(api), // raw handle is private; serializeDb supplies the actual connection lease
     // One cleaned statement per execute(): the plugin's own script splitter produces empty statements for our migrations
     // ("Execute: not an error (code 0)" on a real phone). See sqlSplit.ts.
     async exec(sql) { ensureOpen(); for (const stmt of splitSqlStatements(sql)) await conn.execute(stmt, false); },
@@ -82,25 +83,20 @@ export async function openCapacitorDb(opts: CapacitorDbOptions): Promise<Db> {
       return (r.values ?? []) as T[];
     },
     async get<T>(sql: string, params: unknown[] = []) { return (await api.all<T>(sql, params))[0]; },
-    async transaction<T>(fn: () => Promise<T>) {
+    async transaction<T>(fn: (tx: Db) => Promise<T>) {
       ensureOpen();
-      if (depth > 0) return fn();
-      depth++;
       await conn.beginTransaction();
       try {
-        const out = await fn();
+        const out = await fn(api);
         await conn.commitTransaction();
         return out;
       } catch (e) {
         try { await conn.rollbackTransaction(); } catch { /* keep the original error */ }
         throw e;
-      } finally {
-        depth--;
       }
     },
     async exportBytes() {
       ensureOpen();
-      if (depth > 0) throw new Error('capacitorDb: exportBytes() cannot run inside a transaction');
       // Fold the WAL into the main file so the file bytes are a complete database.
       await conn.query('PRAGMA wal_checkpoint(TRUNCATE);');
       const { url } = await conn.getUrl();
@@ -114,5 +110,5 @@ export async function openCapacitorDb(opts: CapacitorDbOptions): Promise<Db> {
       await sqlite.closeConnection(database, false);
     },
   };
-  return api;
+  return serializeDb(api);
 }

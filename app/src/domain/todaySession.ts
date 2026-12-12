@@ -2,11 +2,11 @@
 // Order: the next unfinished step of today's plan; when the plan is done (or it is a rest day) fall back to whatever is
 // due (mistakes, opening reviews) and finally to plain puzzles. There is no "measure your level first" gate (D-29): the
 // plan is available from day one on a provisional rating, and the Level check is an optional, quiet offer on the screen.
-import type { RouteName, SessionStepKind } from '../ui/services';
+import type { RouteName, SessionStep, SessionStepKind } from '../ui/services';
 
 export interface TodaySessionInput {
   restDay: boolean;
-  steps: { kind: SessionStepKind; title: string; done: boolean; target: RouteName }[];
+  steps: { kind: SessionStepKind; title: string; done: boolean; target: RouteName; targetTab?:string }[];
   journalDue: number;
   openingsDue: number;
 }
@@ -25,11 +25,20 @@ export interface TodayPick {
 
 export const STEP_TAB: Partial<Record<SessionStepKind, string>> = { WARMUP: 'warmup' };
 
+function stepTab(step: Pick<SessionStep, 'kind' | 'target' | 'targetTab'>): string | undefined {
+  return step.targetTab ?? (step.kind === 'FOCUS' && step.target === 'openings' ? 'srs' : STEP_TAB[step.kind]);
+}
+
+export function planStepParams(step: SessionStep, from: 'today' | 'plan'): Record<string, string> {
+  const tab = stepTab(step);
+  return { from, step: step.kind, ...(tab ? { tab } : {}), ...(step.targetCount ? { targetCount: String(step.targetCount) } : {}) };
+}
+
 export function pickTodaySession(i: TodaySessionInput): TodayPick {
   if (!i.restDay) {
     const next = i.steps.find((s) => !s.done);
     if (next) {
-      const tab = STEP_TAB[next.kind];
+      const tab = stepTab(next);
       return { route: next.target, ...(tab ? { tab } : {}), title: next.title, stepKind: next.kind, phase: 'PLAN' };
     }
   }

@@ -8,10 +8,16 @@
 // Puzzle ladder rating: plain Elo (not Glicko) — K = 32 for the first 30 rated attempts (provisional), then 16.
 // Daily warm-up: hard cap 15 minutes, up to 15 puzzles (up to 5 from the failed set, rest at rating-100).
 import type { Db, IdSource, TimeSource } from '../shared/platform';
+import type { AutomaticEnd } from '../shared/ports';
+import type { WoodpeckerCycleSummary } from '../shared/types';
+import { makeFen } from 'chessops/fen';
 import {
-  HOUR_MS, addMs, audit, currentPuzzleRating, eloUpdate, parseJson, readSettings, type Rng,
+  DEFAULT_SETTINGS, HOUR_MS, addMs, audit, currentPuzzleRating, eloUpdate, localDate, parseJson, readSettings, type Rng,
 } from './calibration';
 import { playUci, positionFromFen } from './srsScheduler';
+import { recordFailedPackPuzzle as recordFailedPuzzle } from './failedReplay';
+import { evaluateDrawState, playUci as playPuzzleUci } from './drawRules';
+export { recordFailedPuzzle };
 
 export class TrainingError extends Error {
   constructor(public readonly code: string, message?: string) { super(message ?? code); this.name = 'TrainingError'; }
@@ -20,6 +26,7 @@ export class TrainingError extends Error {
 // ------------------------------------------------------------------ schedule (pure)
 export const INITIAL_CYCLE_DAYS = 28;
 export const SET_SIZE_MIN = 300;
+const MAX_SET_RATING_BAND = 400;
 export const SET_SIZE_MAX = 800;
 export const DEFAULT_SET_SIZE = 500;
 export const RATING_BAND = 150;
@@ -37,6 +44,7 @@ export function cycleSchedule(initial = INITIAL_CYCLE_DAYS): number[] {
 // ------------------------------------------------------------------ grading (pure)
 export interface PuzzleRow {
   puzzle_id: string; fen: string; moves_uci: string; rating: number; rating_deviation: number; popularity: number; nb_plays: number; themes: string;
+  setup_plies?: 0 | 1;
 }
 
 export interface GradeResult { correct: boolean; complete: boolean; failedAtPly: number | null; solution: string[] }
@@ -46,10 +54,23 @@ export interface GradeResult { correct: boolean; complete: boolean; failedAtPly:
  * full line after the setup move, opponent replies included (interactive UI auto-fills them; blind mode requires the
  * player to supply them). A different final move that also checkmates is accepted (Lichess rule).
  */
-export function gradePuzzleLine(fen: string, movesUci: string[], submitted: string[]): GradeResult {
-  const solution = movesUci.slice(1);
+function preparePuzzle(fen: string, movesUci: string[], setupPlies: 0 | 1) {
+  const solution = movesUci.slice(setupPlies);
   const pos = positionFromFen(fen);
-  if (!movesUci[0] || !playUci(pos, movesUci[0])) return { correct: false, complete: false, failedAtPly: 0, solution };
+  const ready = setupPlies === 0 || !!(movesUci[0] && playUci(pos, movesUci[0]));
+  return { pos, solution, ready: ready && solution.length > 0 };
+}
+
+export function puzzleStart(puzzle: PuzzleRow): { fen: string; solution: string[] } {
+  const setupPlies = puzzle.setup_plies ?? 1;
+  const { pos, solution, ready } = preparePuzzle(puzzle.fen, parseJson<string[]>(puzzle.moves_uci, []), setupPlies);
+  if (!ready) throw new TrainingError('INVALID_PUZZLE', 'This puzzle could not be opened.');
+  return { fen: setupPlies === 0 ? puzzle.fen : makeFen(pos.toSetup()), solution };
+}
+
+export function gradePuzzleLine(fen: string, movesUci: string[], submitted: string[], setupPlies: 0 | 1 = 1): GradeResult {
+  const { pos, solution, ready } = preparePuzzle(fen, movesUci, setupPlies);
+  if (!ready) return { correct: false, complete: false, failedAtPly: 0, solution };
   for (let i = 0; i < solution.length; i++) {
     const sub = submitted[i];
     if (sub === undefined) return { correct: false, complete: false, failedAtPly: i, solution };
@@ -65,10 +86,44 @@ export function gradePuzzleLine(fen: string, movesUci: string[], submitted: stri
 }
 
 export function isBlindPuzzle(rating: number, threshold: number): boolean { return rating >= threshold; }
+export function isBlindSubmissionThreshold(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+export function normalizeBlindSubmissionThreshold(value: unknown): number {
+  return isBlindSubmissionThreshold(value) ? value : DEFAULT_SETTINGS.blind_submission_threshold;
+}
 
-/** Blind submissions (rating >= threshold) must contain the full line; a partial line is rejected, not graded. */
-export function assertBlindComplete(blind: boolean, movesUci: string[], submitted: string[]): void {
-  if (blind && submitted.length < movesUci.length - 1) throw new TrainingError('BLIND_FULL_LINE_REQUIRED', 'Blind submission must include the full line before grading');
+/** The live branch may finish earlier than its authored solution, but no move may follow an automatic chess ending. */
+export function replayPuzzleLine(fen: string, moves: readonly string[]): { fen: string; terminal: AutomaticEnd | null } {
+  const history = [fen];
+  let terminal = evaluateDrawState(history).automatic;
+  try {
+    for (const uci of moves) {
+      if (terminal) throw new Error('Puzzle branch ended');
+      fen = playPuzzleUci(fen, uci);
+      history.push(fen);
+      terminal = evaluateDrawState(history).automatic;
+    }
+  } catch {
+    throw new TrainingError('ILLEGAL_PUZZLE_LINE', 'The submitted line contains an illegal move or continues after the position ended.');
+  }
+  return { fen, terminal };
+}
+
+export function gradePuzzleSubmission(puzzle: PuzzleRow, submitted: string[], blind: boolean): GradeResult {
+  const moves = parseJson<string[]>(puzzle.moves_uci, []);
+  if (!blind) return gradePuzzleLine(puzzle.fen, moves, submitted, puzzle.setup_plies);
+  const { fen, solution } = puzzleStart(puzzle);
+  const { terminal } = replayPuzzleLine(fen, submitted);
+  if (!submitted.length || submitted.length > solution.length || (submitted.length < solution.length && !terminal)) {
+    throw new TrainingError('BLIND_FULL_LINE_REQUIRED', 'Blind submission must include the full line before grading');
+  }
+  const graded = gradePuzzleLine(puzzle.fen, moves, submitted, puzzle.setup_plies);
+  // A proven earlier mate by the solver is valid only when the prior authored moves, including the replies, match.
+  if (terminal === 'CHECKMATE' && submitted.length % 2 === 1 && submitted.slice(0, -1).every((uci, i) => uci === solution[i])) {
+    return { ...graded, correct: true, complete: true, failedAtPly: null };
+  }
+  return terminal ? { ...graded, complete: true } : graded;
 }
 
 // ------------------------------------------------------------------ helpers
@@ -78,15 +133,17 @@ async function getPuzzle(db: Db, puzzleId: string): Promise<PuzzleRow> {
   return p;
 }
 
-export async function recordFailedPuzzle(db: Db, time: TimeSource, puzzleId: string): Promise<void> {
-  await db.run(
-    `INSERT INTO failed_puzzles (puzzle_id, first_failed_at, times_failed) VALUES (?, ?, 1)
-     ON CONFLICT(puzzle_id) DO UPDATE SET times_failed = times_failed + 1`, [puzzleId, time.nowIso()]);
+export async function failedPuzzles(db: Db): Promise<{ puzzle_id: string; first_failed_at: string; times_failed: number; rating: number }[]> {
+  return db.all(`SELECT f.*, p.rating FROM failed_puzzles f JOIN puzzles p ON p.puzzle_id = f.puzzle_id
+    ORDER BY COALESCE((SELECT MAX(a.attempted_at) FROM puzzle_attempts a WHERE a.puzzle_id = f.puzzle_id AND a.mode = 'FAILED_SET'), ''), f.first_failed_at, f.puzzle_id`);
 }
 
-export async function failedPuzzles(db: Db): Promise<{ puzzle_id: string; first_failed_at: string; times_failed: number; rating: number }[]> {
-  return db.all('SELECT f.*, p.rating FROM failed_puzzles f JOIN puzzles p ON p.puzzle_id = f.puzzle_id ORDER BY f.first_failed_at');
-}
+/** The coach's vocabulary is intentionally independent of Lichess's storage tags. */
+export const COACH_PUZZLE_THEMES: Readonly<Record<string, string>> = {
+  HANGING_PIECE: 'hangingPiece', FORK: 'fork', PIN: 'pin', SKEWER: 'skewer', DISCOVERED_ATTACK: 'discoveredAttack',
+  BACK_RANK_WEAKNESS: 'backRankMate', OVERLOADED_DEFENDER: 'overloading', MATE_THREAT: 'mate',
+};
+const NON_MOTIF_TAGS = new Set(['short', 'long', 'veryLong', 'oneMove', 'opening', 'middlegame', 'endgame', 'advantage', 'crushing', 'equality', 'master', 'masterVsMaster', 'superGM']);
 
 async function themeTableUsable(db: Db): Promise<boolean> {
   return !!(await db.get('SELECT 1 FROM puzzle_themes LIMIT 1'));
@@ -112,7 +169,11 @@ async function puzzleIdsWithTheme(db: Db, theme: string, lo: number, hi: number,
 export async function motifWeightsFromMisses(db: Db, opts: { sinceIso?: string; topN?: number } = {}): Promise<Record<string, number>> {
   const since = opts.sinceIso ?? '';
   const counts = new Map<string, number>();
-  const add = (t: string, n: number) => counts.set(t, (counts.get(t) ?? 0) + n);
+  const add = (raw: string, n: number) => {
+    const t = COACH_PUZZLE_THEMES[raw] ?? raw;
+    if (NON_MOTIF_TAGS.has(t) || /^[A-Z_]+$/.test(t)) return;
+    counts.set(t, (counts.get(t) ?? 0) + n);
+  };
   const rows = await db.all<{ theme: string; n: number }>(
     `SELECT j.value AS theme, COUNT(*) AS n FROM (
         SELECT puzzle_id FROM puzzle_attempts WHERE is_correct = 0 AND attempted_at >= ?
@@ -142,6 +203,11 @@ export function pickWeighted(weights: Record<string, number>, rng: Rng): string 
 // ------------------------------------------------------------------ Woodpecker sets
 export interface CreateSetInput { title: string; size?: number; puzzleRating?: number; band?: number; motifWeights?: Record<string, number> }
 
+export async function setInventory(db: Db, rating: number): Promise<number> {
+  return (await db.get<{ n: number }>('SELECT COUNT(*) AS n FROM puzzles WHERE rating BETWEEN ? AND ?',
+    [rating - MAX_SET_RATING_BAND, rating + MAX_SET_RATING_BAND]))!.n;
+}
+
 /** Chooses puzzle ids for a set: motif quotas first (MOTIF_SHARE of size), then random fill inside the band. */
 export async function selectSetPuzzles(db: Db, input: CreateSetInput): Promise<{ ids: string[]; min: number; max: number }> {
   const size = input.size ?? DEFAULT_SET_SIZE;
@@ -149,7 +215,7 @@ export async function selectSetPuzzles(db: Db, input: CreateSetInput): Promise<{
   const r = input.puzzleRating ?? (await currentPuzzleRating(db));
   let band = input.band ?? RATING_BAND;
   const count = async (b: number) => (await db.get<{ n: number }>('SELECT COUNT(*) AS n FROM puzzles WHERE rating BETWEEN ? AND ?', [r - b, r + b]))!.n;
-  while ((await count(band)) < size && band < 400) band += 50;
+  while ((await count(band)) < size && band < MAX_SET_RATING_BAND) band += 50;
   const lo = r - band, hi = r + band;
   if ((await count(band)) < size) throw new TrainingError('NOT_ENOUGH_PUZZLES', `Only ${await count(band)} puzzles in ${lo}-${hi}`);
   const chosen = new Set<string>();
@@ -183,11 +249,11 @@ export async function createSet(db: Db, ids: IdSource, time: TimeSource, input: 
     ({ ids: list, min, max } = await selectSetPuzzles(db, input));
   }
   const id = ids.newId();
-  await db.transaction(async () => {
-    await db.run('INSERT INTO woodpecker_sets (id, title, target_rating_min, target_rating_max, initial_cycle_days, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+  await db.transaction(async (tx) => {
+    await tx.run('INSERT INTO woodpecker_sets (id, title, target_rating_min, target_rating_max, initial_cycle_days, created_at) VALUES (?, ?, ?, ?, ?, ?)',
       [id, input.title, min, max, INITIAL_CYCLE_DAYS, time.nowIso()]);
     let pos = 0;
-    for (const pid of list) await db.run('INSERT INTO woodpecker_set_puzzles (set_id, puzzle_id, position) VALUES (?, ?, ?)', [id, pid, pos++]);
+    for (const pid of list) await tx.run('INSERT INTO woodpecker_set_puzzles (set_id, puzzle_id, position) VALUES (?, ?, ?)', [id, pid, pos++]);
   });
   return id;
 }
@@ -200,6 +266,19 @@ export interface WoodpeckerCycleRow {
   id: string; set_id: string; cycle_number: number; target_duration_days: number; started_at: string; completed_at: string | null;
   total_puzzles: number; solved_correct: number; total_time_ms: number; cooldown_overridden: number;
 }
+export interface WoodpeckerPace { deadline:string;daysLeft:number;expectedByToday:number;targetToday:number;behindBy:number }
+/** Deadline work and planned minutes are different: an overdue round must never pretend500 puzzles fit15 minutes. */
+export function cyclePace(c:Pick<WoodpeckerCycleRow,'started_at'|'target_duration_days'|'total_puzzles'>,attempted:number,time:TimeSource):WoodpeckerPace {
+  const start = new Date(c.started_at), deadline = new Date(c.started_at);
+  if (!Number.isFinite(start.getTime())) throw new TrainingError('CYCLE_TIME','The round start time could not be read.');
+  deadline.setDate(deadline.getDate()+c.target_duration_days);
+  const daysLeft = Math.max(0,Math.ceil((deadline.getTime()-time.nowMs())/86400000));
+  const calendarDays = Math.max(0,Math.floor((Date.parse(`${localDate(time.nowIso())}T00:00:00Z`)-Date.parse(`${localDate(c.started_at)}T00:00:00Z`))/86400000));
+  const expectedBeforeToday = Math.min(c.total_puzzles,Math.floor(c.total_puzzles*calendarDays/c.target_duration_days));
+  const expectedByToday = Math.min(c.total_puzzles,Math.ceil(c.total_puzzles*(calendarDays+1)/c.target_duration_days));
+  const remaining = Math.max(0,c.total_puzzles-attempted);
+  return {deadline:deadline.toISOString(),daysLeft,expectedByToday,targetToday:Math.ceil(remaining/Math.max(1,daysLeft)),behindBy:Math.max(0,expectedBeforeToday-attempted)};
+}
 
 export async function getSet(db: Db, setId: string): Promise<WoodpeckerSetRow> {
   const s = await db.get<WoodpeckerSetRow>('SELECT * FROM woodpecker_sets WHERE id = ?', [setId]);
@@ -210,16 +289,41 @@ export async function currentCycle(db: Db, setId: string): Promise<WoodpeckerCyc
   return db.get<WoodpeckerCycleRow>('SELECT * FROM woodpecker_cycles WHERE set_id = ? ORDER BY cycle_number DESC LIMIT 1', [setId]);
 }
 
+/** Completed rounds stay readable from their recorded attempts even after a new set begins. */
+export async function listCompletedCycles(db: Db): Promise<WoodpeckerCycleSummary[]> {
+  type RecordedCycle = WoodpeckerCycleRow & { title: string; attempted: number; correct: number; timed: number; puzzle_ms: number };
+  const validTime = "typeof(a.time_spent_ms) = 'integer' AND a.time_spent_ms >= 0 AND a.time_spent_ms <= 9007199254740991";
+  const rows = await db.all<RecordedCycle>(`SELECT c.*, s.title, COUNT(a.puzzle_id) AS attempted,
+    SUM(CASE WHEN a.is_correct = 1 THEN 1 ELSE 0 END) AS correct,
+    SUM(CASE WHEN ${validTime} THEN 1 ELSE 0 END) AS timed,
+    SUM(CASE WHEN ${validTime} THEN a.time_spent_ms ELSE 0 END) AS puzzle_ms
+    FROM woodpecker_cycles c JOIN woodpecker_sets s ON s.id = c.set_id
+    LEFT JOIN woodpecker_attempts a ON a.cycle_id = c.id AND EXISTS (
+      SELECT 1 FROM woodpecker_set_puzzles p WHERE p.set_id = s.id AND p.puzzle_id = a.puzzle_id)
+    WHERE c.completed_at IS NOT NULL AND s.locked_at IS NOT NULL
+    GROUP BY c.id ORDER BY c.completed_at DESC, c.cycle_number DESC, c.id DESC`);
+  return rows.map((row) => {
+    // Completion timestamps span the whole round. Puzzle time is measured and saved per attempt.
+    const completedAt = row.completed_at!;
+    const elapsed = Date.parse(completedAt) - Date.parse(row.started_at);
+    return { cycleId: row.id, setId: row.set_id, title: row.title, cycle: row.cycle_number, cycleDays: row.target_duration_days,
+      startedAt: row.started_at, completedAt, final: row.target_duration_days <= 1, totalPuzzles: row.total_puzzles,
+      attempted: row.attempted, correct: row.correct, timedAttempts: row.timed,
+      puzzleTimeMs: row.timed && Number.isSafeInteger(row.puzzle_ms) ? row.puzzle_ms : null,
+      elapsedMs: Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : null, cooldownOverridden: row.cooldown_overridden === 1 };
+  });
+}
+
 /** Locks the set and starts Cycle 1. The DB rejects sets outside 300-800 puzzles (whole call rolls back). */
 export async function startSet(db: Db, ids: IdSource, time: TimeSource, setId: string): Promise<string> {
   const s = await getSet(db, setId);
   if (s.locked_at) throw new TrainingError('ALREADY_STARTED');
   const cycleId = ids.newId();
-  await db.transaction(async () => {
+  await db.transaction(async (tx) => {
     const now = time.nowIso();
-    await db.run("UPDATE woodpecker_sets SET locked_at = ?, status = 'ACTIVE', current_cycle_number = 1 WHERE id = ?", [now, setId]);
-    const n = (await db.get<{ n: number }>('SELECT COUNT(*) AS n FROM woodpecker_set_puzzles WHERE set_id = ?', [setId]))!.n;
-    await db.run('INSERT INTO woodpecker_cycles (id, set_id, cycle_number, target_duration_days, started_at, total_puzzles) VALUES (?, ?, 1, ?, ?, ?)',
+    await tx.run("UPDATE woodpecker_sets SET locked_at = ?, status = 'ACTIVE', current_cycle_number = 1 WHERE id = ?", [now, setId]);
+    const n = (await tx.get<{ n: number }>('SELECT COUNT(*) AS n FROM woodpecker_set_puzzles WHERE set_id = ?', [setId]))!.n;
+    await tx.run('INSERT INTO woodpecker_cycles (id, set_id, cycle_number, target_duration_days, started_at, total_puzzles) VALUES (?, ?, 1, ?, ?, ?)',
       [cycleId, setId, s.initial_cycle_days, now, n]);
   });
   return cycleId;
@@ -237,43 +341,70 @@ export async function nextSetPuzzle(db: Db, setId: string): Promise<PuzzleRow | 
 
 export interface WoodpeckerSubmitResult extends GradeResult { blind: boolean; cycleCompleted: boolean; setCompleted: boolean; cooldownUntil: string | null }
 
-export async function submitWoodpeckerAttempt(db: Db, ids: IdSource, time: TimeSource, input: { setId: string; puzzleId: string; submittedMoves: string[]; timeSpentMs: number }): Promise<WoodpeckerSubmitResult> {
-  const s = await getSet(db, input.setId);
-  if (s.status !== 'ACTIVE') throw new TrainingError('SET_NOT_ACTIVE', `Set is ${s.status}`);
-  const c = (await currentCycle(db, input.setId))!;
-  if (!(await db.get('SELECT 1 FROM woodpecker_set_puzzles WHERE set_id = ? AND puzzle_id = ?', [input.setId, input.puzzleId]))) throw new TrainingError('NOT_IN_SET');
+export async function submitWoodpeckerAttempt(db: Db, ids: IdSource, time: TimeSource, input: { setId: string; puzzleId: string; submittedMoves: string[]; timeSpentMs: number; servedBlind?: boolean; attemptId?: string; expectedCycle?: number }): Promise<WoodpeckerSubmitResult> {
   const p = await getPuzzle(db, input.puzzleId);
+  const priorAttempt = async (source: Db): Promise<WoodpeckerSubmitResult | undefined> => {
+    if (!input.attemptId) return;
+    const prior = await source.get<{ submitted_moves: string; blind_submission: number; completed_at: string | null; status: string; cooldown_until: string | null }>(
+      `SELECT a.submitted_moves,a.blind_submission,c.completed_at,s.status,s.cooldown_until
+       FROM woodpecker_attempts a JOIN woodpecker_cycles c ON c.id=a.cycle_id JOIN woodpecker_sets s ON s.id=c.set_id
+       WHERE a.id=? AND a.puzzle_id=? AND s.id=?`, [input.attemptId, p.puzzle_id, input.setId]);
+    if (!prior) return;
+    const blind = !!prior.blind_submission;
+    return { ...gradePuzzleSubmission(p, parseJson<string[]>(prior.submitted_moves, []), blind), blind,
+      cycleCompleted: !!prior.completed_at, setCompleted: prior.status === 'COMPLETED', cooldownUntil: prior.cooldown_until };
+  };
+  const finished = await priorAttempt(db);
+  if (finished) return finished;
+  const s = await getSet(db, input.setId);
+  if (s.status !== 'ACTIVE') {
+    const completedWhileReading = await priorAttempt(db);
+    if (completedWhileReading) return completedWhileReading;
+    throw new TrainingError('SET_NOT_ACTIVE', `Set is ${s.status}`);
+  }
+  const c = await currentCycle(db, input.setId);
+  const noRound = new TrainingError('ROUND_CHANGED', 'There is no matching round in progress. Open the current round again.');
+  if (!c || (input.expectedCycle !== undefined && c.cycle_number !== input.expectedCycle)) throw noRound;
+  if (!(await db.get('SELECT 1 FROM woodpecker_set_puzzles WHERE set_id = ? AND puzzle_id = ?', [input.setId, input.puzzleId]))) throw new TrainingError('NOT_IN_SET');
   const settings = await readSettings(db);
-  const moves = parseJson<string[]>(p.moves_uci, []);
-  const blind = isBlindPuzzle(p.rating, settings.blind_submission_threshold);
-  assertBlindComplete(blind, moves, input.submittedMoves);
-  const g = gradePuzzleLine(p.fen, moves, input.submittedMoves);
+  const blind = input.servedBlind ?? isBlindPuzzle(p.rating, normalizeBlindSubmissionThreshold(settings.blind_submission_threshold));
+  const g = gradePuzzleSubmission(p, input.submittedMoves, blind);
   const now = time.nowIso();
   let cycleCompleted = false, setCompleted = false, cooldownUntil: string | null = null;
+  let cached: WoodpeckerSubmitResult | undefined;
   const already = new TrainingError('ALREADY_ATTEMPTED', 'You already answered this puzzle in this round. Go on to the next one.');
   try {
-    await db.transaction(async () => {
+    await db.transaction(async (tx) => {
+    cached = await priorAttempt(tx);
+    if (cached) return;
+    if (input.expectedCycle !== undefined) {
+      const active = await currentCycle(tx, input.setId);
+      if (!active || active.id !== c.id || active.completed_at) throw noRound;
+    }
     // A double tap submits the same puzzle twice: the second one must say so in words, not fail on the UNIQUE index.
-    if (await db.get('SELECT 1 FROM woodpecker_attempts WHERE cycle_id = ? AND puzzle_id = ?', [c.id, p.puzzle_id])) throw already;
-    await db.run(
+    if (await tx.get('SELECT 1 FROM woodpecker_attempts WHERE cycle_id = ? AND puzzle_id = ?', [c.id, p.puzzle_id])) throw already;
+    await tx.run(
       `INSERT INTO woodpecker_attempts (id, cycle_id, puzzle_id, blind_submission, submitted_moves, is_correct, time_spent_ms, attempted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [ids.newId(), c.id, p.puzzle_id, blind ? 1 : 0, JSON.stringify(input.submittedMoves), g.correct ? 1 : 0, input.timeSpentMs, now]);
-    await db.run('UPDATE woodpecker_cycles SET solved_correct = solved_correct + ?, total_time_ms = total_time_ms + ? WHERE id = ?', [g.correct ? 1 : 0, input.timeSpentMs, c.id]);
-    if (!g.correct) await recordFailedPuzzle(db, time, p.puzzle_id);
-    const done = (await db.get<{ n: number }>('SELECT COUNT(*) AS n FROM woodpecker_attempts WHERE cycle_id = ?', [c.id]))!.n;
+      [input.attemptId ?? ids.newId(), c.id, p.puzzle_id, blind ? 1 : 0, JSON.stringify(input.submittedMoves), g.correct ? 1 : 0, input.timeSpentMs, now]);
+    await tx.run('UPDATE woodpecker_cycles SET solved_correct = solved_correct + ?, total_time_ms = total_time_ms + ? WHERE id = ?', [g.correct ? 1 : 0, input.timeSpentMs, c.id]);
+    if (!g.correct) await recordFailedPuzzle(tx, time, p.puzzle_id);
+    const done = (await tx.get<{ n: number }>('SELECT COUNT(*) AS n FROM woodpecker_attempts WHERE cycle_id = ?', [c.id]))!.n;
     if (done >= c.total_puzzles) {
       cycleCompleted = true;
       setCompleted = c.target_duration_days <= 1;
-      cooldownUntil = setCompleted ? null : addMs(now, settings.woodpecker_cooldown_hours * HOUR_MS);
-      await db.run('UPDATE woodpecker_cycles SET completed_at = ? WHERE id = ?', [now, c.id]);
-      await db.run('UPDATE woodpecker_sets SET status = ?, cooldown_until = ? WHERE id = ?', [setCompleted ? 'COMPLETED' : 'COOLDOWN', cooldownUntil, s.id]);
+      if (!setCompleted) {
+        const cooldownHours = (await readSettings(tx)).woodpecker_cooldown_hours;
+        cooldownUntil = addMs(now, cooldownHours * HOUR_MS);
+      }
+      await tx.run('UPDATE woodpecker_cycles SET completed_at = ? WHERE id = ?', [now, c.id]);
+      await tx.run('UPDATE woodpecker_sets SET status = ?, cooldown_until = ? WHERE id = ?', [setCompleted ? 'COMPLETED' : 'COOLDOWN', cooldownUntil, s.id]);
     }
     });
   } catch (e) {
     if (e instanceof Error && /UNIQUE constraint failed: woodpecker_attempts/i.test(e.message)) throw already; // lost a race with another submit
     throw e;
   }
-  return { ...g, blind, cycleCompleted, setCompleted, cooldownUntil };
+  return cached ?? { ...g, blind, cycleCompleted, setCompleted, cooldownUntil };
 }
 
 /**
@@ -289,13 +420,13 @@ export async function startNextCycle(db: Db, ids: IdSource, time: TimeSource, se
   const cycleId = ids.newId();
   const n = prev.cycle_number + 1;
   const days = nextCycleDays(prev.target_duration_days);
-  await db.transaction(async () => {
+  await db.transaction(async (tx) => {
     const now = time.nowIso();
-    await db.run(
+    await tx.run(
       'INSERT INTO woodpecker_cycles (id, set_id, cycle_number, target_duration_days, started_at, total_puzzles, cooldown_overridden) VALUES (?, ?, ?, ?, ?, ?, ?)',
       [cycleId, setId, n, days, now, prev.total_puzzles, inCooldown ? 1 : 0]);
-    await db.run("UPDATE woodpecker_sets SET current_cycle_number = ?, status = 'ACTIVE', cooldown_until = NULL WHERE id = ?", [n, setId]);
-    if (inCooldown) await audit(db, ids, time, 'WOODPECKER_COOLDOWN_OVERRIDE', { setId, cycleNumber: n, cooldownUntil: s.cooldown_until, overriddenAt: now });
+    await tx.run("UPDATE woodpecker_sets SET current_cycle_number = ?, status = 'ACTIVE', cooldown_until = NULL WHERE id = ?", [n, setId]);
+    if (inCooldown) await audit(tx, ids, time, 'WOODPECKER_COOLDOWN_OVERRIDE', { setId, cycleNumber: n, cooldownUntil: s.cooldown_until, overriddenAt: now });
   });
   return cycleId;
 }
@@ -308,33 +439,42 @@ export function ladderK(ratedAttempts: number): number { return ratedAttempts < 
 export interface PuzzleSubmitResult extends GradeResult { attemptId: string; blind: boolean; ratingBefore: number; ratingAfter: number }
 
 /** Records a non-Woodpecker attempt. Only LADDER moves the puzzle rating (stored on profile + rating_history APP_PUZZLE). */
-export async function submitPuzzleAttempt(db: Db, ids: IdSource, time: TimeSource, input: { puzzleId: string; mode: Exclude<PuzzleMode, 'CALIBRATION'>; submittedMoves: string[]; timeSpentMs: number }): Promise<PuzzleSubmitResult> {
+export async function submitPuzzleAttempt(db: Db, ids: IdSource, time: TimeSource, input: { puzzleId: string; mode: Exclude<PuzzleMode, 'CALIBRATION'>; submittedMoves: string[]; timeSpentMs: number; servedBlind?: boolean; attemptId?: string }): Promise<PuzzleSubmitResult> {
   const p = await getPuzzle(db, input.puzzleId);
   const settings = await readSettings(db);
-  const moves = parseJson<string[]>(p.moves_uci, []);
-  const blind = isBlindPuzzle(p.rating, settings.blind_submission_threshold);
-  assertBlindComplete(blind, moves, input.submittedMoves);
-  const g = gradePuzzleLine(p.fen, moves, input.submittedMoves);
-  const before = await currentPuzzleRating(db);
-  let after = before;
-  if (input.mode === 'LADDER') {
-    const n = (await db.get<{ n: number }>("SELECT COUNT(*) AS n FROM puzzle_attempts WHERE mode = 'LADDER'"))!.n;
-    after = eloUpdate(before, p.rating, g.correct ? 1 : 0, ladderK(n));
-  }
-  const attemptId = ids.newId();
+  const blind = input.servedBlind ?? isBlindPuzzle(p.rating, normalizeBlindSubmissionThreshold(settings.blind_submission_threshold));
+  const g = gradePuzzleSubmission(p, input.submittedMoves, blind);
+  const attemptId = input.attemptId ?? ids.newId();
   const now = time.nowIso();
-  await db.transaction(async () => {
-    await db.run(
+  return db.transaction(async (tx) => {
+    if (input.attemptId) {
+      const saved = await tx.get<{ submitted_moves: string; rating_before: number; rating_after: number }>(
+        'SELECT submitted_moves,rating_before,rating_after FROM puzzle_attempts WHERE id=? AND puzzle_id=? AND mode=?', [attemptId, p.puzzle_id, input.mode]);
+      if (saved) return { ...gradePuzzleSubmission(p, parseJson<string[]>(saved.submitted_moves, []), blind),
+        attemptId, blind, ratingBefore: saved.rating_before, ratingAfter: saved.rating_after };
+    }
+    // Two boards can serve the same unseen puzzle. Once a blind answer is recorded, only its exact ticket can replay the result.
+    if (input.mode === 'LADDER' && await tx.get(`SELECT 1 FROM puzzle_attempts WHERE puzzle_id=? AND mode='LADDER'
+      AND (blind_submission=1 OR ?=1) LIMIT 1`, [p.puzzle_id, blind ? 1 : 0])) {
+      throw new TrainingError('ALREADY_ATTEMPTED', 'You already answered this Ladder puzzle. Go on to the next one.');
+    }
+    const before = await currentPuzzleRating(tx);
+    let after = before;
+    if (input.mode === 'LADDER') {
+      const n = (await tx.get<{ n: number }>("SELECT COUNT(*) AS n FROM puzzle_attempts WHERE mode = 'LADDER'"))!.n;
+      after = eloUpdate(before, p.rating, g.correct ? 1 : 0, ladderK(n));
+    }
+    await tx.run(
       `INSERT INTO puzzle_attempts (id, puzzle_id, mode, blind_submission, submitted_moves, is_correct, rating_before, rating_after, time_spent_ms, attempted_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [attemptId, p.puzzle_id, input.mode, blind ? 1 : 0, JSON.stringify(input.submittedMoves), g.correct ? 1 : 0, before, after, input.timeSpentMs, now]);
-    if (!g.correct) await recordFailedPuzzle(db, time, p.puzzle_id);
+    if (!g.correct) await recordFailedPuzzle(tx, time, p.puzzle_id);
     if (input.mode === 'LADDER' && after !== before) {
-      await db.run('UPDATE player_profile SET calibrated_puzzle_rating = ?, updated_at = ? WHERE id = 1', [after, now]);
-      await db.run("INSERT INTO rating_history (id, source, rating, recorded_at) VALUES (?, 'APP_PUZZLE', ?, ?)", [ids.newId(), after, now]);
+      await tx.run('UPDATE player_profile SET calibrated_puzzle_rating = ?, updated_at = ? WHERE id = 1', [after, now]);
+      await tx.run("INSERT INTO rating_history (id, source, rating, recorded_at) VALUES (?, 'APP_PUZZLE', ?, ?)", [ids.newId(), after, now]);
     }
+    return { ...g, attemptId, blind, ratingBefore: before, ratingAfter: after };
   });
-  return { ...g, attemptId, blind, ratingBefore: before, ratingAfter: after };
 }
 
 /** Next ladder puzzle: not attempted before, nearest to the current rating (random within ±100 when possible). */

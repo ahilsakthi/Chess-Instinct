@@ -5,7 +5,7 @@ import { parsePgn } from 'chessops/pgn';
 import type { Db, IdSource, TimeSource } from '../shared/platform';
 import { cryptoIds, systemTime } from '../shared/platform';
 import type { Color, GameSource } from '../shared/types';
-import { LICHESS_HOST, LichessHttpError, NotSignedInError, bearer, parseNdjson, safePath, sha256Hex, withQuery } from './common';
+import { LICHESS_HOST, LichessHttpError, NotSignedInError, PermanentGameImportError, bearer, parseNdjson, safePath, sha256Hex, withQuery } from './common';
 import { replayGame, parseTimeControlHeader, timeSpentMs, type ReplayedGame } from './pgnReplay';
 import type { LichessQueue } from './queue';
 
@@ -52,7 +52,7 @@ interface GameRow {
 
 /** Inserts one game + its moves in a single transaction. Returns false when external_id already exists. */
 async function insertGame(db: Db, ids: IdSource, row: GameRow, replay: ReplayedGame, clocksMs: Array<number | null>): Promise<string | null> {
-  return db.transaction(async () => {
+  return db.transaction(async (db) => {
     if (row.externalId) {
       const dup = await db.get('SELECT id FROM games WHERE external_id = ?', [row.externalId]);
       if (dup) return null;
@@ -73,12 +73,13 @@ async function insertGame(db: Db, ids: IdSource, row: GameRow, replay: ReplayedG
         row.initialSec, row.incrementSec, replay.startFen, replay.finalFen, lastClock('WHITE'), lastClock('BLACK'),
         row.result, row.termination, row.eco, row.openingName, row.pgn, row.startedAt, row.completedAt],
     );
-    for (let i = 0; i < moves.length; i++) {
-      const m = moves[i]!;
+    // Ten parameters per move:90 rows stay below SQLite's historical999-parameter limit and bound bridge IPC.
+    for (let start = 0; start < moves.length; start += 90) {
+      const batch = moves.slice(start, start + 90);
       await db.run(
         `INSERT INTO game_moves (id, game_id, ply, side, fen_before, fen_after, uci, san, clock_remaining_ms, time_spent_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [ids.newId(), gameId, m.ply, m.side, m.fenBefore, m.fenAfter, m.uci, m.san, m.clockMs, spent[i] ?? null],
+         VALUES ${batch.map(() => '(?,?,?,?,?,?,?,?,?,?)').join(',')}`,
+        batch.flatMap((m, index) => [ids.newId(), gameId, m.ply, m.side, m.fenBefore, m.fenAfter, m.uci, m.san, m.clockMs, spent[start + index] ?? null]),
       );
     }
     return gameId;
@@ -114,41 +115,44 @@ export class LichessGamesSync {
   }
 
   /** On app open + daily WorkManager job. BACKGROUND priority. */
-  async syncGames(opts: { max?: number } = {}): Promise<SyncResult> {
+  async syncGames(opts: { max?: number; pageSize?: number } = {}): Promise<SyncResult> {
     const { username, since } = await this.link();
     const token = await this.deps.getToken();
-    const url = withQuery(GAMES_EXPORT_URL(username), {
-      since: since > 0 ? since : undefined, max: opts.max, clocks: true, evals: true, opening: true, pgnInJson: true,
-    });
-    const res = await this.deps.queue.send({
-      method: 'GET', url, headers: { Accept: 'application/x-ndjson', ...(token ? bearer(token) : {}) }, timeoutMs: 120_000,
-    }, { priority: 'BACKGROUND', timeoutMs: 120_000 });
-    if (res.status !== 200) throw new LichessHttpError(res.status, safePath(url));
-
+    if (opts.max !== undefined && (!Number.isInteger(opts.max) || opts.max < 1)) throw new Error('Import count must be a positive whole number');
+    if (opts.pageSize !== undefined && (!Number.isInteger(opts.pageSize) || opts.pageSize < 1 || opts.pageSize > 300)) throw new Error('Page size must be a whole number from1 to300');
+    const basePage = opts.pageSize ?? 300;
+    let remaining = opts.max ?? Infinity;
+    let cursor = since;
     const out: SyncResult = { newGameIds: [], skipped: 0, errors: [] };
-    let maxCreated = since - 1;
-    let minOngoing = Number.POSITIVE_INFINITY;
-    for (const g of parseNdjson<LichessGameJson>(res.body)) {
-      if (ONGOING_STATUSES.has(g.status)) { // live game: never import or analyse (Invariant 5)
-        minOngoing = Math.min(minOngoing, g.createdAt);
-        out.skipped++;
-        continue;
+    while (remaining > 0) {
+      // Inclusive boundaries avoid losing other games created at the same millisecond. Allow extra boundary duplicates,
+      // with an explicit1000-row memory ceiling rather than ever requesting the whole account history.
+      const boundary = cursor > 0 ? Number((await this.deps.db.get<{ count: number }>('SELECT COUNT(*) count FROM games WHERE external_id IS NOT NULL AND started_at=?', [new Date(cursor).toISOString()]))?.count ?? 0) : 0;
+      const limit = Math.min(1000, remaining, basePage + boundary);
+      const url = withQuery(GAMES_EXPORT_URL(username), { since: cursor > 0 ? cursor : undefined, max: limit, sort: 'dateAsc', clocks: true, opening: true, pgnInJson: true });
+      const res = await this.deps.queue.send({ method: 'GET', url, headers: { Accept: 'application/x-ndjson', ...(token ? bearer(token) : {}) }, timeoutMs: 120_000 }, { priority: 'BACKGROUND', timeoutMs: 120_000 });
+      if (res.status !== 200) throw new LichessHttpError(res.status, safePath(url));
+      const page = parseNdjson<LichessGameJson>(res.body);
+      if (page.length > limit) { out.errors.push('The game server exceeded the requested page size'); break; }
+      let newest = cursor, retryAt = Infinity;
+      for (const g of page) {
+        if (!Number.isSafeInteger(g.createdAt) || g.createdAt <= 0) { out.errors.push('A game has an invalid creation date'); retryAt = cursor; continue; }
+        newest = Math.max(newest, g.createdAt);
+        if (ONGOING_STATUSES.has(g.status)) { retryAt = Math.min(retryAt, g.createdAt); out.skipped++; continue; }
+        if (!FINISHED_STATUSES.has(g.status) || (g.variant && g.variant !== 'standard' && g.variant !== 'fromPosition')) { out.skipped++; continue; }
+        try {
+          const id = await this.importLichessGame(g, username);
+          if (id) out.newGameIds.push(id); else out.skipped++;
+        } catch (error) { retryAt = Math.min(retryAt, g.createdAt); out.errors.push(`${g.id}: ${(error as Error).message}`); }
       }
-      maxCreated = Math.max(maxCreated, g.createdAt);
-      if (!FINISHED_STATUSES.has(g.status) || (g.variant && g.variant !== 'standard' && g.variant !== 'fromPosition')) {
-        out.skipped++;
-        continue;
-      }
-      try {
-        const id = await this.importLichessGame(g, username);
-        if (id) out.newGameIds.push(id); else out.skipped++;
-      } catch (e) {
-        out.errors.push(`${g.id}: ${(e as Error).message}`);
-      }
+      const next = Math.max(cursor, Math.min(newest, retryAt));
+      if (next > cursor) await this.deps.db.run('UPDATE lichess_link SET last_game_sync_ms=? WHERE id=1', [next]);
+      remaining -= page.length;
+      if (page.length < limit || retryAt < Infinity || remaining <= 0) break;
+      if (next <= cursor && limit >= 1000) { out.errors.push('Too many games share one date boundary. The import stopped without skipping them.'); break; }
+      if (next <= cursor && boundary === 0) { out.errors.push('The game server did not advance the import page'); break; }
+      cursor = next;
     }
-    // Resume point: just after the newest game, but never past a game that was still ongoing.
-    const next = Math.min(maxCreated + 1, minOngoing);
-    if (next > since) await this.deps.db.run('UPDATE lichess_link SET last_game_sync_ms = ? WHERE id = 1', [next]);
     return out;
   }
 
@@ -157,7 +161,10 @@ export class LichessGamesSync {
    * game id. Ongoing games and non-standard variants are never imported (Invariant 5). Returns the new game id or null.
    */
   async ingestGameJson(json: string | LichessGameJson): Promise<string | null> {
-    const g = typeof json === 'string' ? (JSON.parse(json) as LichessGameJson) : json;
+    let g: LichessGameJson;
+    try { g = typeof json === 'string' ? JSON.parse(json) as LichessGameJson : json; }
+    catch { throw new PermanentGameImportError('Invalid game JSON'); }
+    if (!g || typeof g !== 'object' || typeof g.id !== 'string' || !/^[A-Za-z0-9]{8,12}$/.test(g.id) || !Number.isSafeInteger(g.createdAt) || g.createdAt <= 0 || !g.players?.white || !g.players?.black) throw new PermanentGameImportError('Invalid game metadata');
     if (ONGOING_STATUSES.has(g.status) || !FINISHED_STATUSES.has(g.status)) return null;
     if (g.variant && g.variant !== 'standard' && g.variant !== 'fromPosition') return null;
     const { username } = await this.link();
@@ -168,14 +175,14 @@ export class LichessGamesSync {
     const me = username.toLowerCase();
     const isWhite = g.players.white.user?.id?.toLowerCase() === me || g.players.white.user?.name?.toLowerCase() === me;
     const isBlack = g.players.black.user?.id?.toLowerCase() === me || g.players.black.user?.name?.toLowerCase() === me;
-    if (!isWhite && !isBlack) throw new Error('player not in game');
+    if (!isWhite && !isBlack) throw new PermanentGameImportError('player not in game');
     const playerColor: Color = isWhite ? 'WHITE' : 'BLACK';
     const opp = isWhite ? g.players.black : g.players.white;
     const mine = isWhite ? g.players.white : g.players.black;
     const pgn = g.pgn ?? pgnFromJson(g);
-    const parsed = parsePgn(pgn)[0];
-    if (!parsed) throw new Error('empty PGN');
-    const replay = replayGame(parsed);
+    let replay: ReplayedGame;
+    try { const parsed = parsePgn(pgn)[0]; if (!parsed) throw new Error(); replay = replayGame(parsed); }
+    catch { throw new PermanentGameImportError('Invalid or illegal game PGN'); }
     // Prefer [%clk] from the PGN; fall back to the clocks array (centiseconds).
     const clocks = replay.moves.map((m, i) => m.clockMs ?? (g.clocks?.[i] !== undefined ? g.clocks[i]! * 10 : null));
     return insertGame(this.deps.db, this.ids, {

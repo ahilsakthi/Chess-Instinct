@@ -21,7 +21,7 @@ test('the strip under the board greets White on the first move in plain words', 
   renderUi(<LiveGame initial={liveGame({ moves: [] })} onExit={() => undefined} />, { services: s });
   const strip = await screen.findByTestId('turn-status');
   // The strip also carries the watch line and the Hint button; the state line is the sentence this test owns.
-  await waitFor(() => expect(strip.querySelector('.guidance-state')?.textContent).toBe('You go first. Move a pawn or a knight.'));
+  await waitFor(() => expect(strip.querySelector('.guidance-state')?.textContent).toBe('Your turn.'));
 });
 
 test('a resigned game reads "You lost · 0-1", "Resigned", and offers the review', async () => {
@@ -45,14 +45,14 @@ test('the Play screen says in numbers how the automatic opponent is chosen', asy
   const s = createDemoServices();
   renderUi(<PlayScreen />, { services: s });
   // Ahil's question was "how is it chosen today": the screen has to answer it, not just say "a little stronger".
-  const line = await screen.findByText(/Automatic plays about \d+ rating points above your own/);
+  const line = await screen.findByText(/Starts \d+ above you/);
   const text = line.textContent || '';
   // Built from the ladder's constants, so a change to the ladder changes this sentence and this test with it.
-  expect(text).toContain(`about ${START_OFFSET} rating points above your own`);
-  expect(text).toContain(`never closer than ${MIN_OFFSET}`);
-  expect(text).toContain(`a win raises it ${OFFSET_DELTA.WIN}`);
-  expect(text).toContain(`a draw ${OFFSET_DELTA.DRAW}`);
-  expect(text).toContain(`a loss lowers it ${Math.abs(OFFSET_DELTA.LOSS)}`);
+  expect(text).toContain(`Starts ${START_OFFSET} above you`);
+  expect(text).toContain(`Minimum +${MIN_OFFSET}`);
+  expect(text).toContain(`Win +${OFFSET_DELTA.WIN}`);
+  expect(text).toContain(`Draw +${OFFSET_DELTA.DRAW}`);
+  expect(text).toContain(`Loss −${Math.abs(OFFSET_DELTA.LOSS)}`);
 });
 
 test('the setup screen still calls its options "Game settings"', async () => {
@@ -60,4 +60,11 @@ test('the setup screen still calls its options "Game settings"', async () => {
   renderUi(<PlayScreen />, { services: s });
   expect(await screen.findByText('Game settings')).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Play' })).toBeTruthy();
+});
+
+test('bot play offers the beginner clock presets', async () => {
+  renderUi(<PlayScreen />);
+  expect(await screen.findByRole('radio', { name: '5 + 0' })).toBeTruthy();
+  expect(screen.getByRole('radio', { name: '10 + 0' })).toBeTruthy();
+  expect(screen.getByRole('radio', { name: '15 + 10' })).toBeTruthy();
 });

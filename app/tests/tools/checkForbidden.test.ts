@@ -270,7 +270,19 @@ describe('non-JS files: Kotlin, Gradle, workflows, properties, generated data', 
     ['android/gradle/wrapper/gradle-wrapper.properties', 'distributionUrl=https\\://evil.example/gradle.zip'],
   ])('flags %s: %s', (rel, src) => { expect(guard.analyseText(rel, src).length).toBeGreaterThan(0); });
 
+  it('accepts only the known puzzle dump citation as generated provenance', () => {
+    const rel = 'app/src/generated/content.json';
+    const citation = 'https://database.lichess.org/lichess_db_puzzle.csv.zst';
+    expect(guard.analyseText(rel, `{\n "source_url": "${citation}"\n}`)).toEqual([]);
+    expect(guard.analyseText(rel, `{\n "source_url": "${citation}?extra=1"\n}`)).toHaveLength(1);
+    expect(guard.analyseText(rel, `{\n "url": "${citation}"\n}`)).toHaveLength(1);
+    expect(app(`fetch('${citation}')`)).not.toEqual([]);
+  });
+
   it('accepts the real wrapper URL, Kotlin constants and XML namespaces', () => {
+      expect(guard.analyseText('android/app/src/main/res/xml/config.xml', '<widget xmlns="http://cordova.apache.org/ns/1.0" />')).toEqual([]);
+      expect(guard.analyseText('android/plugin/AndroidManifest.xml', '<manifest xmlns:amazon="http://schemas.amazon.com/apk/res/android" />')).toEqual([]);
+      expect(guard.analyseText('android/app/src/main/java/a/Net.kt', 'val url = "http://cordova.apache.org/ns/1.0"').length).toBeGreaterThan(0);
     expect(guard.analyseText('android/gradle/wrapper/gradle-wrapper.properties', 'distributionUrl=https\\://services.gradle.org/distributions/gradle-8.14.3-all.zip')).toEqual([]);
     expect(guard.analyseText('android/app/src/main/java/a/Net.kt', 'const val HOST = "https://lichess.org"  // https://lichess.org/api')).toEqual([]);
     expect(guard.analyseText('android/app/src/main/AndroidManifest.xml', '<manifest xmlns:tools="http://schemas.android.com/tools">')).toEqual([]);

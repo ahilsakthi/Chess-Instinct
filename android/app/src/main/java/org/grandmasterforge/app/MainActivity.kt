@@ -4,7 +4,6 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.content.res.Configuration
-import android.graphics.Color
 import android.os.Bundle
 import androidx.core.view.WindowCompat
 import com.getcapacitor.BridgeActivity
@@ -12,11 +11,16 @@ import org.grandmasterforge.app.background.AnalysisServicePlugin
 import org.grandmasterforge.app.background.LichessSyncPlugin
 import org.grandmasterforge.app.backup.BackupFilePlugin
 import org.grandmasterforge.app.device.KeepAwakePlugin
+import org.grandmasterforge.app.device.BoardFeedbackPlugin
 import org.grandmasterforge.app.engine.Lc0Plugin
 import org.grandmasterforge.app.engine.StockfishPlugin
 import org.grandmasterforge.app.lichess.LichessStreamPlugin
+import org.grandmasterforge.app.puzzles.PuzzlePackDownloadPlugin
 import org.grandmasterforge.app.secure.SecureStorePlugin
 import org.grandmasterforge.app.update.UpdatePlugin
+import org.grandmasterforge.app.google.GoogleAuthPlugin
+import org.grandmasterforge.app.google.NativeCrashBreadcrumb
+import org.grandmasterforge.app.qa.registerQaFixture
 
 /**
  * Single activity hosting the Capacitor WebView. Local (in-app) plugins must be registered
@@ -24,15 +28,20 @@ import org.grandmasterforge.app.update.UpdatePlugin
  */
 class MainActivity : BridgeActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
+        NativeCrashBreadcrumb.install(applicationContext)
         registerPlugin(StockfishPlugin::class.java)
         registerPlugin(Lc0Plugin::class.java)
         registerPlugin(SecureStorePlugin::class.java)
         registerPlugin(AnalysisServicePlugin::class.java)
         registerPlugin(LichessSyncPlugin::class.java)
         registerPlugin(KeepAwakePlugin::class.java)
+        registerPlugin(BoardFeedbackPlugin::class.java)
         registerPlugin(BackupFilePlugin::class.java)
         registerPlugin(LichessStreamPlugin::class.java)
         registerPlugin(UpdatePlugin::class.java)
+        registerPlugin(PuzzlePackDownloadPlugin::class.java)
+        registerPlugin(GoogleAuthPlugin::class.java)
+        registerQaFixture()
         // Share-to-app (FR-LICH-05): a shared PGN becomes a grandmasterforge://import?pgn=... VIEW intent BEFORE the bridge
         // reads the launch intent, so the web layer receives it like any deep link (app/src/platform/deepLinks.ts).
         shareToImportIntent(intent)?.let { intent = it }
@@ -44,14 +53,24 @@ class MainActivity : BridgeActivity() {
      * Android 15+ draws apps edge to edge. Capacitor pads the window by the system bars (the page must not ask for
      * viewport-fit=cover); this paints the strip behind the bars in the app's own background and picks dark or light bar icons.
      */
+    @Suppress("DEPRECATION")
     private fun applySystemBarInsets() {
         val night = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-        val bg = if (night) Color.parseColor("#121617") else Color.parseColor("#F4F2EE")
-        window.decorView.setBackgroundColor(bg)
+        val background = getColor(R.color.chess_shell_background)
+        window.decorView.setBackgroundColor(background)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            window.statusBarColor = background
+            window.navigationBarColor = background
+        }
         WindowCompat.getInsetsController(window, window.decorView).apply {
             isAppearanceLightStatusBars = !night
             isAppearanceLightNavigationBars = !night
         }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applySystemBarInsets()
     }
 
     override fun onNewIntent(intent: Intent) {

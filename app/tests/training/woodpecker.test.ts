@@ -105,8 +105,8 @@ describe('Woodpecker cycles, cooldown & override', () => {
     await startSet(db, ids, time, setId);
     // fast-complete cycle 1 by direct inserts of 299 attempts, then the last via the API
     const cycle = (await db.get<{ id: string }>('SELECT id FROM woodpecker_cycles WHERE set_id = ?', [setId]))!.id;
-    await db.transaction(async () => {
-      for (const p of pz.slice(0, 299)) await db.run("INSERT INTO woodpecker_attempts (id, cycle_id, puzzle_id, submitted_moves, is_correct, time_spent_ms) VALUES (?, ?, ?, '[]', 1, 1)", [`a${p}`, cycle, p]);
+    await db.transaction(async (tx) => {
+      for (const p of pz.slice(0, 299)) await tx.run("INSERT INTO woodpecker_attempts (id, cycle_id, puzzle_id, submitted_moves, is_correct, time_spent_ms) VALUES (?, ?, ?, '[]', 1, 1)", [`a${p}`, cycle, p]);
     });
     const r = await submitWoodpeckerAttempt(db, ids, time, { setId, puzzleId: pz[299]!, submittedMoves: ['h5f7'], timeSpentMs: 1 });
     expect(Date.parse(r.cooldownUntil!) - time.nowMs()).toBe(72 * 3_600_000);

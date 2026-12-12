@@ -32,7 +32,7 @@ export const seqIds = (prefix = 'id') => { let n = 0; return { newId: () => `${p
 export async function insertGame(db: Db, gameId: string, moves: Array<{ id: string; ply: number; side: 'WHITE' | 'BLACK'; fen: string; uci: string; san: string }>) {
   await db.run(
     `INSERT INTO games (id, source, player_color, opponent_name, time_control_initial_sec, time_control_increment_sec,
-      current_fen, white_clock_ms, black_clock_ms, status) VALUES (?, 'IN_APP_COACHING', 'WHITE', 'bot', 900, 10, ?, 0, 0, 'COMPLETED')`,
+      current_fen, white_clock_ms, black_clock_ms, status) VALUES (?, 'OTB_PGN_UPLOAD', 'WHITE', 'bot', 900, 10, ?, 0, 0, 'COMPLETED')`,
     [gameId, moves[0]?.fen ?? 'startpos'],
   );
   for (const m of moves) {

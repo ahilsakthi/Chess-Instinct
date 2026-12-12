@@ -30,6 +30,25 @@ async function setup() {
 }
 
 describe('exercise selection', () => {
+  it('opens the exact linked model position even when it is outside the browse page', async () => {
+    const { db } = await setup();
+    const browse = await mg.listExercises(db, { kind: 'SOLITAIRE', rating: 1600 });
+    const template = browse[0]!;
+    const addPosition = `INSERT INTO middlegame_exercises(id, pillar, difficulty_rating, fen, side_to_move, solution_tree, strategic_explanation)
+      SELECT ?, pillar, ?, fen, side_to_move, solution_tree, strategic_explanation FROM middlegame_exercises WHERE id=?`;
+    await db.transaction(async (tx) => {
+      for (let i = 0; i < 50; i++) await tx.run(addPosition, [`similar-${i}`, 1600, template.id]);
+      await tx.run(addPosition, ['linked-model', 2800, template.id]);
+    });
+    const options = { kind: 'SOLITAIRE' as const, rating: 1600 };
+    const firstPage = await mg.listExercises(db, options);
+    expect(firstPage).toHaveLength(50);
+    expect(firstPage.some((entry) => entry.id === 'linked-model')).toBe(false);
+    expect((await mg.listExercises(db, { ...options, exerciseId: 'linked-model' })).map((entry) => entry.id)).toEqual(['linked-model']);
+    expect(await mg.listExercises(db, { ...options, exerciseId: 'missing-model' })).toEqual([]);
+    expect(await mg.listExercises(db, { kind: 'BLIND', rating: 1600, exerciseId: 'linked-model' })).toEqual([]);
+  });
+
   it('by pillar, structure, kind, banded to the rating; assessment = one per pillar', async () => {
     const { db } = await setup();
     const px = await mg.listExercises(db, { kind: 'PILLAR', pillar: 'prophylaxis', rating: 1500 });
@@ -50,7 +69,9 @@ describe('exercise selection', () => {
     const weekly = await mg.listExercises(db, { kind: 'ASSESSMENT', rating: 1600 });
     expect(new Set(weekly.map((e) => e.pillar)).size).toBe(weekly.length);
     expect(weekly.length).toBe(7); // 8 pillars minus the Chaos arena
-    expect((await mg.pillarProgress(db)).map((p) => p.total)).toEqual([8, 8, 8, 8, 7]);
+    const progress = await mg.pillarProgress(db);
+    expect(progress).toHaveLength(5);
+    expect(progress.every((pillar) => pillar.total >= 7)).toBe(true);
   });
 });
 

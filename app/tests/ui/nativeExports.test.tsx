@@ -27,7 +27,7 @@ describe('exportNotice (C-1)', () => {
 });
 
 describe('Settings export buttons go through services.files', () => {
-  it.skip('Export backup: success text only after the native layer confirmed', async () => {
+  it('Export backup: success text only after the native layer confirmed', async () => {
     const exportFile = vi.fn(async () => saved);
     const s = createDemoServices({ exportFile });
     const spy = vi.spyOn(s.files, 'exportBackup');
@@ -38,7 +38,7 @@ describe('Settings export buttons go through services.files', () => {
     expect(exportFile).toHaveBeenCalledWith(expect.any(Uint8Array), expect.stringMatching(/\.gfbak$/), expect.objectContaining({ via: 'saveAs' }));
   });
 
-  it.skip('Export backup: a cancelled picker says "not saved" and never "Backup saved"', async () => {
+  it('Export backup: a cancelled picker says "not saved" and never "Backup saved"', async () => {
     const s = createDemoServices({ exportFile: async () => cancelled });
     renderUi(<SettingsScreen />, { services: s });
     fireEvent.click(await screen.findByRole('button', { name: /export backup/i }));
@@ -46,7 +46,7 @@ describe('Settings export buttons go through services.files', () => {
     expect(screen.queryByText(/backup saved|backup ready/i)).toBeNull();
   });
 
-  it.skip('Export backup: an error shows its reason', async () => {
+  it('Export backup: an error shows its reason', async () => {
     const s = createDemoServices({ exportFile: async () => failed });
     renderUi(<SettingsScreen />, { services: s });
     fireEvent.click(await screen.findByRole('button', { name: /export backup/i }));
@@ -207,4 +207,26 @@ describe('puzzle-pack import state on the Tactics screen (C-3)', () => {
     renderUi(<TacticsScreen />, { services });
     expect(screen.getByRole('alert', { name: /puzzle pack/i }).textContent).toMatch(/could not be prepared \(disk full\)/i);
   });
+});
+
+test('problem report opens the share sheet only after a tap and respects cancellation', async () => {
+  const s = createDemoServices();
+  const send = vi.fn(async () => ({ ok: false, cancelled: true, via: 'share' as const, fileName: '' }));
+  s.files.exportProblemReport = send;
+  renderUi(<SettingsScreen />, { services: s });
+  fireEvent.click(await screen.findByText('Report a problem'));
+  const button = await screen.findByRole('button', { name: 'Share problem report' });
+  expect(send).not.toHaveBeenCalled();
+  fireEvent.click(button);
+  expect(await screen.findByText('Sharing cancelled.')).toBeTruthy();
+  expect(send).toHaveBeenCalledOnce();
+});
+
+test('problem report failures display an error instead of a success confirmation', async () => {
+  const s = createDemoServices();
+  s.files.exportProblemReport = async () => ({ok:false,via:'share',fileName:'',error:'Sharing unavailable.'});
+  renderUi(<SettingsScreen />, {services:s});
+  fireEvent.click(await screen.findByText('Report a problem'));
+  fireEvent.click(await screen.findByRole('button',{name:'Share problem report'}));
+  expect((await screen.findByRole('alert')).textContent).toContain('Sharing unavailable.');
 });

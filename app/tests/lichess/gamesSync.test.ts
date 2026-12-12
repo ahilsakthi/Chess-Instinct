@@ -43,7 +43,8 @@ describe('Lichess games sync (FR-LICH-02)', () => {
     const req = http.calls[0]!;
     expect(req.headers!.Accept).toBe('application/x-ndjson');
     const q = new URL(req.url).searchParams;
-    for (const k of ['clocks', 'evals', 'opening', 'pgnInJson']) expect(q.get(k)).toBe('true');
+    for (const k of ['clocks', 'opening', 'pgnInJson']) expect(q.get(k)).toBe('true');
+    expect(q.get('evals')).toBeNull();
     expect(q.get('since')).toBeNull(); // first sync
 
     const g = await db.get<Record<string, unknown>>('SELECT * FROM games WHERE id = ?', [r.newGameIds[0]]);
@@ -60,7 +61,32 @@ describe('Lichess games sync (FR-LICH-02)', () => {
     expect(moves[6]).toMatchObject({ san: 'O-O', uci: 'e1g1', clock_remaining_ms: 580_500 });
     expect(moves[1]!.fen_after).toBe('rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2');
     const link = await db.get<{ last_game_sync_ms: number }>('SELECT last_game_sync_ms FROM lichess_link');
-    expect(link!.last_game_sync_ms).toBe(t + 1);
+    expect(link!.last_game_sync_ms).toBe(t); // Inclusive boundary: do not skip games sharing its timestamp.
+  });
+
+  test('pages history in bounded ascending requests and includes timestamp ties at the boundary', async () => {
+    const { db, http, sync, clock } = await setup(); const t = clock.nowMs() - 1000;
+    const all = [lichessGame('page0001', t), lichessGame('page0002', t + 1), lichessGame('page0003', t + 1), lichessGame('page0004', t + 2)];
+    http.on('https://lichess.org/api/games/user/', (request) => {
+      const query = new URL(request.url).searchParams;
+      expect(query.get('sort')).toBe('dateAsc');
+      const max = Number(query.get('max')); expect(max).toBeGreaterThan(0); expect(max).toBeLessThanOrEqual(1000);
+      const since = Number(query.get('since') ?? 0);
+      return { status: 200, headers: {}, body: all.filter((game) => game.createdAt >= since).slice(0, max).map((game) => JSON.stringify(game)).join('\n') };
+    });
+    const result = await sync.syncGames({ pageSize: 2 });
+    expect(result.newGameIds).toHaveLength(4);
+    expect(result.errors).toEqual([]);
+    expect(http.calls.length).toBeGreaterThan(1);
+    expect(await db.get('SELECT COUNT(*) count FROM games')).toEqual({ count: 4 });
+  });
+
+  test('never advances the durable cursor past a failed game', async () => {
+    const { db, http, sync, clock } = await setup(); const t = clock.nowMs() - 1000;
+    http.on('https://lichess.org/api/games/user/', { status: 200, headers: {}, body: [lichessGame('bad00001', t, { pgn: '[Result "1-0"]\n\n1. e5 1-0' }), lichessGame('good0001', t + 1)].map((game) => JSON.stringify(game)).join('\n') });
+    const result = await sync.syncGames();
+    expect(result.errors).toHaveLength(1);
+    expect((await db.get<{ last_game_sync_ms: number }>('SELECT last_game_sync_ms FROM lichess_link'))!.last_game_sync_ms).toBeLessThanOrEqual(t);
   });
 
   test('dedupes by external_id, never imports ongoing games, resumes before the ongoing one', async () => {

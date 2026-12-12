@@ -20,7 +20,7 @@ export function AutopsyCard({ output, san, ply, startingFen, moveId, onReport, h
       {!hideHeader && <header className="autopsy-head">
         <span className="tier-badge">{TIER_LABEL[tier]}</span>
         <strong>{moveNo}{moveLabel}</strong>
-        <span className="muted small">−{fs.win_prob_drop.toFixed(0)}% winning chances</span>
+        <span className="muted small">Winning chances fell {fs.win_prob_drop.toFixed(0)} percentage points</span>
       </header>}
       {fs.is_near_equal && (
         <p className="judgment">Judgment call: <strong>{fs.played_move_san}</strong> and <strong>{fs.best_move_san}</strong> are almost equally good here.</p>
@@ -32,7 +32,6 @@ export function AutopsyCard({ output, san, ply, startingFen, moveId, onReport, h
         <li><span className="layer-name">Better plan</span> {r.layer4_superior_plan}</li>
       </ol>
       {fs.best_line_san.length > 0 && <p className="small">Best line: <code>{fs.best_line_san.join(' ')}</code></p>}
-      {r.generation_source === 'GENERIC_FALLBACK_TEMPLATE' && <p className="muted small">General explanation (no specific template matched yet).</p>}
       {onReport && <ReportExplanation templateIds={r.template_ids} moveId={moveId} onReport={onReport} />}
     </article>
   );

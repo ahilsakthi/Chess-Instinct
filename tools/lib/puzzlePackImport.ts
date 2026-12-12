@@ -65,7 +65,7 @@ export async function importPuzzlePack(db: Db, manifestJson: unknown, gz: Uint8A
   const cols = '(puzzle_id, fen, moves_uci, rating, rating_deviation, popularity, nb_plays, themes, opening_tags, game_url)';
   const insertSql = (n: number) => `INSERT OR IGNORE INTO puzzles ${cols} VALUES ${Array.from({ length: n }, () => '(?,?,?,?,?,?,?,?,?,?)').join(',')}`;
   let total = 0;
-  await db.transaction(async () => {
+  await db.transaction(async (db) => {
     let batch: PackPuzzle[] = [];
     const flush = async () => {
       if (!batch.length) return;

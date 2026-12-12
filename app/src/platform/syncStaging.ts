@@ -6,6 +6,7 @@
 // after every line in it was ingested; if ingest throws, the file is kept and retried on the next open.
 // The OAuth token stays in SecureStore: pass only its key name (tokenKey) to configureBackgroundSync().
 import { LichessSync, hasNativePlugin, type LichessSyncStatus } from './plugins';
+import { PermanentGameImportError } from '../lichess/common';
 
 export interface BackgroundSyncSettings {
   enabled: boolean;
@@ -18,7 +19,7 @@ export interface BackgroundSyncSettings {
   requireUnmetered?: boolean;
 }
 
-export interface DrainResult { files: number; games: number; keptFiles: number }
+export interface DrainResult { files: number; games: number; keptFiles: number; quarantinedFiles: number }
 
 export const backgroundSyncAvailable = (): boolean => hasNativePlugin('LichessSync');
 
@@ -58,18 +59,21 @@ async function* stagedLines(name: string): AsyncGenerator<string[]> {
 }
 
 export async function drainStagedGames(ingestGameJson: (line: string) => Promise<void>): Promise<DrainResult> {
-  const result: DrainResult = { files: 0, games: 0, keptFiles: 0 };
+  const result: DrainResult = { files: 0, games: 0, keptFiles: 0, quarantinedFiles: 0 };
   if (!backgroundSyncAvailable()) return result;
   const { files } = await LichessSync.listStaged();
   for (const f of files) {
     result.files++;
     try {
+      let invalid = false;
       for await (const lines of stagedLines(f.name)) {
         for (const line of lines) {
-          await ingestGameJson(line);
-          result.games++;
+          try { await ingestGameJson(line); result.games++; }
+          catch (error) { if (error instanceof PermanentGameImportError) invalid = true; else throw error; }
         }
       }
+      // Preserve the original private file before clearing the queue; malformed input is never silently discarded.
+      if (invalid) { await LichessSync.quarantineStaged({ name: f.name }); result.quarantinedFiles++; }
       await LichessSync.deleteStaged({ name: f.name });
     } catch {
       result.keptFiles++; // retried on the next app open; already-ingested games are skipped by id

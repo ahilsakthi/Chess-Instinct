@@ -22,7 +22,7 @@ export function splitSqlStatements(sql: string): string[] {
   let firstWords: string[] = [];
 
   const flush = () => {
-    const s = cur.replace(/\s+/g, ' ').trim();
+    const s = cur.trim();
     if (s.length > 0) out.push(s);
     cur = ''; isTrigger = false; inBody = false; caseDepth = 0; bodyClosed = false; firstWords = [];
   };
@@ -31,6 +31,7 @@ export function splitSqlStatements(sql: string): string[] {
   while (i < n) {
     const c = sql[i]!;
     const d = sql[i + 1];
+    if (/\s/.test(c)) { pushSpace(); i++; continue; }
     if (c === '-' && d === '-') { while (i < n && sql[i] !== '\n') i++; pushSpace(); continue; }
     if (c === '/' && d === '*') { const e = sql.indexOf('*/', i + 2); i = e < 0 ? n : e + 2; pushSpace(); continue; }
     if (c === "'" || c === '"') {
@@ -46,7 +47,8 @@ export function splitSqlStatements(sql: string): string[] {
       let j = i; while (j < n && /[A-Za-z0-9_$]/.test(sql[j]!)) j++;
       const word = sql.slice(i, j); const up = word.toUpperCase();
       if (firstWords.length < 3) { firstWords.push(up); if (firstWords[0] === 'CREATE' && (firstWords[1] === 'TRIGGER' || (firstWords[1] === 'TEMP' || firstWords[1] === 'TEMPORARY') && firstWords[2] === 'TRIGGER')) isTrigger = true; }
-      if (isTrigger) {
+      // A qualified column such as NEW.end is an identifier, not a trigger terminator.
+      if (isTrigger && !cur.trimEnd().endsWith('.')) {
         if (up === 'BEGIN' && !inBody) inBody = true;
         else if (inBody && up === 'CASE') caseDepth++;
         else if (inBody && up === 'END') { if (caseDepth > 0) caseDepth--; else { inBody = false; bodyClosed = true; } }

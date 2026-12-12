@@ -1,4 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="ic_launcher_background">#0B3FA8</color>
+    <color name="chess_brand_midnight">#1C1C3C</color>
+    <color name="chess_brand_midnight_soft">#34345C</color>
+    <color name="chess_brand_orange">#FF8C42</color>
+    <color name="chess_brand_orange_light">#FFB07A</color>
+    <color name="chess_shell_background">#FFF8F1</color>
+    <color name="chess_shell_text">@color/chess_brand_midnight</color>
+    <color name="chess_shell_text_secondary">#5B5B76</color>
+    <color name="ic_launcher_background">@color/chess_brand_midnight</color>
+    <bool name="chess_shell_light_bars">true</bool>
 </resources>

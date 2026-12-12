@@ -12,6 +12,11 @@ Add a section as part of the work, not on release day: a tag with no section her
 ## v1.0.17
 
 - The update screen shows a short list of what is new, and nothing else.
+- Chess Boy opens with a new look, simpler menus and clearer coaching.
+- Start with lessons and real puzzles, replay misses, and track your repeat rounds.
+- Review your games, save your ideas and compare several moves in the Analysis Lab.
+- Practise openings through to the middlegame and sharpen your play against the clock.
+- Sign in with Google to save and restore progress across your devices.
 
 ## v1.0.16
 

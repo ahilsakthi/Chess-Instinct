@@ -291,7 +291,6 @@ const SCREENS = [
   { name: 'Today', open: async () => { await nav('Today'); await sleep(600); } },
   { name: 'Train', open: async () => { await nav('Train'); await sleep(500); } },
   { name: 'Progress', open: async () => { await nav('Progress'); await sleep(800); } },
-  { name: 'Profile', open: async () => { await nav('Profile'); await sleep(800); } },
   { name: 'Settings', open: async () => { await nav('Today'); await sleep(400); await clickLabel('Settings'); await sleep(700); } },
   { name: 'Train > Openings (my sets)', open: openOpenings },
   { name: 'Train > Openings > Practice', open: async () => { await openOpeningsTab('Practice'); } },

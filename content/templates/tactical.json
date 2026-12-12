@@ -13,7 +13,7 @@
       "code": "HANGING_PIECE",
       "tier": "*",
       "phase": "*",
-      "text": "{{played_move_san}} was {{tier_label}}. It left a piece hanging. A hanging piece is one that can be captured without a fair trade in return. {{#refutation_line}}The engine shows the punishment: {{refutation_line}}.{{/refutation_line}} This cost about {{win_prob_drop}}% of your winning chances."
+      "text": "{{played_move_san}} was {{tier_label}}. It left a piece hanging. A hanging piece is one that can be captured without a fair trade in return. {{#refutation_line}}The engine's reply: {{refutation_line}}.{{/refutation_line}} The engine's chance estimate fell by {{win_prob_drop}} points out of 100."
     },
     {
       "id": "tac.hanging_piece.l2",
@@ -57,7 +57,7 @@
       "code": "FORK",
       "tier": "*",
       "phase": "*",
-      "text": "{{played_move_san}} was {{tier_label}}. It allowed a fork. A fork is one piece attacking two of yours at once, so you can only save one. {{#refutation_line}}The engine shows the punishment: {{refutation_line}}.{{/refutation_line}} This cost about {{win_prob_drop}}% of your winning chances."
+      "text": "{{played_move_san}} was {{tier_label}}. It allowed a fork. A fork is one piece attacking two of yours at once, so you can only save one. {{#refutation_line}}The engine's reply: {{refutation_line}}.{{/refutation_line}} The engine's chance estimate fell by {{win_prob_drop}} points out of 100."
     },
     {
       "id": "tac.fork.l2",
@@ -101,7 +101,7 @@
       "code": "PIN",
       "tier": "*",
       "phase": "*",
-      "text": "{{played_move_san}} was {{tier_label}}. It allowed a pin. A pin means one of your pieces cannot move, or should not move, because a more valuable piece (often the king) stands behind it on the same line. {{#refutation_line}}The engine shows the punishment: {{refutation_line}}.{{/refutation_line}} This cost about {{win_prob_drop}}% of your winning chances."
+      "text": "{{played_move_san}} was {{tier_label}}. It allowed a pin. A pin means one of your pieces cannot move, or should not move, because a more valuable piece (often the king) stands behind it on the same line. {{#refutation_line}}The engine's reply: {{refutation_line}}.{{/refutation_line}} The engine's chance estimate fell by {{win_prob_drop}} points out of 100."
     },
     {
       "id": "tac.pin.l2",
@@ -123,7 +123,7 @@
       "code": "PIN",
       "tier": "*",
       "phase": "*",
-      "text": "Before moving, check the lines through your king and queen. If an enemy bishop, rook or queen can reach that line, step off it or put a defended piece in between. {{#threat_move_san}}Your opponent was already preparing {{threat_move_san}}, aimed at {{threat_square}}.{{/threat_move_san}}"
+      "text": "Before moving, check the lines through your king and queen. If an enemy bishop, rook or queen can reach that line, check whether you can step off the line, capture the attacker, or block safely. A blocking piece can also become pinned. {{#threat_move_san}}Your opponent was already preparing {{threat_move_san}}, aimed at {{threat_square}}.{{/threat_move_san}}"
     },
     {
       "id": "tac.pin.l4",
@@ -145,7 +145,7 @@
       "code": "SKEWER",
       "tier": "*",
       "phase": "*",
-      "text": "{{played_move_san}} was {{tier_label}}. It allowed a skewer. A skewer is an attack on a valuable piece along a line; when it steps away, the piece behind it is captured. It is a pin in reverse. {{#refutation_line}}The engine shows the punishment: {{refutation_line}}.{{/refutation_line}} This cost about {{win_prob_drop}}% of your winning chances."
+      "text": "{{played_move_san}} was {{tier_label}}. It allowed a skewer. A skewer is an attack on a valuable piece along a line; when it steps away, the piece behind it is captured. It is a pin in reverse. {{#refutation_line}}The engine's reply: {{refutation_line}}.{{/refutation_line}} The engine's chance estimate fell by {{win_prob_drop}} points out of 100."
     },
     {
       "id": "tac.skewer.l2",
@@ -189,7 +189,7 @@
       "code": "DISCOVERED_ATTACK",
       "tier": "*",
       "phase": "*",
-      "text": "{{played_move_san}} was {{tier_label}}. It allowed a discovered attack. That is when one enemy piece moves out of the way and uncovers an attack by the piece behind it, so two threats appear in one move. {{#refutation_line}}The engine shows the punishment: {{refutation_line}}.{{/refutation_line}} This cost about {{win_prob_drop}}% of your winning chances."
+      "text": "{{played_move_san}} was {{tier_label}}. It allowed a discovered attack. That is when one enemy piece moves out of the way and uncovers an attack by the piece behind it, so two threats appear in one move. {{#refutation_line}}The engine's reply: {{refutation_line}}.{{/refutation_line}} The engine's chance estimate fell by {{win_prob_drop}} points out of 100."
     },
     {
       "id": "tac.discovered_attack.l2",
@@ -233,7 +233,7 @@
       "code": "BACK_RANK_WEAKNESS",
       "tier": "*",
       "phase": "*",
-      "text": "{{played_move_san}} was {{tier_label}}. It exposed a back-rank weakness. Your king was stuck on its first rank behind its own pawns, so a rook or queen check along that rank can be deadly. {{#refutation_line}}The engine shows the punishment: {{refutation_line}}.{{/refutation_line}} This cost about {{win_prob_drop}}% of your winning chances."
+      "text": "{{played_move_san}} was {{tier_label}}. It exposed a back-rank weakness. Your king was stuck on its first rank behind its own pawns, so a rook or queen check along that rank can be deadly. {{#refutation_line}}The engine's reply: {{refutation_line}}.{{/refutation_line}} The engine's chance estimate fell by {{win_prob_drop}} points out of 100."
     },
     {
       "id": "tac.back_rank_weakness.l2",
@@ -255,7 +255,7 @@
       "code": "BACK_RANK_WEAKNESS",
       "tier": "*",
       "phase": "*",
-      "text": "Before moving a rook or queen off your back rank, ask: \"Who guards my first rank now?\" A quiet pawn move earlier, giving the king an escape square (often called luft), removes this danger for the whole game. {{#threat_move_san}}Your opponent was already eyeing {{threat_move_san}}, aimed at {{threat_square}}.{{/threat_move_san}}"
+      "text": "Before moving a rook or queen off your back rank, ask: \"Who guards my first rank now?\" A safe pawn move can give your king an escape square. Check that the square is not attacked and watch for new mating threats. {{#threat_move_san}}Your opponent was already eyeing {{threat_move_san}}, aimed at {{threat_square}}.{{/threat_move_san}}"
     },
     {
       "id": "tac.back_rank_weakness.l4",
@@ -321,7 +321,7 @@
       "code": "OVERLOADED_DEFENDER",
       "tier": "*",
       "phase": "*",
-      "text": "{{played_move_san}} was {{tier_label}}. It left an overloaded defender. That is one of your pieces with two guarding jobs at once, so it cannot do both. {{#refutation_line}}The engine shows the punishment: {{refutation_line}}.{{/refutation_line}} This cost about {{win_prob_drop}}% of your winning chances."
+      "text": "{{played_move_san}} was {{tier_label}}. It left an overloaded defender. That is one of your pieces with two guarding jobs at once, so it cannot do both. {{#refutation_line}}The engine's reply: {{refutation_line}}.{{/refutation_line}} The engine's chance estimate fell by {{win_prob_drop}} points out of 100."
     },
     {
       "id": "tac.overloaded_defender.l2",
@@ -365,7 +365,7 @@
       "code": "HANGING_PIECE",
       "tier": "BLUNDER",
       "phase": "*",
-      "text": "{{played_move_san}} was {{tier_label}}. It simply gives away material: a piece can now be taken for free or for much less than it is worth. {{#refutation_line}}Watch: {{refutation_line}}.{{/refutation_line}} Your winning chances dropped by about {{win_prob_drop}}%."
+      "text": "{{played_move_san}} was {{tier_label}}. It simply gives away material: a piece can now be taken for free or for much less than it is worth. {{#refutation_line}}Watch: {{refutation_line}}.{{/refutation_line}} The engine's chance estimate fell by {{win_prob_drop}} points out of 100."
     },
     {
       "id": "tac.mate_threat.l1.blunder",

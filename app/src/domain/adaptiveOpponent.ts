@@ -8,12 +8,11 @@ import type { Color, EngineProfile } from '../shared/types';
 
 export type GameOutcome = 'WIN' | 'DRAW' | 'LOSS';
 
-// D-27 ("game difficulty should be high"): the opponent starts well above the player, never drops below +300,
-// climbs fast on wins and eases off only slowly on losses.
-export const START_OFFSET = 500;
-export const MIN_OFFSET = 300;
+// Approved replacement for D-27: a learning opponent starts150 above the player and can settle at the same rating.
+export const START_OFFSET = 150;
+export const MIN_OFFSET = 0;
 export const MAX_OFFSET = 1100;
-export const OFFSET_DELTA: Record<GameOutcome, number> = { WIN: 150, DRAW: 20, LOSS: -25 };
+export const OFFSET_DELTA: Record<GameOutcome, number> = { WIN: 50, DRAW: 20, LOSS: -50 };
 /** Offsets above this leave the strength-limited Club+ step and play Master (full-strength engine, shorter search). */
 export const MASTER_FROM_OFFSET = 700;
 /** Offsets above this play Hard-Apex (full strength, longest search, draw refusal, tablebase). */
@@ -86,7 +85,7 @@ export function opponentFor(ratingIn: number, offset: number): AdaptiveOpponent 
   const rating = Number.isFinite(ratingIn) ? Math.min(MAX_RATING, Math.max(MIN_RATING, ratingIn)) : FALLBACK_RATING;
   const o = Math.min(MAX_OFFSET, Math.max(MIN_OFFSET, Math.round(Number.isFinite(offset) ? offset : START_OFFSET)));
   const target = Math.round(rating + o);
-  if (o <= 150) return { profile: 'LADDER_SPARRING_HUMANLIKE', strengthCap: target, offset: o, approxElo: target }; // legacy low band, unreachable with MIN_OFFSET 300
+  if (o <= 150 && target <= CLUB_PLUS_MAX_TARGET) return { profile: 'LADDER_SPARRING_HUMANLIKE', strengthCap: target, offset: o, approxElo: target };
   if (o <= MASTER_FROM_OFFSET && target <= CLUB_PLUS_MAX_TARGET) return { profile: 'LADDER_CLUB_PLUS', strengthCap: target, offset: o, approxElo: target };
   if (o <= APEX_FROM_OFFSET && target <= CLUB_PLUS_MAX_TARGET) return { profile: 'LADDER_MASTER', strengthCap: undefined, offset: o, approxElo: target };
   return { profile: 'LADDER_HARD_APEX', strengthCap: undefined, offset: o, approxElo: Math.max(target, 2800) };

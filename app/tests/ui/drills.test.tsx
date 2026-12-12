@@ -15,6 +15,14 @@ beforeEach(() => resetUiStores());
 const PZ = '2r3k1/5ppp/8/8/8/8/3R1PPP/3R2K1 w - - 1 2';
 
 describe('DrillBoard multi-move', () => {
+  test('the final opponent reply is played before a complete line is graded', async () => {
+    const rec = recorder();
+    const complete = vi.fn(async () => ({ correct: true, text: 'Finished' }));
+    renderUi(<DrillBoard fen="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1" playerColor="WHITE" onStep={async () => ({ done: true, replyUci: 'e7e5' })} onComplete={complete} />, { adapter: rec.factory });
+    await act(async () => { rec.last().movable!.events!.after!('e2', 'e4', {} as never); });
+    expect(complete).toHaveBeenCalledWith(['e2e4', 'e7e5']);
+    expect(rec.last().fen).toMatch(/4p3\/4P3/);
+  });
   test('replies are auto-played and the whole line is graded at the end', async () => {
     const rec = recorder();
     const onStep = vi.fn(async (line: string[]) => (line.length === 1 ? { replyUci: 'c8d8', done: false } : { replyUci: null, done: true }));
@@ -62,20 +70,23 @@ describe('screen entry points', () => {
 
   test('tapping an opening set opens that set\'s drill, and an empty set says why', async () => {
     const s = createDemoServices({ online: () => true });
-    renderUi(<OpeningsScreen />, { services: s });
+    const first = renderUi(<OpeningsScreen />, { services: s });
     // The set row is a button, not a div: a thumb tap on the row is what opens the drill on the phone.
     const row = await screen.findByRole('button', { name: /^Practise Open Games/ });
     fireEvent.click(row);
-    expect(await screen.findByText(/Before you drill this line/)).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Got it, start the drill' }));
-    expect(await screen.findByText(/Practising Open Games/)).toBeTruthy();
+    expect(await screen.findByText('Learn this move')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Show move' }));
+    expect(await screen.findByText('Nc6')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    expect(await screen.findByText('1 new move learned. It will come back for recall.')).toBeTruthy();
+    first.unmount();
     resetUiStores();
     renderUi(<OpeningsScreen />, { services: createDemoServices({ online: () => true }) });
     fireEvent.click(await screen.findByRole('button', { name: /^Practise Dutch/ }));
     expect(await screen.findByText(/Nothing due in Dutch/)).toBeTruthy();
     expect(await screen.findByText(/none of them are due today/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Practise all my sets instead' }));
-    expect(await screen.findByText(/Before you drill this line/)).toBeTruthy();
+    expect(await screen.findByText('Learn this move')).toBeTruthy();
   });
 
   test('Middlegame shows structure playbooks and the weekly check; Endgames shows sparring results', async () => {

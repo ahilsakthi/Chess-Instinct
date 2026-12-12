@@ -1,5 +1,5 @@
 // Content model for Claude-authored training content (BRD §3.10, FR-MID-08) and its loader.
-// Every content file under content/** (except content/templates/** and generated reports) has the shape
+// Advanced training item packs use the shape below. The beginner assets have separate runtime schemas.
 //   { "schema": "gmf-content/1", "items": ContentItemDoc[] }
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
@@ -85,6 +85,7 @@ export interface LoadResult { items: LoadedItem[]; errors: string[] }
 /** Files under content/ that are not content items. */
 const SKIP_FILES = new Set(['eval_wording.json', 'tablebase_results.json', 'verify_report.json']);
 const SKIP_DIRS = new Set(['templates', 'packs', 'fixtures', '.reports']);
+const BEGINNER_ASSETS = new Set(['learn/curriculum.json', 'learn/openings.json', 'learn/practice.json']);
 
 export function canonicalJson(v: unknown): string {
   if (Array.isArray(v)) return `[${v.map(canonicalJson).join(',')}]`;
@@ -116,6 +117,7 @@ export function loadContent(contentDir: string): LoadResult {
   const seen = new Map<string, string>();
   for (const f of files) {
     const rel = relative(contentDir, f).split(sep).join('/');
+    if (BEGINNER_ASSETS.has(rel)) continue;
     let j: { schema?: string; items?: unknown };
     try { j = JSON.parse(readFileSync(f, 'utf8')); } catch (e) { errors.push(`${rel}: invalid JSON (${(e as Error).message})`); continue; }
     if (j.schema !== CONTENT_SCHEMA || !Array.isArray(j.items)) { errors.push(`${rel}: expected {"schema":"${CONTENT_SCHEMA}","items":[...]}`); continue; }

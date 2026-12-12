@@ -3,12 +3,9 @@
 import { splitSqlStatements } from '../../src/data/sqlSplit';
 import { openSqlJsDb } from '../../src/data/sqljsDb';
 import { migrate, SCHEMA_VERSION } from '../../src/data/migrate';
-import m1 from '../../src/data/migrations/001_initial.sql?raw';
-import m2 from '../../src/data/migrations/002_zero_takeback_guards.sql?raw';
-import m3 from '../../src/data/migrations/003_bridge_cap_end.sql?raw';
-import m4 from '../../src/data/migrations/004_replace_guards.sql?raw';
-import m5 from '../../src/data/migrations/005_woodpecker_set_delete_guard.sql?raw';
-import m6 from '../../src/data/migrations/006_insert_guards_no_pragma.sql?raw';
+
+const migrationFiles = import.meta.glob<string>('../../src/data/migrations/*.sql', { eager: true, query: '?raw', import: 'default' });
+const migrations = Object.keys(migrationFiles).sort().map((file) => migrationFiles[file]!);
 
 // Faithful port of the plugin's UtilsSQLite.getStatementsArray (what execute() does to its input).
 function pluginSplit(sql: string): string[] {
@@ -26,6 +23,22 @@ describe('splitSqlStatements', () => {
   it('keeps semicolons, -- and end; inside string literals', () => {
     expect(splitSqlStatements("INSERT INTO a VALUES ('x; -- y end;');SELECT 'it''s;'")).toEqual(["INSERT INTO a VALUES ('x; -- y end;')", "SELECT 'it''s;'"]);
   });
+  it('preserves whitespace inside literals and quoted identifiers', async () => {
+    const script = "CREATE TABLE a (\"two  words\" TEXT); INSERT INTO a VALUES ('two  spaces\nand a tab\t!');";
+    const db = await openSqlJsDb();
+    try {
+      for (const statement of splitSqlStatements(script)) await db.exec(statement);
+      expect(await db.get('SELECT "two  words" AS value FROM a')).toEqual({ value: 'two  spaces\nand a tab\t!' });
+    } finally { await db.close(); }
+  });
+  it('does not close a trigger at a qualified END identifier', async () => {
+    const script = 'CREATE TABLE a (end INTEGER); CREATE TABLE history (value INTEGER); CREATE TRIGGER t AFTER INSERT ON a BEGIN INSERT INTO history VALUES (NEW.end); INSERT INTO history VALUES (CASE WHEN NEW.end > 1 THEN 2 ELSE 0 END); END; INSERT INTO a VALUES (3);';
+    const db = await openSqlJsDb();
+    try {
+      for (const statement of splitSqlStatements(script)) await db.exec(statement);
+      expect(await db.all('SELECT value FROM history')).toEqual([{ value: 3 }, { value: 2 }]);
+    } finally { await db.close(); }
+  });
   it('keeps a trigger body as one statement', () => {
     const t = 'CREATE TRIGGER g BEFORE DELETE ON a BEGIN SELECT RAISE(ABORT,\'no\'); SELECT 1; END;\nSELECT 2;';
     const out = splitSqlStatements(t);
@@ -38,7 +51,8 @@ describe('splitSqlStatements', () => {
     expect(() => splitSqlStatements('CREATE TRIGGER g BEFORE DELETE ON a BEGIN SELECT 1;')).toThrow();
   });
   it('every migration statement is non-empty and survives the plugin splitter as exactly one non-empty piece', () => {
-    for (const [n, sql] of [m1, m2, m3, m4, m5, m6].entries()) {
+    expect(migrations).toHaveLength(SCHEMA_VERSION);
+    for (const [n, sql] of migrations.entries()) {
       const stmts = splitSqlStatements(sql);
       expect(stmts.length, `migration ${n + 1}`).toBeGreaterThan(0);
       for (const s of stmts) {
@@ -51,7 +65,7 @@ describe('splitSqlStatements', () => {
   });
   it('running the split statements one by one yields the same schema version as migrate()', async () => {
     const db = await openSqlJsDb();
-    for (const sql of [m1, m2, m3, m4, m5, m6]) for (const s of splitSqlStatements(sql)) await db.exec(s);
+    for (const sql of migrations) for (const statement of splitSqlStatements(sql)) await db.exec(statement);
     await db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     const ref = await openSqlJsDb();
     await migrate(ref);

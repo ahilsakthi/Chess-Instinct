@@ -8,7 +8,7 @@
 import type { Db, IdSource, TimeSource } from '../shared/platform';
 import type { Color } from '../shared/types';
 import type { Game, PgnNodeData } from 'chessops/pgn';
-import { mainlinePlies, parsePgnGames, type PgnPly } from './srsScheduler';
+import { fenOf, mainlinePlies, parsePgnGames, playUci, positionFromFen, START_FEN, type PgnPly } from './srsScheduler';
 
 export const DOSSIER_TREE_PLIES = 16;
 export const MIN_LINE_GAMES = 2;
@@ -16,15 +16,15 @@ export const MIN_LINE_PLIES = 2;
 export const MAX_WEAK_LINES = 5;
 export const KILL_PREP_MINUTES = 30;
 
-export interface OpeningTreeNode { san: string; uci: string; ply: number; fenAfter: string; games: number; opponentPoints: number; ecos: Record<string, number>; children: OpeningTreeNode[] }
-export interface WeakLine { opponentColor: Color; sanLine: string[]; uciLine: string[]; fen: string; games: number; opponentScorePct: number; eco: string | null }
+export interface OpeningTreeNode { san: string; uci: string; ply: number; fenBefore: string; fenAfter: string; games: number; opponentPoints: number; ecos: Record<string, number>; children: OpeningTreeNode[] }
+export interface WeakLine { opponentColor: Color; sanLine: string[]; uciLine: string[]; startFen: string; fen: string; games: number; opponentScorePct: number; eco: string | null }
 export interface ClockProfile {
   gamesWithClocks: number;
   avgSecondsPerMove?: { opening: number | null; middlegame: number | null; endgame: number | null };
   timeTroubleRate?: number;
   avgClockPctAtMove20?: number | null;
 }
-export interface KillPrepDrill { kind: 'WEAK_LINE' | 'EXPECTED_LINE' | 'CLOCK_PLAN'; playerColor: Color | null; fen: string | null; sanLine: string[]; uciLine: string[]; minutes: number; note: string }
+export interface KillPrepDrill { kind: 'WEAK_LINE' | 'EXPECTED_LINE' | 'CLOCK_PLAN'; playerColor: Color | null; fen: string | null; startFen?: string; sanLine: string[]; uciLine: string[]; minutes: number; note: string }
 export interface Dossier {
   id: string; opponentName: string; lichessUsername: string | null; gamesAnalyzed: number;
   trees: { asWhite: OpeningTreeNode[]; asBlack: OpeningTreeNode[] };
@@ -57,8 +57,8 @@ export function buildOpeningTree(games: OpponentGame[], color: Color, depth = DO
   for (const g of games.filter((x) => x.opponentColor === color)) {
     let level = roots;
     for (const p of g.plies.slice(0, depth)) {
-      let n = level.find((c) => c.uci === p.uci);
-      if (!n) { n = { san: p.san, uci: p.uci, ply: p.ply, fenAfter: p.fenAfter, games: 0, opponentPoints: 0, ecos: {}, children: [] }; level.push(n); }
+      let n = level.find((c) => c.uci === p.uci && c.fenBefore === p.fenBefore);
+      if (!n) { n = { san: p.san, uci: p.uci, ply: p.ply, fenBefore: p.fenBefore, fenAfter: p.fenAfter, games: 0, opponentPoints: 0, ecos: {}, children: [] }; level.push(n); }
       n.games++;
       n.opponentPoints += g.opponentPoints ?? 0.5;
       if (g.eco) n.ecos[g.eco] = (n.ecos[g.eco] ?? 0) + 1;
@@ -82,7 +82,7 @@ export function weakestLines(trees: { color: Color; roots: OpeningTreeNode[] }[]
       for (const n of ns) {
         const p = [...path, n];
         if (p.length >= MIN_LINE_PLIES && n.games >= MIN_LINE_GAMES) {
-          cands.push({ opponentColor: color, sanLine: p.map((x) => x.san), uciLine: p.map((x) => x.uci), fen: n.fenAfter, games: n.games,
+          cands.push({ opponentColor: color, sanLine: p.map((x) => x.san), uciLine: p.map((x) => x.uci), startFen: p[0]!.fenBefore, fen: n.fenAfter, games: n.games,
             opponentScorePct: Math.round((1000 * n.opponentPoints) / n.games) / 10, eco: topEco(n.ecos) });
         }
         walk(n.children, p);
@@ -95,7 +95,7 @@ export function weakestLines(trees: { color: Color; roots: OpeningTreeNode[] }[]
   const chosen: WeakLine[] = [];
   for (const c of cands) {
     if (chosen.length >= max) break;
-    if (chosen.some((x) => x.opponentColor === c.opponentColor && (isPrefix(x.uciLine, c.uciLine) || isPrefix(c.uciLine, x.uciLine)))) continue;
+    if (chosen.some((x) => x.opponentColor === c.opponentColor && x.startFen === c.startFen && (isPrefix(x.uciLine, c.uciLine) || isPrefix(c.uciLine, x.uciLine)))) continue;
     chosen.push(c);
   }
   return chosen;
@@ -141,14 +141,14 @@ function mostFrequentLine(roots: OpeningTreeNode[], plies = 6): OpeningTreeNode[
 
 export function killPrepDrills(weak: WeakLine[], trees: { color: Color; roots: OpeningTreeNode[] }[], clocks: ClockProfile): KillPrepDrill[] {
   const drills: KillPrepDrill[] = weak.slice(0, 4).map((w) => ({
-    kind: 'WEAK_LINE', playerColor: other(w.opponentColor), fen: w.fen, sanLine: w.sanLine, uciLine: w.uciLine, minutes: 6,
+    kind: 'WEAK_LINE', playerColor: other(w.opponentColor), fen: w.fen, startFen: w.startFen, sanLine: w.sanLine, uciLine: w.uciLine, minutes: 6,
     note: `Opponent scores ${w.opponentScorePct}% in ${w.games} games after ${w.sanLine.join(' ')}${w.eco ? ` (${w.eco})` : ''}. Steer here and drill the critical position.`,
   }));
   for (const { color, roots } of trees) {
     const line = mostFrequentLine(roots);
     if (!line.length) continue;
     const last = line[line.length - 1]!;
-    drills.push({ kind: 'EXPECTED_LINE', playerColor: other(color), fen: last.fenAfter, sanLine: line.map((n) => n.san), uciLine: line.map((n) => n.uci), minutes: 3,
+    drills.push({ kind: 'EXPECTED_LINE', playerColor: other(color), fen: last.fenAfter, startFen: line[0]!.fenBefore, sanLine: line.map((n) => n.san), uciLine: line.map((n) => n.uci), minutes: 3,
       note: `Most frequent line with ${color === 'WHITE' ? 'White' : 'Black'} (${last.games} games): ${line.map((n) => n.san).join(' ')}. Review your prepared answer.` });
   }
   if ((clocks.timeTroubleRate ?? 0) >= 0.3) {
@@ -160,6 +160,41 @@ export function killPrepDrills(weak: WeakLine[], trees: { color: Color; roots: O
   while (total > KILL_PREP_MINUTES) { const d = drills.pop()!; total -= d.minutes; if (total < KILL_PREP_MINUTES) { d.minutes = KILL_PREP_MINUTES - total; drills.push(d); total = KILL_PREP_MINUTES; } }
   if (total < KILL_PREP_MINUTES) drills[0]!.minutes += KILL_PREP_MINUTES - total;
   return drills;
+}
+
+/** Returns only replayable paths. Older dossiers lack a start FEN, so use the standard start only if replay verifies it. */
+export function playableKillPrep(drills: KillPrepDrill[]): Omit<KillPrepDrill, 'startFen'>[] {
+  return drills.flatMap((drill) => {
+    if (!drill || typeof drill.note !== 'string' || !Number.isFinite(drill.minutes) || drill.minutes <= 0) return [];
+    const { startFen, ...view } = drill;
+    if (view.kind === 'CLOCK_PLAN') return [view];
+    if (view.kind !== 'WEAK_LINE' && view.kind !== 'EXPECTED_LINE') return [];
+    if (typeof view.fen !== 'string' || (view.playerColor !== 'WHITE' && view.playerColor !== 'BLACK') ||
+      !Array.isArray(view.uciLine) || !Array.isArray(view.sanLine) || !view.uciLine.length || view.sanLine.length !== view.uciLine.length) return [];
+    try {
+      const start = startFen ?? START_FEN;
+      const position = positionFromFen(start);
+      const sanLine = [];
+      for (const uci of view.uciLine) {
+        const move = playUci(position, uci);
+        if (!move) return [];
+        sanLine.push(move.san);
+      }
+      const matches = fenOf(position) === view.fen && sanLine.every((san, index) => san === view.sanLine[index]);
+      return matches ? [{ ...view, fen: start }] : [];
+    } catch {
+      return [];
+    }
+  });
+}
+
+export async function storedKillPrep(db: Db, dossierId: string): Promise<Omit<KillPrepDrill, 'startFen'>[]> {
+  const row = await db.get<{ recommended_kill_prep: string }>('SELECT recommended_kill_prep FROM opponent_dossiers WHERE id = ?', [dossierId]);
+  if (!row) throw new Error('This opponent dossier was not found.');
+  const drills: unknown = JSON.parse(row.recommended_kill_prep);
+  const playable = Array.isArray(drills) ? playableKillPrep(drills) : [];
+  if (!playable.length) throw new Error('This dossier has no replayable drills. Build it again from the opponent’s games.');
+  return playable;
 }
 
 export interface BuildDossierInput { opponentName: string; lichessUsername?: string | null; fideId?: string | null; pgnText?: string; games?: Game<PgnNodeData>[] }

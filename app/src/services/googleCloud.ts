@@ -1,0 +1,375 @@
+import type { Connectivity, Db, HttpResponse, IdSource, TimeSource } from '../shared/platform';
+import { cryptoIds, systemTime } from '../shared/platform';
+import type { CloudErrorEvent, CloudRow, CloudSnapshot, GoogleAuth, GoogleAuthorizedRequest, GoogleCloudStatus } from '../shared/types';
+import { AccountService, ActiveAccountGameError, LocalProgressChangedError, canonicalJson, compatibleCloudSnapshot,snapshotHash,yieldForCloudWork } from './accountService';
+import { SCHEMA_VERSION } from '../data/migrate';
+import { moveAccuracy } from '../integration/realTraining';
+
+const DRIVE = 'https://www.googleapis.com/drive/v3/files';
+const UPLOAD = 'https://www.googleapis.com/upload/drive/v3/files';
+const SHEETS = 'https://sheets.googleapis.com/v4/spreadsheets';
+const FOLDER_MIME = 'application/vnd.google-apps.folder';
+const SHEET_MIME = 'application/vnd.google-apps.spreadsheet';
+const ERROR_LIMIT = 500;
+const GAME_HEADERS = ['date', 'time', 'game type', 'opponent', 'result', 'moves', 'accuracy', 'minutes', 'rating after'];
+const ERROR_HEADERS = ['time', 'build number', 'screen', 'what failed', 'short message'];
+
+interface Envelope { format: 'chess-instinct-cloud/1'; snapshot: CloudSnapshot; errors: CloudErrorEvent[]; gameRatings: Record<string, number | null>; }
+interface SyncRow { folder_id: string | null; file_id: string | null; sheet_id: string | null; base_hash: string | null; etag: string | null; cloud_saved_at: string | null; retry_until: string | null; retry_mandatory: number; retry_attempts: number; restore_pending:number; }
+interface OutboxRow { operation_key: string; revision: number; }
+interface RemoteFile { id: string; }
+interface RemoteSave { id: string; etag: string; envelope: Envelope; needsSchemaUpgrade:boolean; }
+class CloudHttpError extends Error {
+  constructor(readonly status: number,readonly rateLimited: boolean,readonly retryAt: number | null) { super(`Google could not finish the save (${status}). Your games are still on this phone.`); }
+}
+/** HTTP Retry-After can be an integer number of seconds or an HTTP-date. Never shorten a valid server delay. */
+function retryAfter(response: HttpResponse,now: number): number | null {
+  const value=Object.entries(response.headers).find(([key]) => key.toLowerCase()==='retry-after')?.[1]?.trim();
+  if(!value) return null;
+  const deadline=/^\d+$/.test(value) ? now+Number(value)*1000 : Date.parse(value);
+  return Number.isFinite(deadline) && deadline>now && deadline<=8640000000000000 ? deadline : null;
+}
+function rateLimited(response: HttpResponse): boolean {
+  if(response.status===429) return true;
+  if(response.status!==403) return false;
+  try {
+    const error=JSON.parse(response.body) as { error?: { errors?: Array<{ reason?: string }> } };
+    return error.error?.errors?.some((entry) => ['rateLimitExceeded','userRateLimitExceeded'].includes(entry.reason ?? '')) ?? false;
+  } catch { return false; }
+}
+
+export function scrubCloudErrorText(message: string, max = 240): string {
+  return message.replace(/Bearer\s+\S+|(?:ya29\.|lip_|liph_|1\/\/)[A-Za-z0-9_./-]+/gi, '[sign-in secret removed]')
+    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[email removed]')
+    .replace(/(?:\+?\d[\d ().-]{7,}\d)/g, '[number removed]').replace(/[\r\n]+/g, ' ').slice(0, max);
+}
+const cleanMessage = scrubCloudErrorText;
+function errorsById(...groups: CloudErrorEvent[][]): CloudErrorEvent[] {
+  const byId = new Map<string, CloudErrorEvent>();
+  for (const group of groups) for (const error of group) {
+    if (!error || typeof error.id !== 'string' || !Number.isFinite(Date.parse(error.time))) throw new Error('The cloud error log is damaged');
+    byId.set(error.id, { id: error.id.slice(0, 160), time: error.time, build: cleanMessage(String(error.build), 40), screen: cleanMessage(String(error.screen), 80), action: cleanMessage(String(error.action), 120), message: cleanMessage(String(error.message)) });
+  }
+  return [...byId.values()].sort((a, b) => a.time.localeCompare(b.time) || a.id.localeCompare(b.id)).slice(-ERROR_LIMIT);
+}
+
+export interface GoogleCloudServiceDeps {
+  db: Db;
+  accounts: AccountService;
+  auth: GoogleAuth;
+  connectivity: Connectivity;
+  buildNumber: string;
+  time?: TimeSource;
+  ids?: IdSource;
+}
+
+export class GoogleCloudService {
+  private readonly time: TimeSource;
+  private readonly ids: IdSource;
+  private state: GoogleCloudStatus = { phase: 'SIGNED_OUT', pending: 0, savedAt: null, sheetUrl: null };
+  private listeners = new Set<(status: GoogleCloudStatus) => void>();
+  private inFlight: Promise<GoogleCloudStatus> | null = null;
+  private localRevision = 0;
+  private retryUntil = 0;
+  private resolving = false;
+  private manualRequested = false;
+  private autoCooldownSkipped = false;
+  private conflictHashes: { phone: string; cloud: string } | null = null;
+  private resolution: ({ choice: 'PHONE' | 'CLOUD' } & { phone: string; cloud: string }) | null = null;
+  constructor(private readonly deps: GoogleCloudServiceDeps) { this.time = deps.time ?? systemTime; this.ids = deps.ids ?? cryptoIds; }
+  status(): GoogleCloudStatus { return structuredClone(this.state); }
+  /** Root schedules at most one background retry; deadlines are also persisted per account across restarts. */
+  nextRetryAt(): string | null { return this.retryUntil>this.time.nowMs() ? new Date(this.retryUntil).toISOString() : null; }
+  subscribe(listener: (status: GoogleCloudStatus) => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
+  private set(patch: Partial<GoogleCloudStatus>): void {
+    this.state = { ...this.state, ...patch };
+    for (const listener of this.listeners) { try { listener(this.status()); } catch { /* a view cannot interrupt a durable save */ } }
+  }
+  private async currentPlayer(): Promise<string> { const current = await this.deps.accounts.current(); if (!current) throw new Error('Sign in to save your games'); return current.playerId; }
+  private async pending(playerId: string): Promise<number> { return Number((await this.deps.db.get<{ count: number }>('SELECT COUNT(*) count FROM cloud_outbox WHERE player_id=?', [playerId]))?.count ?? 0); }
+  private async enqueue(tx: Db, playerId: string, key: string): Promise<void> {
+    await tx.run(`INSERT INTO cloud_outbox(player_id,operation_key,revision,created_at) VALUES(?,?,1,?)
+      ON CONFLICT(player_id,operation_key) DO UPDATE SET revision=cloud_outbox.revision+1`, [playerId, key, this.time.nowIso()]);
+  }
+  /** This lease is purely local. A foreground result must never wait for an account's remote HTTP lease. */
+  private async localAccount<T>(work: (tx: Db, playerId: string) => Promise<T>): Promise<T> {
+    const result = await this.deps.db.transaction(async (tx) => {
+      const owner = await tx.get<{ player_id: string }>('SELECT player_id FROM cloud_session WHERE id=1 AND signed_in=1');
+      if (!owner) throw new Error('Sign in to save your games');
+      const value = await work(tx, owner.player_id);
+      const pending = Number((await tx.get<{ count: number }>('SELECT COUNT(*) count FROM cloud_outbox WHERE player_id=?', [owner.player_id]))?.count ?? 0);
+      return { playerId: owner.player_id, pending, value };
+    });
+    this.localRevision++;
+    if ((await this.deps.accounts.current())?.playerId === result.playerId) this.set({ phase: this.state.phase === 'SYNCING' ? 'SYNCING' : 'PENDING', pending: result.pending, message: undefined });
+    return result.value;
+  }
+  async enqueueSave(_reason: string): Promise<void> { await this.localAccount(async (tx, playerId) => this.enqueue(tx, playerId, 'save')); }
+  /** Commits an account-bound local edit and its save request together, without waiting for Google. */
+  async saveLocalEdit<T>(expectedPlayerId: string, edit: (tx: Db) => Promise<T>): Promise<T> {
+    return this.localAccount(async (tx, playerId) => {
+      if (playerId !== expectedPlayerId) throw new Error('The signed-in account changed. Reopen your opening set and try again.');
+      const result = await edit(tx);
+      await this.enqueue(tx, playerId, 'save');
+      return result;
+    });
+  }
+  async enqueueGame(gameId: string): Promise<void> {
+    await this.localAccount(async (tx, playerId) => {
+      const game = await tx.get<CloudRow>("SELECT id FROM games WHERE id=? AND status='COMPLETED'", [gameId]);
+      if (!game) throw new Error('Finish this game before saving it');
+      const profile = await tx.get<CloudRow>('SELECT calibrated_rating,reported_lichess_rapid FROM player_profile WHERE id=1');
+      await tx.run('INSERT OR IGNORE INTO cloud_game_log(player_id,game_id,rating_after,recorded_at) VALUES(?,?,?,?)', [playerId, gameId, profile?.calibrated_rating ?? profile?.reported_lichess_rapid ?? null, this.time.nowIso()]);
+      await this.enqueue(tx, playerId, `game:${gameId}`);
+    });
+  }
+  private async storeError(playerId: string, error: { id: string; screen: string; action: string; message: string; time?: string; build?: string }, db = this.deps.db): Promise<void> {
+    await db.transaction(async (tx) => {
+      const at = error.time && Number.isFinite(Date.parse(error.time)) ? new Date(error.time).toISOString() : this.time.nowIso();
+      await tx.run('INSERT OR IGNORE INTO cloud_errors(player_id,id,time,build,screen,action,message) VALUES(?,?,?,?,?,?,?)', [playerId, error.id.slice(0, 160), at, cleanMessage(error.build ?? this.deps.buildNumber, 40), cleanMessage(error.screen, 80), cleanMessage(error.action, 120), cleanMessage(error.message)]);
+      await tx.run('DELETE FROM cloud_errors WHERE player_id=? AND id NOT IN (SELECT id FROM cloud_errors WHERE player_id=? ORDER BY time DESC,id DESC LIMIT ?)', [playerId, playerId, ERROR_LIMIT]);
+    });
+  }
+  async recordError(error: { id?: string; screen: string; action: string; message: string; time?: string; build?: string }, expectedPlayerId?: string): Promise<void> {
+    await this.localAccount(async (tx, playerId) => {
+      if (expectedPlayerId && playerId !== expectedPlayerId) throw new Error('The signed-in player changed before this error was saved.');
+      await this.storeError(playerId, { ...error, id: error.id ?? this.ids.newId() }, tx);
+      await this.enqueue(tx, playerId, 'errors');
+    });
+  }
+  private async request(req: GoogleAuthorizedRequest): Promise<HttpResponse> {
+    // Native code must apply the same host/path policy, because it owns the credential.
+    const url = new URL(req.url);
+    if (url.protocol !== 'https:' || url.username || url.password || url.port || !((url.host === 'www.googleapis.com' && /^\/(?:upload\/)?drive\/v3\/files(?:\/|$)/.test(url.pathname)) || (url.host === 'sheets.googleapis.com' && url.pathname.startsWith('/v4/spreadsheets/')))) throw new Error('This Google request is not allowed');
+    const response = await this.deps.auth.request({ ...req, timeoutMs: req.timeoutMs ?? 30_000 });
+    if (response.status < 200 || response.status >= 300) throw new CloudHttpError(response.status,rateLimited(response),retryAfter(response,this.time.nowMs()));
+    return response;
+  }
+  private async files(query: string): Promise<RemoteFile[]> {
+    const result: RemoteFile[] = []; let pageToken = '';
+    do {
+      const url = `${DRIVE}?q=${encodeURIComponent(`trashed = false and ${query}`)}&fields=files(id),nextPageToken&pageSize=100${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
+      const response = JSON.parse((await this.request({ method: 'GET', url })).body) as { files?: RemoteFile[]; nextPageToken?: string };
+      if (!Array.isArray(response.files)) throw new Error('Google returned an unreadable file list');
+      for (const file of response.files) { if (!file.id || !/^[A-Za-z0-9_-]+$/.test(file.id)) throw new Error('Google returned an invalid file ID'); result.push(file); }
+      pageToken = response.nextPageToken ?? '';
+    } while (pageToken);
+    return result;
+  }
+  private async createMetadata(metadata: object): Promise<string> {
+    const response = await this.request({ method: 'POST', url: `${DRIVE}?fields=id`, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(metadata) });
+    const id = (JSON.parse(response.body) as { id?: string }).id;
+    if (!id || !/^[A-Za-z0-9_-]+$/.test(id)) throw new Error('Google did not confirm the created file');
+    return id;
+  }
+  private async readState(playerId: string): Promise<SyncRow> { return await this.deps.db.get<SyncRow>('SELECT folder_id,file_id,sheet_id,base_hash,etag,cloud_saved_at,retry_until,retry_mandatory,retry_attempts,restore_pending FROM cloud_sync_state WHERE player_id=?', [playerId]) ?? { folder_id: null, file_id: null, sheet_id: null, base_hash: null, etag: null, cloud_saved_at: null, retry_until:null,retry_mandatory:0,retry_attempts:0,restore_pending:0 }; }
+  private async saveState(playerId: string, state: SyncRow): Promise<void> {
+    await this.deps.db.run(`INSERT INTO cloud_sync_state(player_id,folder_id,file_id,sheet_id,base_hash,etag,cloud_saved_at,retry_until,retry_mandatory,retry_attempts,restore_pending) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(player_id) DO UPDATE SET folder_id=excluded.folder_id,file_id=excluded.file_id,sheet_id=excluded.sheet_id,base_hash=excluded.base_hash,etag=excluded.etag,cloud_saved_at=excluded.cloud_saved_at,retry_until=excluded.retry_until,retry_mandatory=excluded.retry_mandatory,retry_attempts=excluded.retry_attempts,restore_pending=excluded.restore_pending`, [playerId, state.folder_id, state.file_id, state.sheet_id, state.base_hash, state.etag, state.cloud_saved_at,state.retry_until,state.retry_mandatory,state.retry_attempts,state.restore_pending]);
+  }
+  private async readRemote(playerId: string): Promise<RemoteSave | null> {
+    const files = await this.files(`mimeType = 'application/json' and appProperties has {key='playerId' and value='${playerId}'}`);
+    if (files.length > 1) throw new Error('There is more than one cloud save. No games were replaced.');
+    const file = files[0]; if (!file) return null;
+    const response = await this.request({ method: 'GET', url: `${DRIVE}/${file.id}?alt=media` });
+    const envelope = JSON.parse(response.body) as Envelope;
+    if (envelope?.format !== 'chess-instinct-cloud/1' || envelope.snapshot?.playerId !== playerId || !Array.isArray(envelope.errors) || !envelope.gameRatings || typeof envelope.gameRatings !== 'object' || Array.isArray(envelope.gameRatings)) throw new Error('The cloud save is damaged or belongs to another account');
+    if(!Number.isInteger(envelope.snapshot.schemaVersion) || envelope.snapshot.schemaVersion<1 || envelope.snapshot.schemaVersion>SCHEMA_VERSION) throw new Error('The cloud save is from an unsupported version');
+    const needsSchemaUpgrade=envelope.snapshot.schemaVersion!==SCHEMA_VERSION;
+    envelope.snapshot=compatibleCloudSnapshot(envelope.snapshot);
+    for (const rating of Object.values(envelope.gameRatings)) if (rating !== null && (!Number.isFinite(rating) || typeof rating !== 'number')) throw new Error('The cloud rating history is damaged');
+    envelope.errors = errorsById(envelope.errors);
+    const etag = response.headers.etag ?? response.headers.ETag ?? '';
+    if (!etag) throw new Error('Google did not confirm the cloud save version. No games were replaced.');
+    return { id: file.id, etag, envelope,needsSchemaUpgrade };
+  }
+  private async writeRemote(envelope: Envelope, state: SyncRow, remote: RemoteSave | null): Promise<{ id: string; etag: string }> {
+    const payload = JSON.stringify(envelope);
+    if (remote) {
+      const response = await this.request({ method: 'PATCH', url: `${UPLOAD}/${remote.id}?uploadType=media`, headers: { 'Content-Type': 'application/json', 'If-Match': remote.etag }, body: payload });
+      return { id: remote.id, etag: response.headers.etag ?? response.headers.ETag ?? '' };
+    }
+    const boundary = 'chess_instinct_cloud_boundary';
+    const metadata = { name: `${envelope.snapshot.playerId}.json`, mimeType: 'application/json', parents: [state.folder_id], appProperties: { playerId: envelope.snapshot.playerId, chessInstinctApp: '1' } };
+    const body = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n--${boundary}\r\nContent-Type: application/json\r\n\r\n${payload}\r\n--${boundary}--`;
+    const response = await this.request({ method: 'POST', url: `${UPLOAD}?uploadType=multipart&fields=id`, headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body });
+    const id = (JSON.parse(response.body) as { id?: string }).id;
+    if (!id || !/^[A-Za-z0-9_-]+$/.test(id)) throw new Error('Google did not confirm the saved games');
+    return { id, etag: response.headers.etag ?? response.headers.ETag ?? '' };
+  }
+  private conflict(local: CloudSnapshot, remote: CloudSnapshot, phoneHash: string, cloudHash: string): void {
+    this.conflictHashes = { phone: phoneHash, cloud: cloudHash };
+    this.set({ phase: 'CONFLICT', message: 'Two phones have different games. Which copy should I keep?', conflict: { phone: { gameCount: local.games.length, savedAt: local.savedAt }, cloud: { gameCount: remote.games.length, savedAt: remote.savedAt } } });
+  }
+  async resolveConflict(choice: 'PHONE' | 'CLOUD'): Promise<GoogleCloudStatus> {
+    if (this.resolving) throw new Error('A conflict choice is already being saved');
+    if (!this.conflictHashes) throw new Error('Check the cloud save before choosing a copy');
+    const hashes={ ...this.conflictHashes };this.resolving=true;
+    try {
+      // A listener can choose immediately as CONFLICT is emitted, before the current promise is cleared.
+      // Wait for that pass, then start a real hash-bound manual pass instead of swallowing the choice.
+      if(this.inFlight) await this.inFlight;
+      this.resolution = { choice,...hashes };return await this.sync({ trigger:'MANUAL' });
+    } finally { this.resolving=false; }
+  }
+  sync(options: { trigger?: 'AUTO' | 'MANUAL' } = {}): Promise<GoogleCloudStatus> {
+    const trigger=options.trigger ?? 'MANUAL';
+    if(this.inFlight) { if(trigger==='MANUAL') this.manualRequested=true;return this.inFlight; }
+    const run=this.coalescedSync(trigger);
+    const tracked=run.finally(() => { if(this.inFlight===tracked) this.inFlight=null; });
+    this.inFlight=tracked;return tracked;
+  }
+  private async coalescedSync(trigger: 'AUTO' | 'MANUAL'): Promise<GoogleCloudStatus> {
+    this.manualRequested=trigger==='MANUAL';this.autoCooldownSkipped=false;
+    const revision=this.localRevision;
+    const first=await this.syncImpl(trigger);
+    if(this.autoCooldownSkipped && this.manualRequested) return this.syncImpl('MANUAL');
+    // Exactly one follow-up absorbs new durable revisions. Continuing writes remain pending for the next
+    // pause/reconnect/result/manual trigger; request storms cannot create an unbounded promise queue.
+    if(this.localRevision!==revision && ['IDLE','PENDING'].includes(first.phase) && !this.nextRetryAt()) return this.syncImpl(this.manualRequested ? 'MANUAL':trigger);
+    return first;
+  }
+  private async syncImpl(trigger: 'AUTO' | 'MANUAL'): Promise<GoogleCloudStatus> {
+    if (!(await this.deps.accounts.current())) { this.retryUntil=0;this.set({ phase: 'SIGNED_OUT', pending: 0, savedAt: null, sheetUrl: null, conflict: undefined, message: undefined }); return this.status(); }
+    return this.deps.accounts.withAccount(async (session) => {
+      const playerId = session.account.playerId;
+      const batch = await this.deps.db.all<OutboxRow>('SELECT operation_key,revision FROM cloud_outbox WHERE player_id=? ORDER BY created_at,operation_key', [playerId]);
+      const state = await this.readState(playerId);
+      this.retryUntil=state.retry_until ? Date.parse(state.retry_until) : 0;
+      if(this.retryUntil>this.time.nowMs() && (state.retry_mandatory===1 || trigger==='AUTO' && !this.manualRequested)) {
+        this.autoCooldownSkipped=state.retry_mandatory!==1;
+        this.set({ phase:'PENDING',pending:batch.length,savedAt:state.cloud_saved_at,sheetUrl:state.sheet_id ? `https://docs.google.com/spreadsheets/d/${state.sheet_id}/edit` : null,
+          message:'Google is busy. Your games are saved on this phone; cloud saving will retry shortly.',conflict:undefined });return this.status();
+      }
+      this.set({ phase: 'SYNCING', pending: batch.length, savedAt: state.cloud_saved_at, sheetUrl: state.sheet_id ? `https://docs.google.com/spreadsheets/d/${state.sheet_id}/edit` : null, message: undefined, conflict: undefined });
+      if (!(await this.deps.connectivity.isOnline())) { this.set({ phase: 'OFFLINE', message: 'Offline. Your games will save when the internet comes back.' }); return this.status(); }
+      let local: CloudSnapshot | null = null; let remote: RemoteSave | null = null;
+      try {
+        local = await session.capture();
+        const localHash = await snapshotHash(local);
+        remote = await this.readRemote(playerId);
+        const remoteHash = remote ? await snapshotHash(remote.envelope.snapshot) : null;
+        // These matching hashes mean no remote user rows will be applied. Changed remote state still
+        // receives full schema/FK/legal-position validation before any pull or conflict choice.
+        if(remote && remoteHash!==localHash && remoteHash!==state.base_hash) await session.validate(remote.envelope.snapshot);
+        let accepted = local; let acceptedHash = localHash;
+        let shouldWrite = !remote || remote.needsSchemaUpgrade;
+        if (remote && remoteHash !== localHash) {
+          const remoteChanged = !state.base_hash || remoteHash !== state.base_hash;
+          const localChanged = !state.base_hash || localHash !== state.base_hash;
+          const resolution = this.resolution; this.resolution = null;
+          if (resolution && resolution.phone === localHash && resolution.cloud === remoteHash) {
+            if (resolution.choice === 'CLOUD') { accepted = remote.envelope.snapshot; acceptedHash = remoteHash!; await session.apply(accepted, localHash); }
+            else shouldWrite = true;
+          } else if(state.restore_pending===1) { this.conflict(local,remote.envelope.snapshot,localHash,remoteHash!);return this.status();
+          } else if ((!state.base_hash && !(await session.hasProgress())) || (remoteChanged && !localChanged)) {
+            accepted = remote.envelope.snapshot; acceptedHash = remoteHash!; await session.apply(accepted, localHash);
+          } else if (remoteChanged && localChanged) { this.conflict(local, remote.envelope.snapshot, localHash, remoteHash!); return this.status(); }
+          else shouldWrite = true;
+        }
+        const localErrors = await this.deps.db.all<CloudErrorEvent>('SELECT id,time,build,screen,action,message FROM cloud_errors WHERE player_id=?', [playerId]);
+        const errors = errorsById(remote?.envelope.errors ?? [], localErrors);
+        const ratings = Object.fromEntries((await this.deps.db.all<{ game_id: string; rating_after: number | null }>('SELECT game_id,rating_after FROM cloud_game_log WHERE player_id=?', [playerId])).map((row) => [row.game_id, row.rating_after]));
+        const gameRatings = { ...(remote?.envelope.gameRatings ?? {}), ...ratings };
+        const envelope: Envelope = { format: 'chess-instinct-cloud/1', snapshot: accepted, errors, gameRatings };
+        shouldWrite ||= canonicalJson(errors) !== canonicalJson(remote?.envelope.errors ?? []) || canonicalJson(gameRatings) !== canonicalJson(remote?.envelope.gameRatings ?? {});
+        if (!state.folder_id) {
+          const folders = await this.files(`mimeType = '${FOLDER_MIME}' and name = 'Chess Instinct'`);
+          state.folder_id = folders.map((file) => file.id).sort()[0] ?? await this.createMetadata({ name: 'Chess Instinct', mimeType: FOLDER_MIME, appProperties: { chessInstinctApp: '1' } });
+          await this.saveState(playerId, state);
+        }
+        if (shouldWrite) { const saved = await this.writeRemote(envelope, state, remote); state.file_id = saved.id; state.etag = saved.etag; }
+        else if (remote) { state.file_id = remote.id; state.etag = remote.etag; }
+        state.base_hash = acceptedHash; state.cloud_saved_at = accepted.savedAt;
+        await this.saveState(playerId, state); // Drive may be saved even if Sheets subsequently fails; outbox stays pending.
+        if (!state.sheet_id) {
+          const sheets = await this.files(`mimeType = '${SHEET_MIME}' and name = 'Chess Instinct Log'`);
+          if (sheets.length > 1) throw new Error('There is more than one game log. Your games are saved, but the log needs checking.');
+          state.sheet_id = sheets[0]?.id ?? await this.createMetadata({ name: 'Chess Instinct Log', mimeType: SHEET_MIME, parents: [state.folder_id], appProperties: { chessInstinctApp: '1' } });
+          await this.saveState(playerId, state);
+        }
+        await this.writeSheet(state.sheet_id, envelope);
+        await this.deps.db.transaction(async (tx) => {
+          for (const item of batch) await tx.run('DELETE FROM cloud_outbox WHERE player_id=? AND operation_key=? AND revision=?', [playerId, item.operation_key, item.revision]);
+          for (const [gameId, rating] of Object.entries(gameRatings)) await tx.run('INSERT OR IGNORE INTO cloud_game_log(player_id,game_id,rating_after,recorded_at) VALUES(?,?,?,?)', [playerId, gameId, rating, accepted.savedAt]);
+        });
+        this.conflictHashes = null;
+        state.retry_until=null;state.retry_mandatory=0;state.retry_attempts=0;state.restore_pending=0;this.retryUntil=0;
+        await this.saveState(playerId,state);
+        const remaining = await this.pending(playerId);
+        this.set({ phase: remaining ? 'PENDING' : 'IDLE', pending: remaining, savedAt: state.cloud_saved_at, sheetUrl: `https://docs.google.com/spreadsheets/d/${state.sheet_id}/edit`, message: undefined, conflict: undefined });
+      } catch (error) {
+        if (error instanceof LocalProgressChangedError) {
+          await this.localAccount(async (tx, ownerId) => this.enqueue(tx, ownerId, 'save'));
+          this.set({ phase: 'PENDING', pending: await this.pending(playerId), message: error.message }); return this.status();
+        }
+        if (error instanceof ActiveAccountGameError) { this.set({ phase: 'PENDING', message: 'Your game is safe on this phone. It will save to Drive when it ends.' }); return this.status(); }
+        if (error instanceof CloudHttpError && error.status === 412 && local && remote) {
+          this.conflict(local, remote.envelope.snapshot, await snapshotHash(local), await snapshotHash(remote.envelope.snapshot));
+          this.set({ message: 'Another phone just saved. Check both copies before choosing.' }); return this.status();
+        }
+        const first = batch[0];
+        state.retry_attempts=Math.min(state.retry_attempts+1,31);
+        // Google recommends truncated exponential backoff plus up to1s jitter. A server Retry-After
+        // can exceed that local64s cap and is mandatory even for an explicit manual request.
+        const backoff=1000*2**Math.min(state.retry_attempts-1,6)+Math.floor(Math.random()*1000);
+        this.retryUntil=Math.max(this.time.nowMs()+backoff,error instanceof CloudHttpError ? error.retryAt ?? 0 : 0);
+        state.retry_until=new Date(this.retryUntil).toISOString();
+        state.retry_mandatory=error instanceof CloudHttpError && (error.rateLimited || error.retryAt!==null) ? 1 : 0;
+        await this.saveState(playerId,state);
+        await this.storeError(playerId, { id: `sync:${first ? `${first.operation_key}:${first.revision}` : this.time.nowIso()}`, screen: 'Background', action: 'Save or sync', message: error instanceof Error ? error.message : 'The save could not finish' });
+        await this.deps.db.run('INSERT OR IGNORE INTO cloud_outbox(player_id,operation_key,revision,created_at) VALUES(?,?,1,?)', [playerId, 'errors', this.time.nowIso()]);
+        this.set({ phase: error instanceof CloudHttpError && error.rateLimited ? 'PENDING':'ERROR', pending: await this.pending(playerId), message: error instanceof CloudHttpError && error.rateLimited ? 'Google is busy. Your games are saved on this phone; cloud saving will retry shortly.':'Your games are still on this phone. The cloud save will try again.' });
+      }
+      return this.status();
+    });
+  }
+  private async writeSheet(sheetId: string, envelope: Envelope): Promise<void> {
+    const response = await this.request({ method: 'GET', url: `${SHEETS}/${sheetId}?fields=sheets(properties),spreadsheetUrl` });
+    const meta = JSON.parse(response.body) as { sheets?: Array<{ properties: { sheetId: number; title: string; gridProperties?: { rowCount?: number; columnCount?: number } } }> };
+    const tabs = new Map((meta.sheets ?? []).map((sheet) => [sheet.properties.title, sheet.properties]));
+    const months = new Map<string, Array<string | number>[]>();
+    const moves = envelope.snapshot.tables.game_moves ?? [];
+    const movesByGame=new Map<string,CloudRow[]>();
+    for(let i=0;i<moves.length;i++) {
+      const move=moves[i]!,id=String(move.game_id),group=movesByGame.get(id) ?? [];group.push(move);movesByGame.set(id,group);
+      if(i && i%2048===0) await yieldForCloudWork();
+    }
+    for (const game of [...envelope.snapshot.games].sort((a, b) => String(a.completed_at ?? a.started_at).localeCompare(String(b.completed_at ?? b.started_at)) || String(a.id).localeCompare(String(b.id)))) {
+      if (game.status !== 'COMPLETED') continue;
+      const date = new Date(String(game.completed_at ?? game.started_at));
+      if (!Number.isFinite(date.getTime())) throw new Error('A saved game has an unreadable date');
+      const stamp = date.toISOString(); // ISO/UTC keeps a month's canonical rows identical on both phones.
+      const gameMoves = movesByGame.get(String(game.id)) ?? [];
+      const scores = gameMoves.filter((move) => move.side === game.player_color && typeof move.win_prob_drop === 'number').map((move) => moveAccuracy(Number(move.win_prob_drop)));
+      const accuracy: string | number = scores.length ? Math.round(scores.reduce((sum, value) => sum + value, 0) / scores.length * 10) / 10 : '';
+      let spent = 0;
+      let completeTiming = gameMoves.length > 0;
+      for (const { time_spent_ms: elapsed } of gameMoves) {
+        if (typeof elapsed !== 'number' || !Number.isFinite(elapsed) || elapsed < 0) {
+          completeTiming = false;
+          break;
+        }
+        spent += elapsed;
+      }
+      // A partial clock record cannot establish total time on the recorded moves.
+      const minutes = completeTiming && Number.isFinite(spent) ? Math.round(spent / 6000) / 10 : '';
+      const row = [stamp.slice(0, 10), stamp.slice(11, 19), String(game.source ?? '').replace(/^IN_APP_/, '').toLowerCase().replace(/_/g, ' '), String(game.opponent_name ?? ''), String(game.result ?? ''), Math.ceil(gameMoves.length / 2), accuracy, minutes, envelope.gameRatings[String(game.id)] ?? ''];
+      const month = stamp.slice(0, 7); const rows = months.get(month) ?? [GAME_HEADERS]; rows.push(row); months.set(month, rows);
+    }
+    // Clear months removed by an explicit conflict choice as well as writing the retained months.
+    for (const title of tabs.keys()) if (/^\d{4}-\d{2}$/.test(title) && !months.has(title)) months.set(title, [GAME_HEADERS]);
+    months.set('Errors', [ERROR_HEADERS, ...envelope.errors.map((error) => [error.time, error.build, error.screen, error.action, error.message])]);
+    const requests: object[] = [];
+    let nextId = Math.max(0, ...[...tabs.values()].map((tab) => tab.sheetId)) + 1;
+    for (const [title, rows] of months) {
+      let tab = tabs.get(title);
+      const columnCount = title === 'Errors' ? 5 : 9;
+      if (!tab) { tab = { title, sheetId: nextId++, gridProperties: { rowCount: Math.max(1000, rows.length), columnCount } }; requests.push({ addSheet: { properties: tab } }); }
+      const rowCount = Math.max(tab.gridProperties?.rowCount ?? 1000, rows.length);
+      if (rows.length > (tab.gridProperties?.rowCount ?? 1000) || (tab.gridProperties?.columnCount ?? 0) < columnCount) requests.push({ updateSheetProperties: { properties: { sheetId: tab.sheetId, gridProperties: { rowCount, columnCount: Math.max(tab.gridProperties?.columnCount ?? 0, columnCount) } }, fields: 'gridProperties' } });
+      requests.push({ updateCells: { range: { sheetId: tab.sheetId, startRowIndex: 0, endRowIndex: rowCount, startColumnIndex: 0, endColumnIndex: columnCount }, rows: rows.map((row) => ({ values: row.map((value) => ({ userEnteredValue: typeof value === 'number' ? { numberValue: value } : { stringValue: value } })) })), fields: 'userEnteredValue' } });
+    }
+    await this.request({ method: 'POST', url: `${SHEETS}/${sheetId}:batchUpdate`, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ requests }) });
+  }
+}

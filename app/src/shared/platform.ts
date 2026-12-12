@@ -7,8 +7,14 @@ export interface Db {
   run(sql: string, params?: unknown[]): Promise<{ changes: number }>;
   all<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>;
   get<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T | undefined>;
-  /** Runs fn inside BEGIN/COMMIT; ROLLBACK on throw. Nested calls join the outer transaction. */
-  transaction<T>(fn: () => Promise<T>): Promise<T>;
+  /**
+   * Runs fn inside BEGIN/COMMIT; ROLLBACK on throw. Use the supplied tx for EVERY operation in fn,
+   * including repositories/helpers. Operations on the outer Db wait for the transaction to finish.
+   * Nested tx.transaction calls join that scope; a tx handle is invalid after fn finishes.
+   */
+  transaction<T>(fn: (tx: Db) => Promise<T>): Promise<T>;
+  /** Exclusive connection lease without BEGIN, for WAL checkpoint/export plus matching metadata. Use only locked within fn. */
+  exclusive<T>(fn: (locked: Db) => Promise<T>): Promise<T>;
   /** Raw bytes of the whole database file (backup). */
   exportBytes(): Promise<Uint8Array>;
   close(): Promise<void>;

@@ -155,7 +155,12 @@ describe('integration round 2 (real services)', () => {
     it('backup: saved only when the native layer says so; cancel / failure are reported, never "ready"', async () => {
       const ok = exporter({ ok: true, uri: 'content://backup' });
       const a = await boot(await newDb(), { exportFile: ok.fn });
+      expect(await a.s.backup.lastSuccessfulExport?.()).toBeNull();
+      await a.s.backup.export();
+      expect(await a.s.backup.lastSuccessfulExport?.()).toBeNull();
       const r = await a.H.files.exportBackup();
+      const confirmed = await a.s.backup.lastSuccessfulExport?.();
+      expect(confirmed).toEqual({ savedAt: a.clock.nowIso() });
       expect(r).toMatchObject({ ok: true, via: 'saveAs', fileName: expect.stringMatching(/^chessboom-\d{4}-\d{2}-\d{2}\.gfbak$/) });
       expect(ok.calls[0]).toMatchObject({ via: 'saveAs', mime: 'application/octet-stream' });
       expect(ok.calls[0]!.size).toBeGreaterThan(1000);
@@ -165,6 +170,11 @@ describe('integration round 2 (real services)', () => {
       expect(boom).toMatchObject({ ok: false, error: 'SAF denied' });
       const none = await (await boot(await newDb())).H.files.exportBackup();
       expect(none).toMatchObject({ ok: false, error: expect.stringMatching(/not available/) });
+      for (const outcome of [{ ok: false, cancelled: true }, new Error('SAF denied')]) {
+        const failed = await boot(await newDb(), { exportFile: exporter(outcome).fn });
+        await failed.H.files.exportBackup();
+        expect(await failed.s.backup.lastSuccessfulExport?.()).toBeNull();
+      }
     });
 
     it('backup mid-game is refused with the reason (and nothing is handed to the exporter)', async () => {
@@ -206,7 +216,7 @@ describe('integration round 2 (real services)', () => {
       const db = await newDb();
       const b = await boot(db);
       expect(await b.s.backup.restore(damaged)).toEqual({ ok: false, message: expect.stringMatching(/damaged.*checksum/i) });
-      expect(await b.s.backup.restore(new TextEncoder().encode('hello'))).toEqual({ ok: false, message: expect.stringMatching(/not a Chess Instinct backup/i) });
+      expect(await b.s.backup.restore(new TextEncoder().encode('hello'))).toEqual({ ok: false, message: expect.stringMatching(/not a Chess Boy backup/i) });
       expect(await b.s.backup.restore(file.bytes)).toMatchObject({ ok: true });
     });
 
@@ -246,7 +256,7 @@ describe('integration round 2 (real services)', () => {
     }
     const pending = async (db: Db) => (await db.get<{ analysis_status: string }>('SELECT analysis_status FROM games LIMIT 1'))!.analysis_status;
 
-    it('asks for permission before start; Cancel stops the analysis and leaves the game PENDING so it resumes next start', async () => {
+    it('asks for permission before start and keeps a deliberate stop until the player restarts analysis', async () => {
       const db = await newDb();
       expect((await importPgn(db, OTB, { playerName: 'Ahil' }, { ids: seqIds('o') })).gameIds).toHaveLength(1);
       const nt = notifier();
@@ -257,9 +267,12 @@ describe('integration round 2 (real services)', () => {
       expect(nt.log.indexOf('permission')).toBeLessThan(nt.log.indexOf('start'));
       expect(nt.log.at(-1)).toBe('stop');
       expect(calls).toBe(3); // nothing was analysed after the cancel
-      expect(await pending(db)).toBe('PENDING'); // not FAILED
-      // next start resumes and finishes
+      const [game] = await a.s.gameService.listGames();
+      expect(game?.analysisStatus).toBe('CANCELLED');
       const b = await boot(db, { analyseOnStart: true });
+      await b.H.idle();
+      expect((await b.s.gameService.listGames())[0]?.analysisStatus).toBe('CANCELLED');
+      await b.s.gameService.retryAnalysis!(game!.id);
       await b.H.idle();
       expect(await pending(db)).toBe('DONE');
     }, 60000);
@@ -438,9 +451,9 @@ describe('integration round 2 (real services)', () => {
       const f = fake();
       const a = await boot(await newDb(), { reminders: f.r });
       await a.H.idle();
-      expect(f.applied[0]).toEqual({ kinds: [], ask: false }); // backup reminders are gone: data stays through in-app updates
+      expect(f.applied[0]).toEqual({ kinds: ['BACKUP_WEEKLY'], ask: false }); // A quiet reminder protects complete personal backups.
       await a.s.plans.setTournament('City Open', '2027-01-30');
-      expect(f.applied.at(-1)).toEqual({ kinds: ['TOURNAMENT_WEEK', 'TOURNAMENT_EVE', 'TOURNAMENT_DAY'], ask: true });
+      expect(f.applied.at(-1)).toEqual({ kinds: ['TOURNAMENT_WEEK', 'TOURNAMENT_EVE', 'TOURNAMENT_DAY', 'BACKUP_WEEKLY'], ask: true });
       const n = f.applied.length;
       await a.s.settings.update({ theme: 'dark' }); // unrelated settings do not touch notifications
       expect(f.applied).toHaveLength(n);

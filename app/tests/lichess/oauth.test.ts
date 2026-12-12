@@ -34,6 +34,51 @@ async function setup() {
 }
 
 describe('PKCE (FR-LICH-01)', () => {
+  test('native expiry metadata follows successful sign-in and is erased at sign-out', async () => {
+    const { oauth, secrets, clock } = await setup();
+    const { state } = await oauth.beginSignIn();
+    await oauth.completeSignIn(`${CONFIG.redirectUri}?code=ok&state=${state}`);
+    expect(await secrets.get('lichess_token_expiry')).toBe(String(clock.nowMs() + 31536000 * 1000));
+    await oauth.signOut();
+    expect(await secrets.get('lichess_token_expiry')).toBeNull();
+  });
+  test('a stale callback preserves a newer pending sign-in', async () => {
+    const { oauth, secrets } = await setup();
+    await oauth.beginSignIn(); const before = await secrets.get(LICHESS_OAUTH_PENDING_KEY);
+    await expect(oauth.completeSignIn(`${CONFIG.redirectUri}?code=old&state=stale`)).rejects.toBeInstanceOf(OAuthStateError);
+    expect(await secrets.get(LICHESS_OAUTH_PENDING_KEY)).toBe(before);
+  });
+
+  test('a cold-start callback completes the persisted matching attempt once', async () => {
+    const { oauth, queue, secrets, db, clock } = await setup(); const { state } = await oauth.beginSignIn();
+    const restarted = new LichessOAuth({ queue, secrets, db, time: clock, config: CONFIG });
+    expect(await restarted.resumeSignIn(`${CONFIG.redirectUri}?code=cold&state=${state}`)).toMatchObject({ username: 'Ahil' });
+    expect(await restarted.resumeSignIn(`${CONFIG.redirectUri}?code=cold&state=${state}`)).toBeNull();
+  });
+
+  test('account network/JSON failure never leaves an orphan token or destroys an existing link', async () => {
+    const { oauth, http, secrets, db } = await setup();
+    await secrets.set(LICHESS_TOKEN_KEY, 'old-valid-token');
+    await db.run("INSERT INTO lichess_link(id,lichess_username,scopes) VALUES(1,'OldPlayer','[]')");
+    const request = http.request.bind(http);
+    vi.spyOn(http, 'request').mockImplementation((req) => req.url.endsWith('/api/account') ? Promise.resolve(json(200, '{bad-json')) : request(req));
+    const { state } = await oauth.beginSignIn();
+    await expect(oauth.completeSignIn(`${CONFIG.redirectUri}?code=failed&state=${state}`)).rejects.toThrow();
+    expect(await secrets.get(LICHESS_TOKEN_KEY)).toBe('old-valid-token');
+    expect(await db.get('SELECT lichess_username FROM lichess_link WHERE id=1')).toEqual({ lichess_username: 'OldPlayer' });
+  });
+
+  test('an orphan secret without linked account metadata is never usable', async () => {
+    const { oauth, secrets } = await setup(); await secrets.set(LICHESS_TOKEN_KEY, TOKEN);
+    expect(await oauth.getToken()).toBeNull();
+  });
+
+  test('expired persisted attempts do not exchange a callback code', async () => {
+    const { oauth, clock, http } = await setup(); const { state } = await oauth.beginSignIn(); clock.now += 6 * 60_000;
+    await expect(oauth.completeSignIn(`${CONFIG.redirectUri}?code=old&state=${state}`)).rejects.toBeInstanceOf(OAuthStateError);
+    expect(http.calls).toHaveLength(0);
+  });
+
   test('RFC 7636 known vector: verifier and S256 challenge', async () => {
     expect(generateCodeVerifier(() => RFC_BYTES)).toBe(RFC_VERIFIER);
     expect(await codeChallengeS256(RFC_VERIFIER)).toBe(RFC_CHALLENGE);

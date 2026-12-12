@@ -1,0 +1,67 @@
+{
+  "gms-ruy-lopez-closed-m15-e5-wedge": {
+    "accepted": "wedge",
+    "choices": [{"id":"trade","label":"Trade in the centre immediately to open files."},{"id":"wedge","label":"Keep a central pawn wedge and bring the less active pieces into play."}],
+    "witnesses": [{"ply":1,"square":"e5","role":"pawn"},{"ply":3,"square":"d2","role":"bishop"},{"ply":5,"square":"e2","role":"knight"}]
+  },
+  "gms-ruy-lopez-closed-m18-kick-the-rook": {
+    "accepted": "tempo",
+    "choices": [{"id":"tempo","label":"Drive the rook back, then open the diagonal that supports the queenside."},{"id":"trade","label":"Trade central pawns before addressing the rook."}],
+    "witnesses": [{"ply":1,"square":"f8","role":"knight"},{"ply":3,"square":"c4","role":"pawn"},{"ply":5,"square":"b4","role":"bishop"}]
+  },
+  "gms-najdorf-bc4-m12-save-the-knight": {
+    "accepted": "trade-pressure",
+    "choices": [{"id":"pawn-grab","label":"Grab a pawn and try to hold the exposed knight in the centre."},{"id":"trade-pressure","label":"Move the exposed knight with tempo and trade active pieces to relieve pressure."}],
+    "witnesses": [{"ply":1,"square":"g5","role":"knight"},{"ply":3,"square":"g5","role":"bishop"}]
+  },
+  "gms-najdorf-bc4-m20-attack-the-queen": {
+    "accepted": "central-tempo",
+    "choices": [{"id":"central-tempo","label":"Gain time against the queen, then strike in the centre."},{"id":"quiet-defence","label":"Move the rook to defend the queenside and keep the centre still."}],
+    "witnesses": [{"ply":1,"square":"b4","role":"knight"},{"ply":3,"square":"d5","role":"pawn"},{"ply":5,"square":"d5","role":"knight"}]
+  },
+  "gms-qgd-exchange-m17-trade-the-bishop": {
+    "accepted": "active-bishop",
+    "choices": [{"id":"retreat","label":"Retreat a knight and keep both light-squared bishops on the board."},{"id":"active-bishop","label":"Remove Black’s active bishop, then regain control of the queenside pawns."}],
+    "witnesses": [{"ply":1,"square":"a6","role":"bishop"},{"ply":3,"square":"d3","role":"bishop"},{"ply":5,"square":"b2","role":"queen"}]
+  },
+  "gms-qgd-exchange-m19-central-break-e4": {
+    "accepted": "pawn-centre",
+    "choices": [{"id":"pawn-centre","label":"Challenge the centre with a pawn break and advance for space if allowed."},{"id":"wing-play","label":"Keep the pawn centre as it is and start an immediate wing attack."}],
+    "witnesses": [{"ply":1,"square":"e4","role":"pawn"},{"ply":3,"square":"c3","role":"knight"},{"ply":5,"square":"e5","role":"pawn"}]
+  },
+  "gms-kid-classical-m17-support-g4": {
+    "accepted": "close-kingside",
+    "choices": [{"id":"open-kingside","label":"Capture towards the flank to open the kingside files now."},{"id":"close-kingside","label":"Reinforce the kingside pawn chain, then make progress on the queenside."}],
+    "witnesses": [{"ply":1,"square":"h3","role":"pawn"},{"ply":3,"square":"b4","role":"pawn"}]
+  },
+  "gms-kid-classical-m29-check-then-queen-to-h2": {
+    "accepted": "force-king",
+    "choices": [{"id":"force-king","label":"Force the king to move and keep the queen close enough to sustain the attack."},{"id":"queen-trade","label":"Offer a queen trade and play for a slower ending."}],
+    "witnesses": [{"ply":1,"square":"g3","role":"queen"},{"ply":3,"square":"h2","role":"queen"}]
+  },
+  "gms-nimzo-rubinstein-m14-trade-the-bishop": {
+    "accepted": "bishops-and-file",
+    "choices": [{"id":"keep-bishop","label":"Keep the bishops and push a queenside pawn before activating the rook."},{"id":"bishops-and-file","label":"Exchange light-squared bishops and bring a rook onto the c-file."}],
+    "witnesses": [{"ply":1,"square":"c2","role":"bishop"},{"ply":3,"square":"c8","role":"rook"},{"ply":5,"square":"g6","role":"knight"}]
+  },
+  "gms-nimzo-rubinstein-m17-retreat-the-knight": {
+    "accepted": "save-and-reroute",
+    "choices": [{"id":"save-and-reroute","label":"Save the attacked knight and reroute it to support the centre."},{"id":"offer-knight","label":"Offer the attacked knight for a pawn and open lines immediately."}],
+    "witnesses": [{"ply":1,"square":"g4","role":"knight"},{"ply":3,"square":"e3","role":"knight"},{"ply":5,"square":"e1","role":"bishop"}]
+  },
+  "gms-nimzo-rubinstein-m28-double-on-e5": {
+    "accepted": "e-file-pressure",
+    "choices": [{"id":"side-file","label":"Shift the heavy pieces to a side file and leave the central knight alone."},{"id":"e-file-pressure","label":"Bring the rook and knight to bear on the e-file and remove the central knight."}],
+    "witnesses": [{"ply":1,"square":"e8","role":"rook"},{"ply":3,"square":"f6","role":"knight"},{"ply":5,"square":"e5","role":"knight"}]
+  },
+  "gms-caro-kann-classical-m16-centralise-the-queen": {
+    "accepted": "centralise-and-trade",
+    "choices": [{"id":"centralise-and-trade","label":"Centralise the queen and offer an exchange to ease the pressure."},{"id":"keep-queens","label":"Keep both queens on and start a direct attack against the king."}],
+    "witnesses": [{"ply":1,"square":"d5","role":"queen"},{"ply":5,"square":"e4","role":"knight"}]
+  },
+  "gms-caro-kann-classical-m33-knight-to-c5": {
+    "accepted": "knight-outpost",
+    "choices": [{"id":"retreat","label":"Keep the knight back and use the rooks to defend behind the pawns."},{"id":"knight-outpost","label":"Establish a knight outpost and support it with active rooks on the d-file."}],
+    "witnesses": [{"ply":1,"square":"c5","role":"knight"},{"ply":3,"square":"d2","role":"rook"}]
+  }
+}

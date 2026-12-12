@@ -1,10 +1,12 @@
 // Background jobs with a progress notification (BRD 6.2: long jobs show a progress notification and can be cancelled).
 // Wraps the platform BackgroundJobNotifier (foreground service) so that
 //   - notification permission is requested once, BEFORE the first service start (H-5; Android 13+ POST_NOTIFICATIONS),
-//   - the notification's "Cancel" action and the Android 15 service-timeout callback abort the running job(s),
+//   - Cancel acts on the displayed job. Android's service timeout pauses jobs sharing the service,
 //   - overlapping jobs share one notification (reference counted) instead of stopping each other's service.
 // Capacitor-free: the notifier is injected, so this is unit-tested with a fake.
 import type { JobProgress } from '../platform/analysisService';
+import { APP_NAME } from '../shared/branding';
+import { uuidV4 } from '../shared/platform';
 
 export type JobAbortReason = 'CANCELLED' | 'TIMEOUT';
 
@@ -21,13 +23,13 @@ export interface JobNotifier {
   update(p: JobProgress): Promise<void>;
   stop(): Promise<void>;
   ensureNotificationPermission?(): Promise<unknown>;
-  onCancelRequested?(fn: () => void): () => void;
+  onCancelRequested?(fn: (jobId?: string) => void): () => void;
   onTimeout?(fn: () => void): () => void;
 }
 
 export interface BackgroundJobs {
   /** Runs `fn` under the progress notification. `fn` should call guard() between steps to honour a cancel. */
-  run<T>(label: { title?: string; text?: string }, fn: () => Promise<T>): Promise<T>;
+  run<T>(label: { title?: string; text?: string }, fn: (job: BackgroundJobScope) => Promise<T>): Promise<T>;
   /** Throws JobCancelledError once the player pressed Cancel (or Android timed the service out) during the current jobs. */
   guard(): void;
   /** Why the current jobs were aborted, or null. */
@@ -37,45 +39,77 @@ export interface BackgroundJobs {
   dispose(): void;
 }
 
+export interface BackgroundJobScope {
+  guard(): void;
+  update(p: JobProgress): void;
+}
+
 export function createBackgroundJobs(notifier?: JobNotifier | null): BackgroundJobs {
-  let active = 0;
-  let aborted: JobAbortReason | null = null;
+  type Running = { aborted: JobAbortReason | null; progress: JobProgress };
+  const running = new Set<Running>();
+  let visible: Running | undefined;
   let startP: Promise<boolean> | null = null;
   let permissionAsked: Promise<unknown> | null = null;
+  let notifications = Promise.resolve();
+  const notify = <T>(send: () => Promise<T>): Promise<T> => {
+    const next = notifications.then(send);
+    notifications = next.then(() => undefined, () => undefined);
+    return next;
+  };
+  const guard = (job?: Running) => { if (job?.aborted) throw new JobCancelledError(job.aborted); };
+  const update = (job: Running, p: JobProgress) => {
+    job.progress = { ...job.progress, ...p, jobId: job.progress.jobId };
+    void notify(async () => {
+      if (visible === job && notifier) await notifier.update(job.progress);
+    }).catch(() => undefined);
+  };
 
-  const cancelAll = (reason: JobAbortReason = 'CANCELLED') => { if (active > 0) aborted = reason; };
+  const cancelAll = (reason: JobAbortReason = 'CANCELLED') => { for (const job of running) job.aborted ??= reason; };
   const unsubs = [
-    notifier?.onCancelRequested?.(() => cancelAll('CANCELLED')),
+    // Older non-native notifier ports have no payload. The native adapter rejects
+    // missing IDs; retained Android events must never cancel a successor job.
+    notifier?.onCancelRequested?.((jobId) => {
+      if (visible && (jobId === undefined || jobId === visible.progress.jobId)) visible.aborted ??= 'CANCELLED';
+    }),
     notifier?.onTimeout?.(() => cancelAll('TIMEOUT')),
   ];
 
   return {
-    get aborted() { return aborted; },
+    get aborted() { return running.values().next().value?.aborted ?? null; },
     cancelAll,
-    guard() { if (aborted) throw new JobCancelledError(aborted); },
-    update(p) { if (notifier && active > 0) void notifier.update(p).catch(() => undefined); },
+    guard() { guard(running.values().next().value); },
+    update(p) { const job = running.values().next().value; if (job) update(job, p); },
     async run(label, fn) {
-      if (active === 0) aborted = null;
-      active++;
-      if (active === 1 && notifier) {
-        const n = notifier;
-        startP = (async () => {
-          // One permission prompt per app run; a refusal never blocks the job (the service still runs, silently).
-          permissionAsked ??= Promise.resolve(n.ensureNotificationPermission?.()).catch(() => undefined);
+      const job: Running = { aborted: null, progress: { ...label, title: label.title ?? APP_NAME, jobId: uuidV4() } };
+      running.add(job);
+      if (running.size === 1 && notifier) {
+        startP = notify(async () => {
+          permissionAsked ??= Promise.resolve(notifier.ensureNotificationPermission?.()).catch(() => undefined);
           await permissionAsked;
-          return n.start({ title: label.title ?? 'Chess Instinct', ...(label.text ? { text: label.text } : {}) }).catch(() => false);
-        })();
+          const started = await notifier.start(job.progress).catch(() => false);
+          if (started && running.has(job)) visible = job;
+          return started;
+        });
       }
       try {
         await startP;
-        return await fn();
+        return await fn({ guard: () => guard(job), update: (p) => update(job, p) });
       } finally {
-        active--;
-        if (active === 0) {
-          const started = startP ? await startP : false;
+        running.delete(job);
+        if (visible === job) visible = undefined;
+        const startup = startP;
+        if (running.size === 0) {
           startP = null;
-          aborted = null;
-          if (started && notifier) await notifier.stop().catch(() => undefined);
+          if (notifier) await notify(async () => { if (await startup) await notifier.stop(); }).catch(() => undefined);
+        } else if (notifier && !visible) {
+          await notify(async () => {
+            const next = [...running].find((candidate) => !candidate.aborted);
+            if (!visible && next && await startup) {
+              // A new notification owner needs a fresh cancel action, cleared
+              // cancellation state and an immediate, unthrottled first frame.
+              if (await notifier.start(next.progress) && running.has(next)) visible = next;
+            }
+          }).catch(() => undefined);
         }
       }
     },

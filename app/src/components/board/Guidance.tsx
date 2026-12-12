@@ -21,12 +21,12 @@ export function Hint({ lines, hidden }: { lines: string[]; hidden?: boolean }) {
   );
 }
 
-export function Guidance({ state, watch, hint, hintHidden }: { state: string; watch?: string | null; hint?: string[]; hintHidden?: boolean }) {
+export function Guidance({ state, watch, hint, hintHidden, positionKey }: { state: string; watch?: string | null; hint?: string[]; hintHidden?: boolean; positionKey?: string }) {
   return (
     <div className="guidance" aria-live="polite">
       <p className="guidance-state">{state}</p>
       {watch && <p className="guidance-watch">{watch}</p>}
-      {hint && <Hint key={state} lines={hint} hidden={hintHidden} />}
+      {hint && <Hint key={positionKey} lines={hint} hidden={hintHidden} />}
     </div>
   );
 }

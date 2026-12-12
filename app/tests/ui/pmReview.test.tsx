@@ -181,7 +181,7 @@ describe('PM-03: Repeat rounds can be played', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Create set' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Start round 1' }));
     // The round shows its puzzle straight away; there is no "Start round 2" dead end while the round is open.
-    expect(await screen.findByText(/Round 1: 0 of 400 puzzles tried/)).toBeTruthy();
+    expect(await screen.findByText(/Round 1: 0 of 300 puzzles tried/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: /Start round 2/ })).toBeNull();
     await waitFor(() => { expect(rec.last().fen).toBe('6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1'); expect(rec.last().movable?.events?.after).toBeTypeOf('function'); }, { timeout: 10000 }); // the round puzzle is on the board and playable
     // First round puzzle (demo set): White plays Rd8#. Move it on the board.
@@ -193,8 +193,8 @@ describe('PM-03: Repeat rounds can be played', () => {
     expect(submit.mock.calls[0]![0]).toBe('p1');
     expect(submit.mock.calls[0]![1]).toEqual(['d1d8']);
     fireEvent.click(screen.getByRole('button', { name: 'Next puzzle' }));
-    expect(await screen.findByText(/Round 1: 1 of 400 puzzles tried/, undefined, { timeout: 10000 })).toBeTruthy();
-    expect(screen.getByText('1/400')).toBeTruthy(); // Solved counter moved too
+    expect(await screen.findByText(/Round 1: 1 of 300 puzzles tried/, undefined, { timeout: 10000 })).toBeTruthy();
+    expect(screen.getByText('1/300')).toBeTruthy(); // Solved counter moved too
   });
 });
 

@@ -18,6 +18,10 @@ import type { Color, SearchLimits } from '../shared/types';
 import { isNearEqual, lineCp } from './complexityIndex';
 import { positionFromFen, uciLineToSan, uciToMove } from './featureExtractor';
 import { makeFen } from 'chessops/fen';
+import { localDate } from './calibration';
+import { STANDARD_START_FEN } from './startPosition';
+import { stdUci } from './srsScheduler';
+import { publicModelCheckpoint, type ModelAssessment, type ModelCheckpoint, type PackedModelCheckpoint } from './modelReplay';
 
 export type MgKind = 'PILLAR' | 'BLIND' | 'SOLITAIRE' | 'ONLY_MOVE' | 'STRUCTURE' | 'CHAOS' | 'ASSESSMENT';
 export type MgPillar = 'PROPHYLAXIS' | 'PAWN_STRUCTURE' | 'DYNAMIC_IMBALANCE' | 'PIECE_IMPROVEMENT' | 'ADVANTAGE_CONVERSION'
@@ -36,6 +40,8 @@ const KIND_PILLAR: Partial<Record<MgKind, MgPillar>> = {
   BLIND: 'BLIND_VISUALISATION', ONLY_MOVE: 'ONLY_MOVE_GAUNTLET', SOLITAIRE: 'GM_SOLITAIRE', CHAOS: 'CHAOS_IMBALANCE',
 };
 
+const isScored = (alias: 'a' | 'a2' | 'b' | 'c') => `COALESCE(json_extract(${alias}.submitted_tree, '$.modelMove'), '') <> 'UNSCORED'`;
+
 export const DIFFICULTY_BAND = 300;
 export const NEEDS_WORK_MIN_ATTEMPTS = 5;
 export const NEEDS_WORK_PASS_RATE = 0.6;
@@ -51,9 +57,12 @@ export interface ExerciseRow {
   fen: string; side_to_move: Color; prophylaxis_prompt: string | null; prophylaxis_answer: string | null; solution_tree: string;
   strategic_explanation: string; content_item_id: string | null;
 }
-export interface Exercise extends Omit<ExerciseRow, 'solution_tree'> { tree: SolutionTree; title: string; prompt: string }
+export interface Exercise extends Omit<ExerciseRow, 'solution_tree'> { tree: SolutionTree; title: string; prompt: string; model?: ModelCheckpoint }
 
 const parseTree = (s: string): SolutionTree => JSON.parse(s) as SolutionTree;
+const contentBody = (s: string | null): { prompt?: string; model_checkpoint?: PackedModelCheckpoint } => {
+  try { return JSON.parse(s ?? '{}') ?? {}; } catch { return {}; }
+};
 
 /** Number of solver moves the player must give before grading. */
 export function requiredSolverMoves(ex: Pick<Exercise, 'pillar' | 'tree'>): number {
@@ -67,10 +76,11 @@ async function loadRows(db: Db, where: string, params: unknown[]): Promise<Exerc
      LEFT JOIN content_items c ON c.id = e.content_item_id
      WHERE (e.content_item_id IS NULL OR c.published = 1) AND ${where}`, params);
   return rows.map((r) => {
-    let prompt = '';
-    try { prompt = String((JSON.parse(r.body ?? '{}') as { prompt?: string }).prompt ?? ''); } catch { prompt = ''; }
+    const body = contentBody(r.body), model = r.pillar === 'GM_SOLITAIRE' ? body.model_checkpoint : undefined;
     const { solution_tree, body: _b, title, ...rest } = r;
-    return { ...rest, tree: parseTree(solution_tree), title: title ?? r.id, prompt };
+    return { ...rest, tree: parseTree(solution_tree), title: model?.gameTitle ?? title ?? r.id,
+      prompt: model ? 'Choose your plan, then play your move.' : String(body.prompt ?? ''),
+      ...(model ? { model: publicModelCheckpoint(model), prophylaxis_prompt: null } : {}) };
   });
 }
 
@@ -84,7 +94,7 @@ async function repertoireEcos(db: Db): Promise<Set<string>> {
   return new Set(rows.map((r) => r.eco_code.toUpperCase()));
 }
 
-export interface ListOptions { kind: MgKind; pillar?: string; structure?: string; rating: number; minDifficulty?: number; maxDifficulty?: number; limit?: number; now?: string }
+export interface ListOptions { kind: MgKind; pillar?: string; structure?: string; rating: number; minDifficulty?: number; maxDifficulty?: number; limit?: number; now?: string; exerciseId?: string }
 
 /** Exercises for a UI section, banded to the player's rating. */
 export async function listExercises(db: Db, o: ListOptions): Promise<Exercise[]> {
@@ -103,10 +113,16 @@ export async function listExercises(db: Db, o: ListOptions): Promise<Exercise[]>
   if (o.structure) { where.push('e.structure_tag = ?'); params.push(o.structure); }
   if (o.minDifficulty !== undefined) { where.push('e.difficulty_rating >= ?'); params.push(o.minDifficulty); }
   if (o.maxDifficulty !== undefined) { where.push('e.difficulty_rating <= ?'); params.push(o.maxDifficulty); }
+  // A model link identifies a single published exercise independently of the browse ranking.
+  if (o.exerciseId !== undefined) {
+    where.push('e.id = ?'); params.push(o.exerciseId);
+    return loadRows(db, where.join(' AND '), params);
+  }
   const all = await loadRows(db, where.join(' AND '), params);
   const last = new Map((await db.all<{ exercise_id: string; is_passed: number; n: number }>(
-    `SELECT a.exercise_id, a.is_passed, (SELECT COUNT(*) FROM middlegame_attempts b WHERE b.exercise_id = a.exercise_id) AS n
-     FROM middlegame_attempts a WHERE a.rowid = (SELECT MAX(rowid) FROM middlegame_attempts c WHERE c.exercise_id = a.exercise_id)`)).map((r) => [r.exercise_id, r]));
+    `SELECT a.exercise_id, a.is_passed, (SELECT COUNT(*) FROM middlegame_attempts b WHERE b.exercise_id = a.exercise_id AND ${isScored('b')}) AS n
+     FROM middlegame_attempts a WHERE ${isScored('a')} AND a.rowid =
+       (SELECT MAX(rowid) FROM middlegame_attempts c WHERE c.exercise_id = a.exercise_id AND ${isScored('c')})`)).map((r) => [r.exercise_id, r]));
   const ecos = o.kind === 'STRUCTURE' ? await repertoireEcos(db) : new Set<string>();
   const score = (e: Exercise) => {
     const a = last.get(e.id);
@@ -128,11 +144,14 @@ export async function listExercises(db: Db, o: ListOptions): Promise<Exercise[]>
 }
 
 // ------------------------------------------------------------------------------------------------ grading
-export interface GradeOptions { analysis?: AnalysisProvider | null; limits?: SearchLimits }
+export interface GradeOptions { analysis?: AnalysisProvider | null; limits?: SearchLimits; beforeModelWrite?: () => Promise<void> }
 export interface GradeResult {
   correct: boolean; complete: boolean; acceptedBy: 'SOLUTION' | 'ENGINE_NEAR_EQUAL' | null; failedAtPly: number | null;
   solverMovesMatched: number; solverMovesRequired: number; expectedSan: string; solutionSan: string[]; note: string | null;
+  verificationUnavailable?: boolean;
 }
+const NEAR_EQUAL_NOTE = 'Your move is not the book answer, but the engine rates it as just as good.';
+const UNSCORED_NOTE = 'Only the verified answer can be accepted without the engine.';
 
 function playLine(fen: string, line: readonly string[]): string[] | null {
   const pos = positionFromFen(fen);
@@ -155,13 +174,18 @@ async function nearEqual(fen: string, uci: string, o: GradeOptions): Promise<boo
   const before = await o.analysis.analyse(fen, { ...limits, multiPv: 1 });
   const best = before.lines[0];
   if (!best) return null;
+  if (limits.history && (before.fen !== fen || before.engine === 'LICHESS_CLOUD' || !best.moves[0]
+    || !uciToMove(positionFromFen(fen), best.moves[0]) || (best.cp === null && best.mate === null))) return null;
   if (best.moves[0] === uci) return true;
   const after = playLine(fen, [uci]);
   if (!after) return false;
   if (isMate(after[1]!)) return true;
-  const res = await o.analysis.analyse(after[1]!, { ...limits, multiPv: 1 });
+  const history = limits.history ? { ...limits.history, moves: [...limits.history.moves, uci] } : undefined;
+  const res = await o.analysis.analyse(after[1]!, { ...limits, multiPv: 1, ...(history ? { history } : {}) });
   const l = res.lines[0];
   if (!l) return null;
+  if (limits.history && (res.fen !== after[1] || res.engine !== before.engine || best.depth !== l.depth || !l.moves[0]
+    || !uciToMove(positionFromFen(after[1]!), l.moves[0]) || (l.cp === null && l.mate === null))) return null;
   return isNearEqual(lineCp(best), -lineCp(l));
 }
 
@@ -191,8 +215,10 @@ export async function gradeExercise(ex: Exercise, submitted: readonly string[], 
       if (t.accepted_uci.includes(uci)) { acceptedBy = 'SOLUTION'; if (uci !== t.mainline_uci[0]) onMainline = false; matched++; continue; }
       if (t.only_move) return { ...base, correct: false, complete: true, acceptedBy: null, failedAtPly: 0, solverMovesMatched: 0, note: 'Only one move works here.' };
       const ok = await nearEqual(fen, uci, o);
-      if (ok) { acceptedBy = 'ENGINE_NEAR_EQUAL'; onMainline = false; matched++; note = 'Your move is not the book answer, but the engine rates it as just as good.'; continue; }
-      return { ...base, correct: false, complete: true, acceptedBy: null, failedAtPly: 0, solverMovesMatched: 0, note: ok === null ? 'Only the verified answer can be accepted without the engine.' : null };
+      if (ok) { acceptedBy = 'ENGINE_NEAR_EQUAL'; onMainline = false; matched++; note = NEAR_EQUAL_NOTE; continue; }
+      return { ...base, correct: false, complete: true, acceptedBy: null, failedAtPly: 0, solverMovesMatched: 0,
+        note: ok === null ? UNSCORED_NOTE : null,
+        ...(ok === null ? { verificationUnavailable: true } : {}) };
     }
     if (onMainline && uci === t.mainline_uci[i]) { matched++; continue; }
     if (isMate(fens[i + 1]!)) { matched++; continue; }
@@ -259,32 +285,111 @@ export function planScore(plan: string, ex: Pick<Exercise, 'strategic_explanatio
 
 // ------------------------------------------------------------------------------------------------ attempts
 export interface SubmitInput {
-  exerciseId: string; uciLine: string[]; plan?: string; blind?: boolean; fading?: boolean; timeMs?: number; assessment?: boolean;
+  exerciseId: string; uciLine: string[]; plan?: string; planChoiceId?: string; receiptId?: string; blind?: boolean; fading?: boolean; timeMs?: number; assessment?: boolean;
 }
-export interface SubmitOutput extends GradeResult { attemptId: string; alignment: number; planScore: number | null; explanation: string; exercise: Exercise }
+export interface SubmitOutput extends GradeResult { attemptId: string; alignment: number | null; planScore: number | null; explanation: string; exercise: Exercise; modelAssessment?: ModelAssessment }
+
+function sameModelMove(fen: string, chosenUci: string, recordedUci: string): boolean {
+  const pos = positionFromFen(fen), chosen = uciToMove(pos, chosenUci), recorded = uciToMove(pos, recordedUci);
+  return !!chosen && !!recorded && chosen.from === recorded.from && chosen.to === recorded.to && chosen.promotion === recorded.promotion;
+}
+
+function modelChoice(ex: Exercise, model: PackedModelCheckpoint, input: SubmitInput): { choiceId: string; uci: string } {
+  const choice = model.planChoices.find((plan) => plan.id === input.planChoiceId);
+  if (!choice) throw new Error('Choose the plan you would follow before playing your move.');
+  const pos = positionFromFen(ex.tree.solve_fen), uci = input.uciLine[0];
+  const move = uci && uciToMove(pos, uci);
+  if (input.uciLine.length !== 1 || !move) throw new Error('Choose one legal move from this position.');
+  return { choiceId: choice.id, uci: stdUci(pos, move) };
+}
+
+function modelVerdict(ex: Exercise, model: PackedModelCheckpoint, choiceId: string, uci: string, grade: GradeResult): ModelAssessment {
+  return {
+    move: grade.acceptedBy === 'SOLUTION' ? 'VERIFIED_SOLUTION' : grade.acceptedBy === 'ENGINE_NEAR_EQUAL' ? 'ENGINE_NEAR_EQUAL'
+      : grade.verificationUnavailable ? 'UNSCORED' : 'OUTSIDE_VERIFIED_BAND',
+    planMatched: choiceId === model.acceptedPlanId,
+    referencePlan: model.planChoices.find(({ id }) => id === model.acceptedPlanId)!.label,
+    evidence: model.evidence,
+    recorded: model.recorded ? { san: model.recorded.san, status: sameModelMove(ex.tree.solve_fen, uci, model.recorded.uci) ? 'MATCH' : 'DIFFERENT' } : { status: 'UNAVAILABLE' },
+    nextExerciseId: model.nextExerciseId, replay: model.replay,
+  };
+}
+
+async function assessModel(ex: Exercise, model: PackedModelCheckpoint, input: SubmitInput, o: GradeOptions): Promise<{ grade: GradeResult; assessment: ModelAssessment }> {
+  const { choiceId, uci } = modelChoice(ex, model, input);
+  const history = { startingFen: STANDARD_START_FEN, moves: model.originUci };
+  let grade: GradeResult;
+  try { grade = await gradeExercise(ex, [uci], { ...o, limits: { ...(o.limits ?? { depth: 14 }), history } }); }
+  catch { grade = await gradeExercise(ex, [uci]); }
+  await o.beforeModelWrite?.();
+  return { grade, assessment: modelVerdict(ex, model, choiceId, uci, grade) };
+}
+
+function attemptOutput(ex: Exercise, grade: GradeResult, attemptId: string, alignment: number | null, planScore: number | null, modelAssessment?: ModelAssessment): SubmitOutput {
+  const parts = modelAssessment ? [modelAssessment.referencePlan, ...modelAssessment.evidence] : [ex.strategic_explanation];
+  if (!modelAssessment && ex.prophylaxis_answer) parts.unshift(`Opponent's idea: ${ex.prophylaxis_answer}`);
+  if (grade.note) parts.unshift(grade.note);
+  if (!modelAssessment && planScore !== null) parts.push(`Plan match: ${Math.round(planScore * 100)}%.`);
+  return { ...grade, attemptId, alignment, planScore, explanation: parts.join(' '), exercise: ex, ...(modelAssessment ? { modelAssessment } : {}) };
+}
+
+async function existingModelReceipt(db: Db, ex: Exercise, model: PackedModelCheckpoint, input: SubmitInput, attemptId: string): Promise<SubmitOutput | null> {
+  const saved = await db.get<{ exercise_id: string; alignment_score: number | null; submitted_tree: string }>(
+    'SELECT exercise_id, alignment_score, submitted_tree FROM middlegame_attempts WHERE id=?', [attemptId]);
+  if (!saved) return null;
+  const { choiceId, uci } = modelChoice(ex, model, input);
+  const body = JSON.parse(saved.submitted_tree) as { planChoiceId?: string; line?: string[]; modelMove?: ModelAssessment['move'] };
+  const move = body.modelMove;
+  if (saved.exercise_id !== ex.id || body.planChoiceId !== choiceId || body.line?.length !== 1 || !sameModelMove(ex.tree.solve_fen, body.line[0]!, uci)
+    || !move || !['VERIFIED_SOLUTION', 'ENGINE_NEAR_EQUAL', 'OUTSIDE_VERIFIED_BAND', 'UNSCORED'].includes(move)) {
+    throw new Error('This model answer receipt was already used for a different choice.');
+  }
+  const acceptedBy = move === 'VERIFIED_SOLUTION' ? 'SOLUTION' : move === 'ENGINE_NEAR_EQUAL' ? 'ENGINE_NEAR_EQUAL' : null;
+  const grade: GradeResult = { correct: acceptedBy !== null, complete: true, acceptedBy, failedAtPly: acceptedBy ? null : 0,
+    solverMovesMatched: Number(acceptedBy !== null), solverMovesRequired: 1,
+    expectedSan: ex.tree.best_move_san, solutionSan: ex.tree.mainline_san.length ? ex.tree.mainline_san : [ex.tree.best_move_san],
+    note: move === 'UNSCORED' ? UNSCORED_NOTE : move === 'ENGINE_NEAR_EQUAL' ? NEAR_EQUAL_NOTE : null,
+    ...(move === 'UNSCORED' ? { verificationUnavailable: true } : {}) };
+  const assessment = modelVerdict(ex, model, choiceId, uci, grade);
+  return attemptOutput(ex, grade, attemptId, saved.alignment_score, Number(assessment.planMatched), assessment);
+}
 
 export async function submitAttempt(db: Db, ids: IdSource, time: TimeSource, input: SubmitInput, o: GradeOptions = {}): Promise<SubmitOutput> {
   const ex = await getExercise(db, input.exerciseId);
   if (!ex) throw new Error('Unknown exercise');
   const blindRequired = ex.pillar === 'BLIND_VISUALISATION';
-  const g = await gradeExercise(ex, input.uciLine, o);
+  const row = ex.model && await db.get<{ body: string }>('SELECT body FROM content_items WHERE id=? AND published=1', [ex.content_item_id]);
+  const model = row ? contentBody(row.body).model_checkpoint : undefined;
+  if (ex.model && !model) throw new Error('This model position is unavailable. Open it again.');
+  if (model && input.receiptId !== undefined && !/^[a-zA-Z0-9-]{1,80}$/.test(input.receiptId)) throw new Error('This model answer has an invalid receipt. Open the position again.');
+  const receipt = model && input.receiptId ? `model-${input.receiptId}` : null;
+  if (receipt && model) {
+    const existing = await existingModelReceipt(db, ex, model, input, receipt);
+    if (existing) { await o.beforeModelWrite?.(); return existing; }
+  }
+  const assessed = model ? await assessModel(ex, model, input, o) : null;
+  const g = assessed?.grade ?? await gradeExercise(ex, input.uciLine, o);
   if (!g.complete && blindRequired) throw new Error('Blind exercises are graded only after you give the whole line.');
   const moveScore = g.solverMovesRequired ? g.solverMovesMatched / g.solverMovesRequired : 0;
-  const ps = input.plan && input.plan.trim() ? planScore(input.plan, ex) : null;
-  const alignment = Math.round((ps === null ? moveScore : 0.7 * moveScore + 0.3 * ps) * 1000) / 1000;
-  const attemptId = ids.newId();
+  const ps = assessed ? Number(assessed.assessment.planMatched) : input.plan && input.plan.trim() ? planScore(input.plan, ex) : null;
+  const alignment = assessed?.assessment.move === 'UNSCORED' ? null : Math.round((ps === null ? moveScore : 0.7 * moveScore + 0.3 * ps) * 1000) / 1000;
+  const attemptId = receipt ?? ids.newId();
   const week = weekStartOf(time.nowIso());
-  await db.run(
+  const write = await db.run(
     `INSERT INTO middlegame_attempts (id, exercise_id, blind_mode_used, fading_board_used, submitted_tree, stated_plan, is_passed, alignment_score, time_spent_ms, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)${receipt ? ' ON CONFLICT(id) DO NOTHING' : ''}`,
     [attemptId, ex.id, input.blind || blindRequired ? 1 : 0, input.fading ? 1 : 0,
-      JSON.stringify({ line: input.uciLine, acceptedBy: g.acceptedBy, ...(input.assessment ? { assessmentWeek: week } : {}) }),
-      input.plan?.trim() || null, g.correct ? 1 : 0, alignment, Math.max(0, Math.round(input.timeMs ?? 0)), time.nowIso()]);
-  const parts = [ex.strategic_explanation];
-  if (ex.prophylaxis_answer) parts.unshift(`Opponent's idea: ${ex.prophylaxis_answer}`);
-  if (g.note) parts.unshift(g.note);
-  if (ps !== null) parts.push(`Plan match: ${Math.round(ps * 100)}%.`);
-  return { ...g, attemptId, alignment, planScore: ps, explanation: parts.join(' '), exercise: ex };
+      JSON.stringify({ line: input.uciLine, acceptedBy: g.acceptedBy, ...(input.assessment ? { assessmentWeek: week } : {}),
+        ...(assessed ? { planChoiceId: input.planChoiceId, modelRubricVersion: 1, modelMove: assessed.assessment.move, planMatched: assessed.assessment.planMatched,
+          recordedMatch: assessed.assessment.recorded.status } : {}) }),
+      model?.planChoices.find((choice) => choice.id === input.planChoiceId)?.label ?? (input.plan?.trim() || null), g.correct ? 1 : 0, alignment, Math.max(0, Math.round(input.timeMs ?? 0)), time.nowIso()]);
+  if (receipt && model && write.changes === 0) {
+    const existing = await existingModelReceipt(db, ex, model, input, receipt);
+    if (!existing) throw new Error('The saved model answer could not be read. Try again.');
+    await o.beforeModelWrite?.();
+    return existing;
+  }
+  return attemptOutput(ex, g, attemptId, alignment, ps, assessed?.assessment);
 }
 
 export async function pillarProgress(db: Db): Promise<Array<{ id: string; name: string; plain: string; done: number; total: number }>> {
@@ -301,7 +406,7 @@ export async function pillarProgress(db: Db): Promise<Array<{ id: string; name: 
 
 // ------------------------------------------------------------------------------------------------ weekly assessment
 export function weekStartOf(iso: string): string {
-  const d = new Date(`${iso.slice(0, 10)}T00:00:00Z`);
+  const d = new Date(`${localDate(iso)}T00:00:00Z`);
   const dow = (d.getUTCDay() + 6) % 7;
   return new Date(d.getTime() - dow * DAY_MS).toISOString().slice(0, 10);
 }
@@ -316,7 +421,9 @@ export interface WeeklyAssessment {
 export async function weeklyAssessment(db: Db, time: TimeSource): Promise<WeeklyAssessment> {
   const since = new Date(time.nowMs() - 7 * DAY_MS).toISOString();
   const rows = await db.all<{ pillar: string; is_passed: number; blind_mode_used: number; alignment_score: number | null }>(
-    'SELECT e.pillar, a.is_passed, a.blind_mode_used, a.alignment_score FROM middlegame_attempts a JOIN middlegame_exercises e ON e.id = a.exercise_id WHERE a.created_at >= ?', [since]);
+    `SELECT e.pillar, a.is_passed, a.blind_mode_used, a.alignment_score FROM middlegame_attempts a JOIN middlegame_exercises e ON e.id = a.exercise_id
+     WHERE a.created_at >= ? AND ${isScored('a')} AND a.rowid = (SELECT a2.rowid FROM middlegame_attempts a2
+       WHERE a2.exercise_id = a.exercise_id AND ${isScored('a2')} ORDER BY a2.created_at, a2.rowid LIMIT 1)`, [since]);
   const by = new Map<string, { n: number; p: number }>();
   for (const r of rows) { const s = by.get(r.pillar) ?? { n: 0, p: 0 }; s.n++; s.p += r.is_passed; by.set(r.pillar, s); }
   const byPillar = [...by.entries()].map(([pillar, s]) => ({ pillar, attempts: s.n, passRate: s.p / s.n })).sort((a, b) => a.passRate - b.passRate || b.attempts - a.attempts);

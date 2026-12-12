@@ -13,7 +13,7 @@
       "code": "NONE",
       "tier": "*",
       "phase": "*",
-      "text": "{{played_move_san}} was {{tier_label}}. This cost about {{win_prob_drop}}% of your winning chances. {{#refutation_line}}The engine's best reply: {{refutation_line}}.{{/refutation_line}}"
+      "text": "{{played_move_san}} was {{tier_label}}. The engine's chance estimate fell by {{win_prob_drop}} points out of 100. {{#refutation_line}}The engine's best reply: {{refutation_line}}.{{/refutation_line}}"
     },
     {
       "id": "none.l2",

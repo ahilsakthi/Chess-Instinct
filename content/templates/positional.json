@@ -13,7 +13,7 @@
       "code": "OUTPOST_GIVEN",
       "tier": "*",
       "phase": "*",
-      "text": "{{played_move_san}} was {{tier_label}}. This cost about {{win_prob_drop}}% of your winning chances. {{#refutation_line}}The engine's best reply: {{refutation_line}}.{{/refutation_line}} The main cost is a strong square handed to your opponent."
+      "text": "{{played_move_san}} was {{tier_label}}. The engine's chance estimate fell by {{win_prob_drop}} points out of 100. {{#refutation_line}}The engine's best reply: {{refutation_line}}.{{/refutation_line}} The main cost is a strong square handed to your opponent."
     },
     {
       "id": "pos.outpost_given.l2",
@@ -57,7 +57,7 @@
       "code": "ISOLATED_PAWN_CREATED",
       "tier": "*",
       "phase": "*",
-      "text": "{{played_move_san}} was {{tier_label}}. This cost about {{win_prob_drop}}% of your winning chances. {{#refutation_line}}The engine's best reply: {{refutation_line}}.{{/refutation_line}} Part of the cost is a weakened pawn structure."
+      "text": "{{played_move_san}} was {{tier_label}}. The engine's chance estimate fell by {{win_prob_drop}} points out of 100. {{#refutation_line}}The engine's best reply: {{refutation_line}}.{{/refutation_line}} Part of the cost is a weakened pawn structure."
     },
     {
       "id": "pos.isolated_pawn_created.l2",
@@ -101,7 +101,7 @@
       "code": "BACKWARD_PAWN_CREATED",
       "tier": "*",
       "phase": "*",
-      "text": "{{played_move_san}} was {{tier_label}}. This cost about {{win_prob_drop}}% of your winning chances. {{#refutation_line}}The engine's best reply: {{refutation_line}}.{{/refutation_line}} Part of the cost is a pawn that can no longer advance safely."
+      "text": "{{played_move_san}} was {{tier_label}}. The engine's chance estimate fell by {{win_prob_drop}} points out of 100. {{#refutation_line}}The engine's best reply: {{refutation_line}}.{{/refutation_line}} Part of the cost is a pawn that can no longer advance safely."
     },
     {
       "id": "pos.backward_pawn_created.l2",
@@ -145,7 +145,7 @@
       "code": "KING_SHELTER_WEAKENED",
       "tier": "*",
       "phase": "*",
-      "text": "{{played_move_san}} was {{tier_label}}. This cost about {{win_prob_drop}}% of your winning chances. {{#refutation_line}}The engine's best reply: {{refutation_line}}.{{/refutation_line}} Part of the cost is a weaker shield in front of your king."
+      "text": "{{played_move_san}} was {{tier_label}}. The engine's chance estimate fell by {{win_prob_drop}} points out of 100. {{#refutation_line}}The engine's best reply: {{refutation_line}}.{{/refutation_line}} Part of the cost is a weaker shield in front of your king."
     },
     {
       "id": "pos.king_shelter_weakened.l2",
@@ -189,7 +189,7 @@
       "code": "OPEN_FILE_SURRENDERED",
       "tier": "*",
       "phase": "*",
-      "text": "{{played_move_san}} was {{tier_label}}. This cost about {{win_prob_drop}}% of your winning chances. {{#refutation_line}}The engine's best reply: {{refutation_line}}.{{/refutation_line}} Part of the cost is control of an open file."
+      "text": "{{played_move_san}} was {{tier_label}}. The engine's chance estimate fell by {{win_prob_drop}} points out of 100. {{#refutation_line}}The engine's best reply: {{refutation_line}}.{{/refutation_line}} Part of the cost is control of an open file."
     },
     {
       "id": "pos.open_file_surrendered.l2",
@@ -233,7 +233,7 @@
       "code": "BAD_BISHOP",
       "tier": "*",
       "phase": "*",
-      "text": "{{played_move_san}} was {{tier_label}}. This cost about {{win_prob_drop}}% of your winning chances. {{#refutation_line}}The engine's best reply: {{refutation_line}}.{{/refutation_line}} Part of the cost is a bishop blocked by its own pawns."
+      "text": "{{played_move_san}} was {{tier_label}}. The engine's chance estimate fell by {{win_prob_drop}} points out of 100. {{#refutation_line}}The engine's best reply: {{refutation_line}}.{{/refutation_line}} Part of the cost is a bishop blocked by its own pawns."
     },
     {
       "id": "pos.bad_bishop.l2",
@@ -277,7 +277,7 @@
       "code": "CASTLING_RIGHTS_LOST",
       "tier": "*",
       "phase": "*",
-      "text": "{{played_move_san}} was {{tier_label}}. This cost about {{win_prob_drop}}% of your winning chances. {{#refutation_line}}The engine's best reply: {{refutation_line}}.{{/refutation_line}} Part of the cost is losing the chance to castle."
+      "text": "{{played_move_san}} was {{tier_label}}. The engine's chance estimate fell by {{win_prob_drop}} points out of 100. {{#refutation_line}}The engine's best reply: {{refutation_line}}.{{/refutation_line}} Part of the cost is losing the chance to castle."
     },
     {
       "id": "pos.castling_rights_lost.l2",
@@ -321,7 +321,7 @@
       "code": "PIECE_UNDEVELOPED",
       "tier": "*",
       "phase": "*",
-      "text": "{{played_move_san}} was {{tier_label}}. This cost about {{win_prob_drop}}% of your winning chances. {{#refutation_line}}The engine's best reply: {{refutation_line}}.{{/refutation_line}} Part of the cost is time: your pieces are still at home."
+      "text": "{{played_move_san}} was {{tier_label}}. The engine's chance estimate fell by {{win_prob_drop}} points out of 100. {{#refutation_line}}The engine's best reply: {{refutation_line}}.{{/refutation_line}} Part of the cost is time: your pieces are still at home."
     },
     {
       "id": "pos.piece_undeveloped.l2",
@@ -332,7 +332,7 @@
       "code": "PIECE_UNDEVELOPED",
       "tier": "*",
       "phase": "*",
-      "text": "The rule broken: develop your pieces first. Development means bringing knights and bishops off their starting squares so they join the game. You spent a move elsewhere while several pieces were still at home."
+      "text": "Some minor pieces are still on their starting squares. Development means bringing knights and bishops off their starting squares so they join the game. Check whether developing one would answer the threat more safely."
     },
     {
       "id": "pos.piece_undeveloped.l3",
@@ -343,7 +343,7 @@
       "code": "PIECE_UNDEVELOPED",
       "tier": "*",
       "phase": "*",
-      "text": "Before each move, ask: \"Does this bring a new piece into play?\" Moving the same piece twice, or pushing edge pawns, gives your opponent free time. {{#threat_move_san}}Your opponent was also preparing {{threat_move_san}}, aimed at {{threat_square}}.{{/threat_move_san}}"
+      "text": "Before each move, ask: \"Does this bring a new piece into play?\" Repeating a piece move or pushing an edge pawn can cost time. It can also be useful to stop a threat; compare it with developing a piece. {{#threat_move_san}}Your opponent was also preparing {{threat_move_san}}, aimed at {{threat_square}}.{{/threat_move_san}}"
     },
     {
       "id": "pos.piece_undeveloped.l4",

@@ -20,6 +20,8 @@ export type ClassifyMove = (input: {
 // ---- implemented by ENGINE: app/src/engine/orchestrator.ts ----------------------------------
 export interface MoveRequest {
   fen: string;
+  /** Explicitly registered casual beginner bot; absent for all tournament/human games. */
+  casualBotId?: string;
   profile: EngineProfile;
   mode: GameMode;
   strengthCap?: number;           // target Elo for capped modes
@@ -39,6 +41,7 @@ export interface AnalysisProvider { analyse(fen: string, limits: SearchLimits): 
 
 // ---- implemented by COACH: app/src/services/coachService.ts ---------------------------------
 export interface AutopsyInput {
+  history?: import('./types').EnginePositionHistory;
   fenBefore: string;
   playedUci: string;
   moverColor: 'WHITE' | 'BLACK';

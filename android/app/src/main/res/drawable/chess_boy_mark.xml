@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Both chess pieces stay inside the 66 dp adaptive-icon safe circle. -->
+    <group android:pivotX="54" android:pivotY="54" android:scaleX="0.78" android:scaleY="0.78">
+        <path
+            android:fillColor="@color/chess_brand_orange"
+            android:pathData="M43,24H47V29H52V33H47V38H43V33H38V29H43Z M45,40C36,40 31,47 31,57H59C59,47 54,40 45,40Z M33,59H57L61,76H64C66,76 67,77 67,79V81H24V79C24,77 25,76 27,76H29Z" />
+        <path
+            android:fillColor="@color/chess_brand_orange_light"
+            android:pathData="M72,53C76,53 78,56 78,59C78,62 76,64 74,65H77V68H75L79,77H82C84,77 85,78 85,80V81H67V77H69L72,68H68V65H71C67,64 66,62 66,59C66,56 68,53 72,53Z" />
+    </group>
+</vector>

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="chess_shell_background">@color/chess_brand_midnight</color>
+    <color name="chess_shell_text">#FFFFFF</color>
+    <color name="chess_shell_text_secondary">#FFF8F1</color>
+    <bool name="chess_shell_light_bars">false</bool>
+</resources>

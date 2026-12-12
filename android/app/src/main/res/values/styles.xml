@@ -3,20 +3,36 @@
 
     <!-- Base application theme. -->
     <style name="AppTheme" parent="Theme.AppCompat.Light.DarkActionBar">
-        <!-- Customize your theme here. -->
-        <item name="colorPrimary">@color/colorPrimary</item>
-        <item name="colorPrimaryDark">@color/colorPrimaryDark</item>
-        <item name="colorAccent">@color/colorAccent</item>
+        <item name="colorPrimary">@color/chess_brand_midnight_soft</item>
+        <item name="colorPrimaryDark">@color/chess_brand_midnight</item>
+        <item name="colorAccent">@color/chess_brand_orange</item>
+        <item name="android:textColorPrimary">@color/chess_shell_text</item>
+        <item name="android:textColorSecondary">@color/chess_shell_text_secondary</item>
     </style>
 
     <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.DayNight.NoActionBar">
         <item name="windowActionBar">false</item>
         <item name="windowNoTitle">true</item>
         <item name="android:background">@null</item>
+        <item name="colorPrimary">@color/chess_brand_midnight_soft</item>
+        <item name="colorPrimaryDark">@color/chess_brand_midnight</item>
+        <item name="colorAccent">@color/chess_brand_orange</item>
+        <item name="android:textColorPrimary">@color/chess_shell_text</item>
+        <item name="android:textColorSecondary">@color/chess_shell_text_secondary</item>
+        <item name="android:windowBackground">@color/chess_shell_background</item>
+        <item name="android:statusBarColor">@color/chess_shell_background</item>
+        <item name="android:navigationBarColor">@color/chess_shell_background</item>
+        <item name="android:windowLightStatusBar">@bool/chess_shell_light_bars</item>
+        <item name="android:windowLightNavigationBar">@bool/chess_shell_light_bars</item>
     </style>
 
 
     <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
         <item name="android:background">@drawable/splash</item>
+        <item name="windowSplashScreenBackground">@color/chess_brand_midnight</item>
+        <item name="android:statusBarColor">@color/chess_brand_midnight</item>
+        <item name="android:navigationBarColor">@color/chess_brand_midnight</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
     </style>
 </resources>

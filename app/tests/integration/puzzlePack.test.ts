@@ -91,7 +91,7 @@ describe('puzzle pack import (app)', () => {
   it('does not wrap the import in a transaction (a concurrent chess-move write must never be swallowed)', async () => {
     const db = await freshDb();
     let tx = 0;
-    const spy = { ...db, transaction: async <T,>(fn: () => Promise<T>) => { tx++; return db.transaction(fn); } };
+    const spy = { ...db, transaction: async <T,>(fn: Parameters<typeof db.transaction<T>>[0]) => { tx++; return db.transaction(fn); } };
     await importPuzzlePack(spy, manifest, gz);
     expect(tx).toBe(0);
   });

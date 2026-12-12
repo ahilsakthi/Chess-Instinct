@@ -1,0 +1,84 @@
+name: Optional puzzle packs
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: chess-boy-puzzle-packs
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5.0.0
+        with:
+          node-version: '22.20.0'
+          cache: npm
+      - run: npm ci
+      - uses: actions/cache@v4.2.3
+        with:
+          path: ${{ runner.temp }}/puzzles
+          key: lichess-puzzle-dump-${{ hashFiles('tools/puzzle_pack.pin.json') }}
+      - name: Build and verify rating slices from the pinned CC0 dump
+        env:
+          NODE_OPTIONS: --max-old-space-size=5120
+        run: |
+          set -euo pipefail
+          pin=$(jq -er .input_sha256 tools/puzzle_pack.pin.json)
+          if ! [[ "$pin" =~ ^[0-9a-f]{64}$ ]]; then
+            echo '::error::The optional puzzle source pin must be a lowercase SHA-256 digest.'
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/puzzles"
+          dump="$RUNNER_TEMP/puzzles/lichess_db_puzzle.csv.zst"
+          if [ ! -s "$dump" ]; then
+            curl -fL --retry 3 "$(jq -r .source_url tools/puzzle_pack.pin.json)" -o "$dump.partial"
+            mv "$dump.partial" "$dump"
+          fi
+          node --experimental-strip-types tools/build_puzzle_pack.ts --input "$dump" \
+            --pin tools/puzzle_pack.pin.json --strict-pin --no-sqlite --bundle-dir "$RUNNER_TEMP/compiled-puzzles" \
+            --min-rating 400 --max-rating 2999 --max-count 60000 --bucket 100 --min-plays 300 --min-popularity 80 --max-rd 100 \
+            --require-count 25000
+          node --experimental-strip-types tools/stage_puzzle_release.ts "$RUNNER_TEMP/compiled-puzzles" puzzle-assets
+          npx vitest run app/tests/tools/stagePuzzleRelease.test.ts
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: chess-boy-puzzle-assets
+          path: puzzle-assets/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          name: chess-boy-puzzle-assets
+          path: puzzle-assets
+      - name: Publish optional content independently of the latest APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag=puzzle-packs
+          catalog="puzzle-assets/puzzle-packs.catalog.json"
+          test -s "$catalog"
+          if ! gh release view "$tag" > /dev/null 2>&1; then
+            gh release create "$tag" --target "$GITHUB_SHA" --prerelease --title 'Chess Boy puzzle packs' \
+              --notes 'Free rating-sliced Lichess CC0 puzzles for optional in-app download.'
+          fi
+          # Existing readers can finish using the previous catalog until the new one is uploaded.
+          gh release upload "$tag" puzzle-assets/*.manifest.json puzzle-assets/*.ndjson.gz --clobber
+          gh release upload "$tag" "$catalog" --clobber

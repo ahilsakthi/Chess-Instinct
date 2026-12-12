@@ -2,8 +2,12 @@
 // The integrator replaces this with the real services. Demo "engine" = random legal moves (captures first).
 // Demo coaching text is a fixed placeholder template — never generated text (D-02).
 import type { AutopsyOutput, ClaimableDraw } from '../shared/ports';
+import { APP_NAME } from '../shared/branding';
+import { GRADUATION_SOLVES, nextIntervalDays } from '../domain/journal';
+import { DEFAULT_SETTINGS, HOUR_MS, isWoodpeckerCooldownHours } from '../domain/calibration';
+import { opponentThreats } from '../domain/opponentThreats';
 import { buildPdf, type PdfBlock } from '../services/pdfWriter';
-import type { ClockState, Color, DeviceBudgets, PvLine } from '../shared/types';
+import type { ClockState, Color, DeviceBudgets, PvLine, WoodpeckerCycleSummary } from '../shared/types';
 import {
   START_FEN, applyUci, isGameOver, legalUciMoves, pieceCount, turnOf, uciLineToSan,
 } from './chess';
@@ -15,7 +19,7 @@ import type {
   Puzzle, PuzzlePackProgress, ReviewView, SrsCard, TodayPlan, Tournament, WarRoomData, WoodpeckerState,
 } from './services';
 
-interface StoredMove extends MoveView { id: string; fenBefore: string; fenAfter: string; clockRemainingMs: number; }
+interface StoredMove extends MoveView { id: string; fenBefore: string; fenAfter: string; clockRemainingMs: number; reflection?: string }
 interface StoredGame {
   view: LiveGameView;
   moves: StoredMove[];
@@ -84,7 +88,8 @@ export function createDemoServices(opts: DemoOptions = {}): AppServices {
 
   const games = new Map<string, StoredGame>();
   const reports: (ExplanationReport & { exported: boolean; at: string })[] = [];
-  let settings: AppSettings = { theme: 'system', touchMoveDefault: false, fadingBoardDefault: false, shockPct: 28, backupReminderWeekly: true, keepAwake: true, botSparring: false, boardTheme: 'classic', pieceTheme: 'classic' };
+  let settings: AppSettings = { theme: 'system', touchMoveDefault: false, fadingBoardDefault: false, shockPct: 28, backupReminderWeekly: true, keepAwake: true, botSparring: false, boardTheme: 'classic', pieceTheme: 'classic',soundEnabled:true,hapticsEnabled:true,
+    woodpeckerCooldownHours: DEFAULT_SETTINGS.woodpecker_cooldown_hours };
   let lichess: LichessStatus = { signedIn: false, username: null, online: online(), lastSyncAt: null };
   let calibration: CalibrationStatus = {
     benchmarkDone: false, assessmentGamesPlayed: 0, assessmentGamesRequired: 4, provisional: true, puzzleTestDone: false, levelCheckDone: false, levelCheckSkipped: false,
@@ -92,7 +97,10 @@ export function createDemoServices(opts: DemoOptions = {}): AppServices {
   };
   let tournament: Tournament | null = null;
   let puzzleRating = 1500;
-  let woodpecker: WoodpeckerState = { setId: null, size: 0, cycle: 0, cycleDays: 28, solved: 0, cooldownUntil: null, locked: false, overrideAllowed: true };
+  const emptyWoodpecker: WoodpeckerState = { setId: null, size: 0, cycle: 0, cycleDays: 28, solved: 0, cooldownUntil: null, locked: false, overrideAllowed: true };
+  let woodpecker = { ...emptyWoodpecker };
+  const roundHistory: WoodpeckerCycleSummary[] = [];
+  let roundStartedAt = 0, roundTimeMs = 0, roundTimedAttempts = 0, roundOverride = false;
   let roundPuzzle: (typeof puzzles)[number] | null = null;
   const doneSteps = new Set<string>();
   const failed = new Set<string>();
@@ -261,7 +269,7 @@ export function createDemoServices(opts: DemoOptions = {}): AppServices {
     ['n3', { uci: 'c7c6', why: 'Caro-Kann: prepares ...d5 while keeping the light-squared bishop free.' }],
   ]);
   const srsCards: SrsCard[] = [
-    { nodeId: 'n1', arsenalId: 'be4-CLASSICAL_PRIMARY', fen: 'rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2', playerColor: 'BLACK', moveNumber: 2, briefing: 'Open Games: fight for the centre, develop knights before bishops, castle early.', firstTime: true },
+    { nodeId: 'n1', arsenalId: 'be4-CLASSICAL_PRIMARY', fen: 'rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2', playerColor: 'BLACK', moveNumber: 2, briefing: 'Open Games: fight for the centre, develop knights before bishops, castle early.', firstTime: true, expectedUci: 'b8c6', expectedSan: 'Nc6' },
     { nodeId: 'n2', arsenalId: 'w-CLASSICAL_PRIMARY', fen: 'r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3', playerColor: 'WHITE', moveNumber: 3 },
     { nodeId: 'n3', arsenalId: 'be4-BULLETPROOF_SOLID', fen: 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1', playerColor: 'BLACK', moveNumber: 1 },
   ];
@@ -277,7 +285,7 @@ export function createDemoServices(opts: DemoOptions = {}): AppServices {
     { id: 'x1', kind: 'PILLAR', pillar: 'prophylaxis', title: 'Stop the knight jump', fen: 'r1bq1rk1/pp2bppp/2n1pn2/3p4/2PP4/2N1PN2/PP3PPP/R2QKB1R w KQ - 0 8', prompt: 'What does Black want? Find a quiet move that stops it.', playerColor: 'WHITE', solution: ['a2a3'], why: 'a3 takes the b4 square away from the knight before it lands there.' },
     { id: 'x2', kind: 'BLIND', title: 'Calculate 3 moves', fen: '6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1', prompt: 'Without moving pieces, enter the winning move.', playerColor: 'WHITE', plies: 1, solution: ['d1d8'], why: 'Rd8 is checkmate: the pawns on f7, g7 and h7 block the king.' },
     { id: 'x3', kind: 'SOLITAIRE', title: 'Model game: guess move 12', fen: 'r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3', prompt: 'Guess the master\'s move and type your plan.', playerColor: 'WHITE', solution: ['f1b5'], why: 'The master played Bb5, pressuring the defender of e5.' },
-    { id: 'x4', kind: 'ONLY_MOVE', title: 'Only move #1', fen: 'k7/8/1K6/8/8/8/7Q/8 w - - 0 1', prompt: 'Only one move wins outright. One mistake ends the run.', playerColor: 'WHITE', solution: ['h2h8'], why: 'Qh8 is mate; everything else lets the king breathe.' },
+    { id: 'x4', kind: 'ONLY_MOVE', onlyMove: true, title: 'Only move #1', fen: 'k7/8/1K6/8/8/8/7Q/8 w - - 0 1', prompt: 'Only one move wins outright. One mistake ends the run.', playerColor: 'WHITE', solution: ['h2h8'], why: 'Qh8 is mate; everything else lets the king breathe.' },
     { id: 'x5', kind: 'STRUCTURE', title: 'Carlsbad structure', fen: 'r1bq1rk1/pp2bppp/2n1pn2/3p4/2PP4/2N1PN2/PP3PPP/R2QKB1R w KQ - 0 8', prompt: 'Typical plan: minority attack with b4–b5.', playerColor: 'WHITE', solution: ['b2b4'], why: 'b4 starts the minority attack against Black\'s queenside pawns.' },
   ];
 
@@ -295,6 +303,22 @@ export function createDemoServices(opts: DemoOptions = {}): AppServices {
 
   // ---------- services
   const svc: Omit<AppServices, 'files' | 'puzzlePack' | 'syncReminders'> = {
+    isDemo: true,
+    async positionThreats(request) {
+      if (activeGame()) throw new Error('Opponent threats are locked while a game is in progress (fair play).');
+      if (request.kind !== 'REVIEW') throw new Error('Open a finished game to view opponent threats.');
+      const { gameId, fromPly, variation = [] } = request.context;
+      const game = games.get(gameId);
+      let fen = game?.fens[fromPly];
+      if (!game || game.view.status !== 'COMPLETED' || !fen || variation.length > 80) throw new Error('Choose a position from a finished game.');
+      for (const uci of variation) {
+        const move = applyUci(fen, uci);
+        if (!move) throw new Error('Choose a legal line from a finished game.');
+        fen = move.fen;
+      }
+      if (fen !== request.fen) throw new Error('Choose a position from a finished game.');
+      return opponentThreats(fen, game.view.playerColor);
+    },
     gameService: {
       async createGame(o: CreateGameOptions) {
         if (activeGame()) throw new Error('A game is already active. Finish, resign or claim a draw first.');
@@ -396,10 +420,21 @@ export function createDemoServices(opts: DemoOptions = {}): AppServices {
         });
         return {
           game: summary(g), startingFen: g.view.startingFen,
+          ...(g.view.terminationReason ? { terminationReason: g.view.terminationReason } : {}),
           moves: g.moves.map((m) => ({ ...m, tier: flagged.has(m.id) ? g.coaching.get(m.id)!.autopsy.factSheet.error_tier : undefined, isRootCause: chains.some((c) => c.chain.some((l) => l.isRoot && l.moveId === m.id)) })),
           autopsies, rootCauseChains: chains,
           openingDebrief: { gameId, exitPly: 6, deviatedBy: 'PLAYER', playedSan: 'Nf6', bookSan: 'g6', idea: 'g6 blocks the queen\'s attack on f7 and prepares Bg7.' },
         };
+      },
+      async saveReflection(gameId, moveId, text) {
+        const g = games.get(gameId);
+        const move = g?.moves.find((m) => m.id === moveId && m.side === g.view.playerColor);
+        if (!move || g?.view.status !== 'COMPLETED') throw new Error('Choose your move from a finished game.');
+        const note = text.trim();
+        if (note.length > 500) throw new Error('Keep your note to 500 characters.');
+        if (note) move.reflection = note;
+        else delete move.reflection;
+        return note || null;
       },
       async listGames(limit = 50) {
         return [...games.values()].sort((a, b) => b.startedAt.localeCompare(a.startedAt)).slice(0, limit).map(summary);
@@ -509,7 +544,23 @@ export function createDemoServices(opts: DemoOptions = {}): AppServices {
         },
       },
       middlegame: {
-        async list(kind, pillar) { return exercises.filter((e) => e.kind === kind && (!pillar || e.pillar === pillar)).map(({ solution: _s, why: _w, ...e }) => e); },
+        clockPressure: {
+          async positions() { return []; },
+          async check() { throw new Error('There are no reviewed clock positions in the demo.'); },
+          async published() {
+            return exercises.filter((e) => e.kind === 'ONLY_MOVE' && e.onlyMove).map(({ solution: _s, why: _w, ...e }) => e);
+          },
+          async checkPublished(id, uci) {
+            const ex = exercises.find((e) => e.id === id && e.kind === 'ONLY_MOVE' && e.onlyMove);
+            if (!ex || !legalUciMoves(ex.fen).includes(uci)) throw new Error('Choose a legal move in a published practice position.');
+            const solutionSan = uciLineToSan(ex.fen, ex.solution);
+            return { correct: uci === ex.solution[0], expectedSan: solutionSan[0] ?? '', explanation: ex.why, solutionSan };
+          },
+        },
+        async list(kind, pillar, filter) {
+          return exercises.filter((e) => e.kind === kind && (!pillar || e.pillar === pillar)
+            && (filter?.exerciseId === undefined || e.id === filter.exerciseId)).map(({ solution: _s, why: _w, ...e }) => e);
+        },
         async reply() { return { replyUci: null, done: true }; },
         async submit(id, answer) {
           const ex = exercises.find((e) => e.id === id)!;
@@ -547,15 +598,25 @@ export function createDemoServices(opts: DemoOptions = {}): AppServices {
           if (!onTrack || uciLine.length >= p.solution.length) return { replyUci: null, done: true };
           return { replyUci: p.solution[uciLine.length] ?? null, done: !p.solution[uciLine.length] };
         },
-        async submit(id, uciLine) {
+        async submit(id, uciLine, timeMs) {
           const p = puzzles.find((x) => x.id === id)!;
           const correct = uciLine.length >= p.solution.length && p.solution.every((u, i) => uciLine[i] === u);
           if (!correct) failed.add(id); else failed.delete(id);
-          if (roundPuzzle && roundPuzzle.id === id && woodpecker.status === 'ACTIVE') {
+          if (roundPuzzle && roundPuzzle.id === id && woodpecker.status === 'ACTIVE' && woodpecker.setId) {
             // A Repeat-rounds puzzle counts toward the round, not the puzzle rating.
             roundPuzzle = null;
             const attempted = (woodpecker.attempted ?? 0) + 1;
-            woodpecker = { ...woodpecker, attempted, solved: woodpecker.solved + (correct ? 1 : 0), ...(attempted >= woodpecker.size ? { status: 'COOLDOWN' as const, cooldownUntil: iso(now() + DAY) } : {}) };
+            woodpecker = { ...woodpecker, attempted, solved: woodpecker.solved + (correct ? 1 : 0) };
+            if (Number.isSafeInteger(timeMs) && timeMs >= 0) { roundTimeMs += timeMs; roundTimedAttempts++; }
+            if (attempted >= woodpecker.size) {
+              const finishedAt = now(), final = woodpecker.cycleDays <= 1;
+              roundHistory.unshift({ cycleId: newId('cycle'), setId: woodpecker.setId!, title: 'Woodpecker set', cycle: woodpecker.cycle,
+                cycleDays: woodpecker.cycleDays, startedAt: iso(roundStartedAt), completedAt: iso(finishedAt), final,
+                totalPuzzles: woodpecker.size, attempted, correct: woodpecker.solved, timedAttempts: roundTimedAttempts,
+                puzzleTimeMs: roundTimedAttempts ? roundTimeMs : null, elapsedMs: Math.max(0, finishedAt - roundStartedAt), cooldownOverridden: roundOverride });
+              const hours = settings.woodpeckerCooldownHours ?? DEFAULT_SETTINGS.woodpecker_cooldown_hours;
+              woodpecker = final ? { ...emptyWoodpecker } : { ...woodpecker, status: 'COOLDOWN', cooldownUntil: iso(finishedAt + hours * HOUR_MS) };
+            }
             return { correct, solutionSan: uciLineToSan(p.fen, p.solution) };
           }
           puzzleRating += correct ? 8 : -8;
@@ -566,6 +627,7 @@ export function createDemoServices(opts: DemoOptions = {}): AppServices {
       },
       woodpecker: {
         async state() { return { ...woodpecker }; },
+        async history() { return roundHistory.map((round) => ({ ...round })); },
         async createSet(size) {
           if (woodpecker.locked) throw new Error('The current set is locked once Cycle 1 starts.');
           if (size < 300 || size > 800) throw new Error('Set size must be 300–800 puzzles.');
@@ -574,20 +636,24 @@ export function createDemoServices(opts: DemoOptions = {}): AppServices {
         },
         async startCycle(override) {
           if (!woodpecker.setId) throw new Error('Create a set first.');
-          if (woodpecker.cooldownUntil && Date.parse(woodpecker.cooldownUntil) > now() && !override) throw new Error('Cooldown active.');
+          if (woodpecker.status !== 'DRAFT' && woodpecker.status !== 'COOLDOWN') throw new Error('Finish the current round first.');
+          const started = now();
+          const cooling = !!woodpecker.cooldownUntil && Date.parse(woodpecker.cooldownUntil) > started;
+          if (cooling && !override) throw new Error('Cooldown active.');
           const cycle = woodpecker.cycle + 1;
+          roundStartedAt = started; roundOverride = cooling; roundTimeMs = 0; roundTimedAttempts = 0;
           woodpecker = { ...woodpecker, cycle, locked: true, solved: 0, attempted: 0, status: 'ACTIVE', cooldownUntil: null, cycleDays: cycle === 1 ? 28 : Math.max(1, Math.ceil(woodpecker.cycleDays / 2)) };
           return { ...woodpecker };
         },
       },
       journal: {
         async due() { return journal.filter((j) => Date.parse(j.dueAt) <= now()).map(({ best: _b, ...j }) => j); },
-        async submit(itemId, uci) {
+        async submit(itemId, line) {
           const j = journal.find((x) => x.id === itemId)!;
-          const correct = uci === j.best;
+          const correct = typeof line === 'string' ? line === j.best : line.length === 1 && line[0] === j.best;
           j.streak = correct ? j.streak + 1 : 0;
-          j.dueAt = iso(now() + (correct ? 3 : 1) * DAY);
-          const graduated = j.streak >= 3;
+          j.dueAt = iso(now() + nextIntervalDays(j.streak) * DAY);
+          const graduated = j.streak >= GRADUATION_SOLVES;
           if (graduated) journal.splice(journal.indexOf(j), 1);
           return { correct, streak: j.streak, graduated, bestSan: uciLineToSan(j.fen, [j.best])[0] ?? j.best };
         },
@@ -714,7 +780,8 @@ export function createDemoServices(opts: DemoOptions = {}): AppServices {
             { moveBucket: '1–10', accuracy: 88 }, { moveBucket: '11–20', accuracy: 81 }, { moveBucket: '21–30', accuracy: 74 },
             { moveBucket: '31–40', accuracy: 69 }, { moveBucket: '41–50', accuracy: 65 }, { moveBucket: '51+', accuracy: 61 },
           ],
-          trends: { retention: series(62, 2), puzzleRating: series(1480, 12), sparringAccuracy: series(70, 1), lichessRating: series(1600, 4) },
+          trends: { retention: series(62, 2), puzzleRating: series(1480, 12), sparringAccuracy: series(70, 1), lichessRating: series(1600, 4),
+            calibratedRating: calibration.calibratedRating === null ? [] : [{date:iso(now()).slice(0,10),value:calibration.calibratedRating}] },
           kpis: [
             { id: 'BO-01', label: 'Opening recall (first try)', current: 71, target: 90, unit: '%', better: 'HIGHER' },
             { id: 'BO-03', label: 'Middlegame blunders per game', current: 1.4, target: null, unit: '', better: 'LOWER' },
@@ -768,17 +835,24 @@ export function createDemoServices(opts: DemoOptions = {}): AppServices {
           rating: 1608, calibratedRating: null, puzzleRating: null, baselineStartedAt: null, seedRating: 1608,
         };
         tournament = null;
-        woodpecker = { setId: null, size: 0, cycle: 0, cycleDays: 28, solved: 0, cooldownUntil: null, locked: false, overrideAllowed: true };
+        woodpecker = { ...emptyWoodpecker };
+        roundHistory.length = 0;
+        settings.woodpeckerCooldownHours = DEFAULT_SETTINGS.woodpecker_cooldown_hours;
       },
     },
 
     settings: {
       async get() { return { ...settings }; },
-      async update(patch) { settings = { ...settings, ...patch }; return { ...settings }; },
+      async update(patch) {
+        if (patch.woodpeckerCooldownHours !== undefined && !isWoodpeckerCooldownHours(patch.woodpeckerCooldownHours)) {
+          throw new Error('Choose a whole number from 48 to 72 hours.');
+        }
+        settings = { ...settings, ...patch }; return { ...settings };
+      },
       async engineStatus() { return { primary: 'STOCKFISH_NATIVE', nativeOk: true, wasmFallbackActive: false, lc0Enabled: false, lc0Mode: 'OFF', benchmarkNps: calibration.benchmarkDone ? budgets.benchmarkNps : undefined, measuredAt: calibration.benchmarkDone ? budgets.measuredAt : undefined }; },
       async licences() {
         return {
-          app: { name: 'Chess Instinct', licence: 'GPL-3.0-or-later' },
+          app: { name: APP_NAME, licence: 'GPL-3.0-or-later' },
           sourceUrl: 'https://github.com/ahilsakthi/Chess-Instinct',
           thirdParty: [
             { name: 'Stockfish', licence: 'GPL-3.0' }, { name: 'Lc0 / Maia (if enabled)', licence: 'GPL-3.0 (weights: check licence)' },

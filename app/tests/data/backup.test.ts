@@ -1,10 +1,14 @@
 // FR-DATA-01 / FR-DATA-03 / Invariant 4: backup round-trip, restore validation, delete-all.
-import { freshDb } from '../shared/testDb';
+import { freshDb, migrationSql } from '../shared/testDb';
 import { openSqlJsDb } from '../../src/data/sqljsDb';
 import { BackupService, LICHESS_TOKEN_KEY, checkGameMoves, packBackup, sha256Hex, tableCounts, tablesContaining, unpackBackup, type BackupManifest } from '../../src/services/backup';
 import { GameService } from '../../src/services/gameService';
+import { importPgn } from '../../src/lichess/gamesSync';
 import { FakeEngine, FakeTime, MemorySecretStore, fakeDrawRules, seqIds } from './helpers';
 import type { Db } from '../../src/shared/platform';
+import schemaV1 from '../../src/data/migrations/001_initial.sql?raw';
+import { SCHEMA_VERSION } from '../../src/data/migrate';
+import { CasualPlay } from '../../src/services/casualPlay';
 
 const TOKEN = 'lip_SuperSecretToken123';
 
@@ -54,6 +58,152 @@ async function forge(db: Db): Promise<Uint8Array> {
 }
 
 describe('BackupService', () => {
+  it('records last successful backup only after explicit native-save confirmation, ignoring historical generation stamps',async () => {
+    const db=await freshDb(),time=new FakeTime();
+    try {
+      const service=await makeService(db,new MemorySecretStore(),time);
+      await db.run("INSERT INTO audit_log(id,event,detail,created_at) VALUES('historical','BACKUP_EXPORTED','{}',?)",[time.nowIso()]);
+      expect(await service.lastSuccessfulExport()).toBeNull();
+      const generated=await service.exportBackup();
+      expect(await service.lastSuccessfulExport()).toBeNull();
+      expect(await db.get("SELECT COUNT(*) c FROM audit_log WHERE event='BACKUP_GENERATED'")).toEqual({ c:1 });
+      time.advance(60000);const confirmedAt=time.nowIso();
+      await service.confirmExported(generated.manifest);
+      expect(await service.lastSuccessfulExport()).toEqual({ savedAt:confirmedAt });
+      expect(await db.get("SELECT json_extract(detail,'$.confirmed') confirmed FROM audit_log WHERE event='BACKUP_EXPORTED' AND id<>'historical'")).toEqual({ confirmed:1 });
+    } finally { await db.close(); }
+  });
+  it('exports one consistent snapshot while a foreground result waits for the connection lease', async () => {
+    const src = await freshDb(); const dst = await freshDb();
+    let entered!: () => void; let release!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const gated = (db: Db): Db => ({ ...db, exportBytes: async () => { const bytes = await db.exportBytes(); entered(); await gate; return bytes; } });
+    const source: Db = { ...gated(src), exclusive: (fn) => src.exclusive((locked) => fn(gated(locked))) };
+    try {
+      const exporting = (await makeService(source)).exportBackup();
+      await started;
+      let wrote = false;
+      const result = src.run("INSERT INTO rating_history(id,source,rating) VALUES('later','APP_CALIBRATED',1200)").then(() => { wrote = true; });
+      await Promise.resolve(); expect(wrote).toBe(false);
+      release(); const backup = await exporting; await result;
+      expect(backup.dbBytes.buffer).toBe(backup.bytes.buffer);
+      await (await makeService(dst)).restoreBackup(backup.bytes);
+      expect(await dst.get('SELECT COUNT(*) c FROM rating_history')).toEqual({ c: 0 });
+      expect(await src.get('SELECT COUNT(*) c FROM rating_history')).toEqual({ c: 1 });
+    } finally { release(); await src.close(); await dst.close(); }
+  });
+  it('copies historical tables in bounded pages rather than materializing the complete puzzle database', async () => {
+    const src = await freshDb(); const dst = await freshDb();
+    try {
+      const backup = await (await makeService(src)).exportBackup();
+      const service = new BackupService({ db: dst, time: new FakeTime(), secretStore: new MemorySecretStore(), ids: seqIds('paged'), openBytes: async (bytes) => {
+        const db = await openSqlJsDb(bytes);
+        return { ...db, all: async <T,>(sql: string, params?: unknown[]) => {
+          if (/^SELECT \* FROM /i.test(sql) && !/LIMIT/i.test(sql)) throw new Error('Unbounded table copy');
+          return db.all<T>(sql, params);
+        } };
+      } });
+      await expect(service.restoreBackup(backup.bytes)).resolves.toBeTruthy();
+    } finally { await src.close(); await dst.close(); }
+  });
+  it('round-trips finished two-player history while keeping runtime registration strict', async () => {
+    const src = await freshDb(); const dst = await freshDb(); const time = new FakeTime();
+    try {
+      const games = new GameService({ db: src, time, ids: seqIds('local'), engine: new FakeEngine(time), drawRules: fakeDrawRules() });
+      const { game } = await games.createGame({ mode: 'COACHING', engineProfile: 'LADDER_SPARRING_HUMANLIKE', playerColor: 'WHITE', timeControl: { initialSec: 600, incrementSec: 0 } });
+      await src.run('INSERT INTO local_play(game_id,created_at) VALUES(?,?)', [game.gameId, time.nowIso()]);
+      await games.commitLocalPly({ gameId: game.gameId, uci: 'e2e4', clientMoveId: 'local-move' });
+      await games.finishLocalGame(game.gameId, { kind: 'DRAW' });
+      const backup = await (await makeService(src)).exportBackup();
+      await (await makeService(dst)).restoreBackup(backup.bytes);
+      expect(await tableDigest(dst, 'local_play')).toBe(await tableDigest(src, 'local_play'));
+      expect(await tableDigest(dst, 'game_moves')).toBe(await tableDigest(src, 'game_moves'));
+      await expect(dst.run('INSERT INTO local_play(game_id,created_at) VALUES(?,?)', [game.gameId, time.nowIso()])).rejects.toThrow(/registered before play/);
+    } finally { await src.close(); await dst.close(); }
+  });
+
+  it('restores completed casual games with their sealed move archives and strict runtime guards', async () => {
+    const src = await freshDb(); const dst = await freshDb(); const time = new FakeTime();
+    try {
+      const games = new GameService({ db: src, time, ids: seqIds('casual-game'), engine: new FakeEngine(time), drawRules: fakeDrawRules() });
+      const { game } = await games.createGame({ mode: 'COACHING', engineProfile: 'LADDER_SPARRING_HUMANLIKE', playerColor: 'WHITE', timeControl: { initialSec: 600, incrementSec: 0 } });
+      const casual = new CasualPlay({ db: src, time, ids: seqIds('branch'), engine: { async analyse() { throw new Error('not needed'); } }, gameCore: games, async assertFairPlay() {} });
+      await casual.setup(game.gameId, 'pip');
+      await games.commitMove({ gameId: game.gameId, uci: 'e2e4', clientMoveId: 'branch-move' });
+      await casual.takeBack(game.gameId);
+      await games.resign(game.gameId);
+      const backup = await (await makeService(src)).exportBackup();
+      await (await makeService(dst)).restoreBackup(backup.bytes);
+      expect(await tableDigest(dst, 'casual_play')).toBe(await tableDigest(src, 'casual_play'));
+      expect(await tableDigest(dst, 'casual_branches')).toBe(await tableDigest(src, 'casual_branches'));
+      await expect(dst.run("INSERT INTO casual_play(game_id,bot_id) VALUES(?,'pip')", [game.gameId])).rejects.toThrow(/Casual play/);
+      const row = await src.get<{ id: string; branch_json: string }>('SELECT id,branch_json FROM casual_branches');
+      const archive = JSON.parse(row!.branch_json); archive.moves[0].uci = 'e2e5';
+      await src.exec('DROP TRIGGER trg_casual_branch_seal');
+      await src.run('UPDATE casual_branches SET branch_json=? WHERE id=?', [JSON.stringify(archive), row!.id]);
+      const before = await tableDigest(dst, 'games');
+      await expect((await makeService(dst)).restoreBackup(await forge(src))).rejects.toMatchObject({ code: 'BACKUP_INCONSISTENT' });
+      expect(await tableDigest(dst, 'games')).toBe(before);
+    } finally { await src.close(); await dst.close(); }
+  });
+  it('validates an older backup manifest before upgrading its temporary database', async () => {
+    const src = await openSqlJsDb();
+    const dst = await freshDb();
+    try {
+      await src.exec(schemaV1);
+      await src.exec('PRAGMA user_version = 1');
+      await src.run("INSERT INTO player_profile (id, display_name, reported_lichess_rapid) VALUES (1, 'Older phone', 1608)");
+      const bytes = await src.exportBytes();
+      const manifest = await manifestOf(bytes, src);
+      const restored = await (await makeService(dst)).restoreBackup(packBackup(manifest, bytes));
+      expect(restored.schemaVersion).toBe(SCHEMA_VERSION);
+      expect(await dst.get('SELECT display_name FROM player_profile')).toEqual({ display_name: 'Older phone' });
+      expect(await src.get('PRAGMA user_version')).toEqual({ user_version: 1 });
+    } finally { await src.close(); await dst.close(); }
+  });
+  it('restores a v1.0.16 schema-6 full backup with its game, moves and puzzle data', async () => {
+    const src = await openSqlJsDb();
+    const dst = await freshDb();
+    try {
+      const releaseMigrations = [migrationSql.v1, migrationSql.v2, migrationSql.v3, migrationSql.v4, migrationSql.v5, migrationSql.v6];
+      for (const [index, sql] of releaseMigrations.entries()) {
+        await src.transaction(async (tx) => {
+          await tx.exec(sql);
+          await tx.exec(`PRAGMA user_version = ${index + 1}`);
+        });
+      }
+      await src.run("INSERT INTO player_profile (id, display_name, reported_lichess_rapid) VALUES (1, 'Legacy Player', 1632)");
+      const result = await importPgn(src, '[Result "1-0"]\n\n1. e4 e5 2. Nf3 1-0', { playerColor: 'WHITE' }, { ids: seqIds('legacy') });
+      expect(result).toMatchObject({ gameIds: [expect.any(String)], errors: [] });
+      await src.run(`INSERT INTO puzzles (puzzle_id, fen, moves_uci, rating, rating_deviation, popularity, nb_plays, themes)
+        SELECT 'legacy-puzzle', starting_fen, '["e2e4","e7e5","g1f3"]', 1600, 80, 90, 1000, '["opening"]' FROM games`);
+      const dbBytes = await src.exportBytes();
+      const manifest = await manifestOf(dbBytes, src);
+      expect(manifest).toMatchObject({ schemaVersion: 6, tableCounts: { games: 1, game_moves: 3, puzzles: 1 } });
+
+      // Encode the released container independently so changing the current writer cannot hide a compatibility break.
+      const encoder = new TextEncoder();
+      const magic = encoder.encode('GFBAK1\n');
+      const header = encoder.encode(JSON.stringify(manifest));
+      const file = new Uint8Array(magic.length + 4 + header.length + dbBytes.length);
+      file.set(magic);
+      new DataView(file.buffer).setUint32(magic.length, header.length);
+      file.set(header, magic.length + 4);
+      file.set(dbBytes, magic.length + 4 + header.length);
+
+      const restored = await (await makeService(dst)).restoreBackup(file);
+      expect(restored).toMatchObject({ schemaVersion: SCHEMA_VERSION, tableCounts: { games: 1, game_moves: 3, puzzles: 1 }, restoredActiveGameId: null });
+      expect(await dst.get('SELECT display_name, reported_lichess_rapid FROM player_profile')).toEqual({ display_name: 'Legacy Player', reported_lichess_rapid: 1632 });
+      expect(await tableDigest(dst, 'games')).toBe(await tableDigest(src, 'games'));
+      const movesSql = 'SELECT ply, side, uci, san, fen_before, fen_after FROM game_moves ORDER BY ply';
+      expect(await dst.all(movesSql)).toEqual(await src.all(movesSql));
+      expect(await dst.get("SELECT puzzle_id, moves_uci, setup_plies FROM puzzles WHERE puzzle_id='legacy-puzzle'")).toEqual({
+        puzzle_id: 'legacy-puzzle', moves_uci: '["e2e4","e7e5","g1f3"]', setup_plies: 1,
+      });
+      expect(await src.get('PRAGMA user_version')).toEqual({ user_version: 6 });
+    } finally { await src.close(); await dst.close(); }
+  });
   it('round-trip: restored DB matches every table (row counts + checksums); token never included', async () => {
     const time = new FakeTime();
     const src = await freshDb();
@@ -62,7 +212,7 @@ describe('BackupService', () => {
     await secrets.set(LICHESS_TOKEN_KEY, TOKEN);
     const backup = await (await makeService(src, secrets, time)).exportBackup();
 
-    expect(backup.manifest.schemaVersion).toBe(6);
+    expect(backup.manifest.schemaVersion).toBe(SCHEMA_VERSION);
     expect(backup.manifest.sha256).toBe(await sha256Hex(backup.dbBytes));
     expect(unpackBackup(backup.bytes)?.manifest).toEqual(backup.manifest); // the checksum travels inside the file
     expect(backup.manifest.tableCounts).toEqual(await tableCounts(src));
@@ -80,7 +230,7 @@ describe('BackupService', () => {
     }
     expect(result.tableCounts).toEqual(after);
     const audit = await dst.all<{ event: string }>('SELECT event FROM audit_log ORDER BY created_at, id');
-    expect(audit.map((a) => a.event)).toEqual(['BACKUP_EXPORTED', 'BACKUP_RESTORED']);
+    expect(audit.map((a) => a.event)).toEqual(['BACKUP_GENERATED', 'BACKUP_RESTORED']);
     expect(await dst.get("SELECT locked_at FROM woodpecker_sets WHERE id = 'ws'")).toEqual({ locked_at: '2026-11-20T00:00:00.000Z' });
     expect(await tablesContaining(dst, TOKEN)).toEqual([]);
   });
@@ -137,7 +287,7 @@ describe('BackupService', () => {
     const rows = await dst.all<{ event: string; detail: string }>('SELECT event, detail FROM audit_log');
     expect(rows).toHaveLength(1);
     expect(rows[0]!.event).toBe('BACKUP_RESTORE_REJECTED');
-    expect(JSON.parse(rows[0]!.detail)).toMatchObject({ reason: 'SCHEMA_VERSION_MISMATCH', found: 99, expected: 6 });
+    expect(JSON.parse(rows[0]!.detail)).toMatchObject({ reason: 'SCHEMA_VERSION_MISMATCH', found: 99, expected: SCHEMA_VERSION });
     expect({ ...(await tableCounts(dst)), audit_log: 0 }).toEqual(before);
   });
 
@@ -250,10 +400,10 @@ describe('BackupService', () => {
     }
     // Spy: capture the game row right before the wipe deletes it.
     let atWipe: Record<string, unknown> | undefined;
-    const spy: Db = { ...db, run: async (sql, params) => {
-      if (/^DELETE FROM "games"/.test(sql)) atWipe = await db.get('SELECT status, result, termination_reason, clock_running_since FROM games WHERE id = ?', [gameId]);
-      return db.run(sql, params);
-    } };
+    const spy: Db = { ...db, transaction: (fn) => db.transaction(async (tx) => fn({ ...tx, run: async (sql, params) => {
+      if (/^DELETE FROM "games"/.test(sql)) atWipe = await tx.get('SELECT status, result, termination_reason, clock_running_since FROM games WHERE id = ?', [gameId]);
+      return tx.run(sql, params);
+    } })) };
     const secrets = new MemorySecretStore();
     await secrets.set(LICHESS_TOKEN_KEY, TOKEN);
     await new BackupService({ db: spy, secretStore: secrets, time: new FakeTime(), ids: seqIds('d'), openBytes: (b) => openSqlJsDb(b) })
@@ -278,4 +428,23 @@ describe('BackupService', () => {
     const svc = new GameService({ db, time: new FakeTime(), ids: seqIds('z'), drawRules: fakeDrawRules(), engine: new FakeEngine() });
     await expect(svc.createGame({ mode: 'SPARRING', engineProfile: 'LADDER_MASTER', playerColor: 'WHITE', timeControl: { initialSec: 60, incrementSec: 0 } })).resolves.toBeTruthy();
   });
+});
+
+it('keeps the original data if closing the temporary backup fails before commit', async () => {
+  const src = await freshDb(), dst = await freshDb();
+  try {
+    await dst.run("INSERT INTO player_profile (id, display_name) VALUES (1, 'Current')");
+    const backup = await forge(src);
+    let closes = 0;
+    const service = new BackupService({db:dst, time:new FakeTime(), secretStore:new MemorySecretStore(), ids:seqIds('rollback'),
+      openBytes:async bytes => {
+        const db = await openSqlJsDb(bytes);
+        const close = db.close.bind(db);
+        db.close = async () => { closes++; await close(); throw new Error('Temporary close failed'); };
+        return db;
+      }});
+    await expect(service.restoreBackup(backup)).rejects.toThrow('Temporary close failed');
+    expect(closes).toBe(1);
+    expect(await dst.get('SELECT display_name FROM player_profile WHERE id=1')).toEqual({display_name:'Current'});
+  } finally {await src.close(); await dst.close();}
 });

@@ -9,8 +9,11 @@
 // - All searches are serialised: one at a time, in call order. `stop()` bypasses the queue.
 // - Factories must return READY (initialised) engines, e.g. createNodeEngine / wasmEngineFactory.
 import type { AnalysisProvider } from '../shared/ports';
-import type { AnalysisResult, EngineImpl, SearchLimits, UciEngine } from '../shared/types';
+import type { AnalysisResult, DeviceBudgets, EngineImpl, SearchLimits, UciEngine } from '../shared/types';
 import type { EngineAnalysis } from './uciEngine';
+
+/** B-26: cap engine threads at 4 on mobile to avoid battery/thermal throttling and UI contention. */
+export const MAX_ENGINE_THREADS = 4;
 
 export type EngineOptionValue = string | number | boolean;
 export type EngineOptions = Record<string, EngineOptionValue>;
@@ -26,8 +29,16 @@ export interface EngineBridgeDeps {
   wasm: () => Promise<UciEngine>;
   /** Initial UCI options (e.g. Threads/Hash from DeviceBudgets); re-applied after failover. */
   options?: EngineOptions;
+  /** Optional saved DeviceBudgets applied at startup (Threads capped at 4, Hash). */
+  budgets?: Pick<DeviceBudgets, 'threads' | 'hashMb'>;
   /** Observability hook (logged by the integrator). */
   onFallback?: (info: { from: EngineImpl | 'NATIVE_INIT'; error: unknown }) => void;
+}
+
+function normalizeBudgets(budgets: Pick<DeviceBudgets, 'threads' | 'hashMb'>): { threads: number; hashMb: number } {
+  const threads = Number.isFinite(budgets.threads) ? Math.max(1, Math.min(MAX_ENGINE_THREADS, Math.floor(budgets.threads))) : 1;
+  const hashMb = Number.isFinite(budgets.hashMb) ? Math.max(1, Math.min(256, Math.round(budgets.hashMb))) : 32;
+  return { threads, hashMb };
 }
 
 export class EngineBridge implements AnalysisProvider, UciEngine, OptionedEngine {
@@ -41,6 +52,11 @@ export class EngineBridge implements AnalysisProvider, UciEngine, OptionedEngine
   failovers = 0;
 
   constructor(private readonly deps: EngineBridgeDeps) {
+    if (deps.budgets) {
+      const { threads, hashMb } = normalizeBudgets(deps.budgets);
+      this.desired.set('Threads', threads);
+      this.desired.set('Hash', hashMb);
+    }
     for (const [k, v] of Object.entries(deps.options ?? {})) this.desired.set(k, v);
   }
 
@@ -112,6 +128,16 @@ export class EngineBridge implements AnalysisProvider, UciEngine, OptionedEngine
 
   newGame(): Promise<void> { return this.enqueue(() => this.run((e) => e.newGame())); }
 
+  /** Applies saved DeviceBudgets (Threads capped at 4, Hash) immediately if running, or at startup before first search. */
+  applyBudgets(budgets: Pick<DeviceBudgets, 'threads' | 'hashMb'>): Promise<void> {
+    const { threads, hashMb } = normalizeBudgets(budgets);
+    return this.enqueue(async () => {
+      this.desired.set('Threads', threads);
+      this.desired.set('Hash', hashMb);
+      if (this.engine) await this.run((e) => this.applyOptions(e));
+    });
+  }
+
   /** Plain analysis (post-game review, coach, content) always runs at FULL strength: a Club+/Sparring game leaves
    *  UCI_LimitStrength on in the remembered options, which must never weaken later analysis. */
   analyse(fen: string, limits: SearchLimits): Promise<AnalysisResult> {
@@ -124,7 +150,7 @@ export class EngineBridge implements AnalysisProvider, UciEngine, OptionedEngine
       for (const [k, v] of Object.entries(options)) this.desired.set(k, v);
       return this.run(async (e) => {
         await this.applyOptions(e);
-        return (await e.analyse(fen, { ...limits })) as EngineAnalysis;
+        return (await e.analyse(fen, { ...limits, multiPv: limits.multiPv ?? 1 })) as EngineAnalysis;
       });
     });
   }

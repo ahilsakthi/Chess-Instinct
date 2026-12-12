@@ -5,25 +5,29 @@ import { useAsync } from '../../ui/hooks';
 import { useServices } from '../../ui/ServicesContext';
 import { useStartGame } from '../../ui/useStartGame';
 import type { MiddlegameKind } from '../../ui/services';
-import { DrillBoard } from '../../components/board/DrillBoard';
+import { DrillBoard, scoreLine } from '../../components/board/DrillBoard';
 import { Card, EmptyState, ErrorNote, Loading, Screen, Tabs } from '../../components/common/ui';
 import { useNav } from '../../ui/stores';
 import { FINISH_RULES, useItemCounter } from '../../ui/useStepCompletion';
+import { ClockPressureScreen } from './ClockPressureScreen';
+import { ModelGameReplay } from './ModelGameReplay';
 
 type Tab = 'pillars' | 'blind' | 'solitaire' | 'onlymove' | 'structures' | 'chaos' | 'weekly';
 
 export function MiddlegameScreen() {
   const initial = useNav((n) => n.params.tab) as Tab | undefined;
+  const selectedExercise=useNav((n)=>n.params.exerciseId);
   const [tab, setTab] = useState<Tab>(initial ?? 'pillars');
+  if ((initial as string)==='pressure') return <ClockPressureScreen />;
   return (
     <Screen title="Middlegames">
       <Tabs<Tab> label="Middlegame sections" value={tab} onChange={setTab} tabs={[
-        { id: 'pillars', label: 'Key skills' }, { id: 'blind', label: 'Without a board' }, { id: 'solitaire', label: 'Master games' },
+        { id: 'pillars', label: 'Key skills' }, { id: 'blind', label: 'Without a board' }, { id: 'solitaire', label: 'Model games' },
         { id: 'onlymove', label: 'Only move' }, { id: 'structures', label: 'Pawn structures' }, { id: 'chaos', label: 'Unusual games' }, { id: 'weekly', label: 'Weekly test' },
       ]} />
       {tab === 'pillars' && <Pillars />}
       {tab === 'blind' && <BlindGym />}
-      {tab === 'solitaire' && <ExerciseRunner kind="SOLITAIRE" withPlan />}
+      {tab === 'solitaire' && <ExerciseRunner key={`solitaire:${selectedExercise??''}`} kind="SOLITAIRE" exerciseId={selectedExercise} withPlan />}
       {tab === 'onlymove' && <ExerciseRunner kind="ONLY_MOVE" />}
       {tab === 'structures' && <Structures />}
       {tab === 'chaos' && <Chaos />}
@@ -68,11 +72,12 @@ function BlindGym() {
   );
 }
 
-function ExerciseRunner({ kind, pillar, blind, fading, withPlan, structure, assessment }: {
-  kind: MiddlegameKind; pillar?: string; blind?: boolean; fading?: boolean; withPlan?: boolean; structure?: string; assessment?: boolean;
+function ExerciseRunner({ kind, pillar, blind, fading, withPlan, structure, assessment, onDone,exerciseId }: {
+  kind: MiddlegameKind; pillar?: string; blind?: boolean; fading?: boolean; withPlan?: boolean; structure?: string; assessment?: boolean; onDone?(): void;exerciseId?:string;
 }) {
   const s = useServices();
-  const list = useAsync(() => s.training.middlegame.list(kind, pillar, structure ? { structure } : undefined), [kind, pillar, structure]);
+  const [selectedId,setSelectedId]=useState(exerciseId);
+  const list = useAsync(() => s.training.middlegame.list(kind, pillar, selectedId && kind==='SOLITAIRE' ? {exerciseId:selectedId} : structure ? { structure } : undefined), [kind, pillar, structure,selectedId]);
   const [i, setI] = useState(0);
   const [plan, setPlan] = useState('');
   const [streak, setStreak] = useState(0);
@@ -82,11 +87,21 @@ function ExerciseRunner({ kind, pillar, blind, fading, withPlan, structure, asse
   // Plan step (PM-08): five answered exercises finish a Middlegame focus step.
   const answered = useItemCounter(FINISH_RULES.middlegameItems, 'FOCUS', { target: 'middlegame' });
   if (list.loading) return <Loading />;
-  if (!list.data) return <ErrorNote error={list.error} />;
-  if (assessment && i >= list.data.length && list.data.length > 0) return <Card title="Weekly test done" tone="ok"><p>All exercises finished.</p></Card>;
-  const ex = list.data[i % Math.max(1, list.data.length)];
+  if (list.error || !list.data) return <><ErrorNote error={list.error}/><button type="button" className="btn" onClick={list.reload}>{selectedId?'Retry selected model game':'Retry exercises'}</button></>;
+  if (assessment && i >= list.data.length && list.data.length > 0) return <Card title="Weekly test done" tone="ok"><p>All exercises finished.</p><button type="button" className="btn" onClick={onDone}>Back to weekly test</button></Card>;
+  const modelStarts = kind === 'SOLITAIRE' && !selectedId ? list.data.filter((item) => item.model?.checkpoint === 1) : [];
+  const browse = modelStarts.length ? modelStarts : list.data;
+  const ex = selectedId ? list.data.find((item)=>item.id===selectedId) : browse[i % Math.max(1, browse.length)];
+  if(selectedId && !ex)return <EmptyState title="This model game is unavailable"><p>Try loading it again, or open the available model games.</p><div className="row"><button type="button" className="btn" onClick={list.reload}>Retry selected model game</button><button type="button" className="btn" onClick={()=>{setSelectedId(undefined);setI(0);}}>Browse model games</button></div></EmptyState>;
   if (!ex) return <EmptyState title="Nothing here yet"><p>{kind === 'SOLITAIRE' ? 'The model games come with the app\'s lesson pack.' : 'The exercises come with the app\'s lesson pack.'}</p></EmptyState>;
   if (over) return <Card title="Run over" tone="warn"><p>You found the only move {streak} times in a row.</p><button type="button" className="btn" onClick={() => { setOver(false); setStreak(0); }}>Try again</button></Card>;
+  if (kind === 'SOLITAIRE' && ex.model) return <>
+    {modelStarts.length > 1 && <label className="field">Model game<select value={ex.id} onChange={(e) => setI(modelStarts.findIndex((item) => item.id === e.target.value))}>
+      {modelStarts.map((item) => <option key={item.id} value={item.id}>{item.model!.gameTitle}</option>)}
+    </select></label>}
+    <ModelGameReplay key={`${ex.id}:${selectedId ?? 'browse'}:${i}`} exercise={ex} model={ex.model} onScored={answered}
+      onNext={(id) => { setSelectedId(id ?? undefined); if (!id) setI((current) => current + 1); }} />
+  </>;
   const multi = (ex.requiredMoves ?? 1) > 1;
   const announced = ex.announcedSan ?? [];
   const solveFen = ex.solveFen ?? ex.fen;
@@ -104,6 +119,7 @@ function ExerciseRunner({ kind, pillar, blind, fading, withPlan, structure, asse
         <div>
           <h3>{ex.title}</h3>
           <p className="small">{ex.prompt}</p>
+          {blind && announced.length > 0 && <p className="small" aria-label="Announced moves">Moves to imagine: {scoreLine(ex.fen, announced)}</p>}
           {ex.difficulty && <p className="small muted">Level {ex.difficulty}{ex.structure ? ` · ${ex.structure.replace(/_/g, ' ').toLowerCase()}` : ''}{multi ? ` · give ${ex.requiredMoves} moves` : ''}</p>}
           {kind === 'ONLY_MOVE' && <p className="small muted">{streak === 0 ? 'No right answers yet' : `${streak} right in a row`} · only one move keeps the game alive</p>}
           {withPlan && <label className="field">Your plan, in one sentence<input value={plan} onChange={(e) => setPlan(e.target.value)} placeholder="e.g. Pressure e5, then castle" /></label>}
@@ -118,7 +134,7 @@ function ExerciseRunner({ kind, pillar, blind, fading, withPlan, structure, asse
       {...(multi
         ? { onStep: (line: string[]) => s.training.middlegame.reply(ex.id, line), onComplete: grade }
         : { onAnswer: (uci: string) => grade([uci]) })}
-      onNext={() => { setPlan(''); setI(i + 1); setT0(Date.now()); if (lost) { setLost(false); setOver(true); } }} />
+      onNext={() => { setPlan('');if(selectedId){setSelectedId(undefined);setI(0);}else setI(i+1);setT0(Date.now()); if (lost) { setLost(false); setOver(true); } }} nextLabel={kind==='SOLITAIRE'?'Next model position':'Next'} />
   );
 }
 
@@ -185,7 +201,7 @@ function Weekly() {
   const s = useServices();
   const a = useAsync(() => s.training.middlegame.weeklyAssessment(), []);
   const [running, setRunning] = useState(false);
-  if (running) return <ExerciseRunner kind="ASSESSMENT" assessment />;
+  if (running) return <ExerciseRunner kind="ASSESSMENT" assessment onDone={() => { setRunning(false); a.reload(); }} />;
   return (
     <Card title="Weekly test">
       {a.data && (

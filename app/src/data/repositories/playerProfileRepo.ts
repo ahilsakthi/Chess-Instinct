@@ -63,9 +63,11 @@ export class PlayerProfileRepo {
   }
 
   async updateSettings(patch: Partial<PlayerSettings>, nowIso: string): Promise<void> {
-    const cur = await this.get();
-    if (!cur) throw new Error('player_profile row missing');
-    await this.db.run('UPDATE player_profile SET settings = ?, updated_at = ? WHERE id = 1', [toJson({ ...cur.settings, ...patch }), nowIso]);
+    await this.db.transaction(async (tx) => {
+      const cur = await new PlayerProfileRepo(tx).get();
+      if (!cur) throw new Error('player_profile row missing');
+      await tx.run('UPDATE player_profile SET settings = ?, updated_at = ? WHERE id = 1', [toJson({ ...cur.settings, ...patch }), nowIso]);
+    });
   }
 
   async updateDeviceBudgets(budgets: DeviceBudgets, nowIso: string): Promise<void> {

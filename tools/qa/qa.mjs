@@ -1,4 +1,4 @@
-// On-device QA: drives the real Chess Instinct app (debug build) on an Android emulator through its WebView DevTools socket.
+// On-device QA drives the opted-in Chess Boy debug APK through its WebView DevTools socket.
 // Plays full games against the native engine, restarts the app mid-game, and records screenshots + a JSON report.
 import { execSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -100,6 +100,12 @@ async function attach() {
 const shot = async (n) => { sh(`adb exec-out screencap -p > ${OUT}/${n}.png`); };
 const txt = () => page.evaluate(() => document.body.innerText.replace(/\n+/g, ' | '));
 const click = (t, cls) => { step(`tapping "${t}"`); return page.evaluate((t, cls) => { const x = [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === t && (!cls || b.className.includes(cls))); if (x) { x.click(); return true; } return false; }, t, cls); };
+const openDetails = (label) => page.evaluate((label) => {
+  const summary = [...document.querySelectorAll('main details > summary')].find((item) => item.textContent.trim() === label);
+  if (!summary) return false;
+  if (!summary.parentElement.open) summary.click();
+  return summary.parentElement.open;
+}, label);
 const waitText = async (re, ms = 20000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (re.test(await txt())) return true; await sleep(500); } return false; };
 const geom = () => page.$eval('cg-board', (e) => { const r = e.getBoundingClientRect(); return { x: r.x, y: r.y, s: r.width / 8, sc: r.width / e.offsetWidth }; });
 async function sendMove(from, to, white = true) {
@@ -233,28 +239,43 @@ async function timedMoveAny(shotName = '', color = 'white') {
   // board that simply was not ready.
   return { none: true, pieces: pieces.length };
 }
-async function startGame(colorLabel = 'White') { step(`starting a game as ${colorLabel} from the Play setup screen`); await click(colorLabel); await click('Play', 'hero'); return !!(await waitBoard(30000)); }
+async function openGameSettings() {
+  await page.evaluate(() => {
+    const details = document.querySelector('[aria-label="Colour"]')?.closest('details');
+    if (details && !details.open) details.querySelector('summary')?.click();
+  });
+}
+async function startGame(colorLabel = 'White') { step(`starting a game as ${colorLabel} from the Play setup screen`); await openGameSettings(); await click(colorLabel); await click('Play', 'hero'); return !!(await waitBoard(30000)); }
 
 sh('adb logcat -c');
 sh('adb shell am start -n org.grandmasterforge.app/.MainActivity');
 check('app attaches over DevTools', await attach());
 await sleep(4000);
 try { const dg = await page.evaluate(async () => { const o = {}; for (const f of ['packs/puzzles.manifest.json', 'packs/puzzles.ndjson.bin']) { try { const r = await fetch('/' + f, { cache: 'no-store' }); const b = await r.arrayBuffer(); o[f] = r.status + ' ' + r.headers.get('content-type') + ' ' + b.byteLength + ' bytes'; } catch (e) { o[f] = 'ERR ' + e.message; } } o.ua = navigator.userAgent; return o; }); report.notes.push('pack fetch diag ' + JSON.stringify(dg)); console.log('DIAG', JSON.stringify(dg)); } catch (e) { console.log('DIAG failed', e.message); }
-for (let i = 0; i < 20 && !(await txt()).trim(); i++) await sleep(1500);
+const qaAccountReady = await waitText(/QA player/i, 30000);
 let t = await txt(); await shot('01-home'); console.log(t.slice(0, 300));
 // The in-app update gate is a blocking dialog. It must not be up while we test: the build now carries the version under
 // test, so this check catches a regression that would silently cover every screen.
-check('no blocking update dialog on the first screen', !/Update available/i.test(t), t.slice(0, 160));
-check('home shows Chess Instinct + Play first', /Chess Instinct/.test(t) && /Play/.test(t));
+check('debug account fixture opened the app', qaAccountReady, t.slice(0, 160));
+check('no blocking update dialog on the first screen', await page.evaluate(() => !document.querySelector('[role="alertdialog"][aria-labelledby="update-title"]')), t.slice(0, 160));
+check('Today and Play are reachable', /Today/.test(t) && /Play/.test(t));
 check('no old name on screen', !/Grandmaster|Forge/i.test(t));
 // Opponent strength control (bug 3): pick a rating, see it on screen, and play a move at that strength.
 await navTab('Play');
-check('the Play setup screen is what a rating change runs against', await onSetupScreen(), (await txt()).slice(0, 140));
-// The strength control is a radiogroup; pick the radio that is not already selected, so no wording is involved.
-const pickedRating = await page.evaluate(() => { const g = document.querySelector('[aria-label="Opponent strength"]'); if (!g) return false; const b = [...g.querySelectorAll('[role=radio]')].find((x) => x.getAttribute('aria-checked') !== 'true'); if (!b) return false; b.click(); return true; });
-await sleep(700);
+check('Play shows Chess Boy before setup', await onSetupScreen() && /Chess Boy/.test(await txt()), (await txt()).slice(0, 140));
+// Beginners see a preset first. Reopen the rating controls after every completed game.
+const pickManual = async () => {
+  if (await click('Other computer settings')) await sleep(400);
+  if (!await page.evaluate(() => !!document.querySelector('#opponent-elo'))) {
+    if (!await click('Pick a rating')) return false;
+    await sleep(400);
+  }
+  return page.evaluate(() => !!document.querySelector('#opponent-elo'));
+};
+const pickedRating = await pickManual();
 const setStrength = async (v) => {
   if (!(await onSetupScreen())) { check(`rating stage is still on the setup screen before setting ${v}`, false, (await txt()).slice(0, 140)); return txt(); }
+  if (!await pickManual()) { check('manual rating opens', false); return txt(); }
   await page.evaluate((v) => { const el = document.querySelector('#opponent-elo'); if (!el) return false; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, String(v)); el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); return true; }, v); await sleep(800); return txt(); };
 const st600 = await setStrength(600); await shot('19-strength-600');
 check('rating control takes 600 and the screen says so', pickedRating && /about 600/.test(st600) && /Opponent rating:[\s|]*600/.test(st600), (st600.match(/Opponent strength: about \d+|Opponent rating: \d+/g) || []).join(' / ') || st600.slice(0, 140));
@@ -353,10 +374,21 @@ check('game 1 reaches a result', ended, `moves=${moves}`);
 if (ended) { check('result card is up with a way back', (await resultCard()) && /Review/.test(r1), r1.slice(0, 160)); await click('Done'); await sleep(1500); check('Done returns to Play setup', await onSetupScreen()); }
 else { await click('Resign'); await sleep(400); await click('Yes, resign'); await sleep(1500); await click('Done'); await sleep(1000); }
 
-for (const tab of ['Today', 'Train', 'Progress', 'Profile', 'Play']) { await click(tab); await sleep(1200); const x = await txt(); await shot(`02-tab-${tab}`); check(`tab ${tab} renders`, x.length > 40 && !/Grandmaster|Forge/i.test(x), x.slice(0, 80)); }
+for (const tab of ['Today', 'Train', 'Progress', 'Play']) { const opened = await navTab(tab); const x = await txt(); await shot(`02-tab-${tab}`); check(`tab ${tab} renders`, opened && x.length > 40 && !/Grandmaster|Forge/i.test(x), x.slice(0, 80)); }
 // Settings / About (reached from Progress)
-await click('Progress'); await sleep(800);
-for (const label of ['Settings', 'About']) { const ok = await page.evaluate((l) => { const x = [...document.querySelectorAll('button,a')].find((b) => b.textContent.trim().startsWith(l)); if (x) { x.click(); return true; } return false; }, label); await sleep(1000); const x = await txt(); await shot(`03-${label}`); report.notes.push(`${label} clicked=${ok}: ${x.slice(0, 200)}`); check(`${label} screen has no old name`, !/Grandmaster Forge/i.test(x)); }
+await navTab('Progress');
+const settingsOpened = await page.evaluate(() => {
+  const button = document.querySelector('button[aria-label="Settings"]');
+  if (!button) return false;
+  button.click();
+  return true;
+});
+await sleep(1000); await shot('03-Settings');
+check('Settings opens', settingsOpened && await page.evaluate(() => !!document.querySelector('section[aria-label="Settings"]')));
+const aboutOpened = await click('About Chess Boy');
+await sleep(1000); await shot('03-About');
+check('About opens with the Chess Boy name', aboutOpened && await page.evaluate(() =>
+  [...document.querySelectorAll('section[aria-label="About"] h2')].some((title) => title.textContent.trim() === 'Chess Boy')));
 
 // Lichess sign-in (FR-LICH-01): tapping Sign in has to hand a correct PKCE authorize request to a real browser, and the
 // org.grandmasterforge.app://oauth/callback deep link has to bring the app back. This used to be window.open, which an
@@ -449,15 +481,12 @@ for (const tab of ['Play', 'Today', 'Train', 'Progress']) {
   report.notes.push(`header top on ${tab} settings: ${topPx}px (page viewport, after native inset)`);
   await click(tab); await sleep(300);
 }
-await click('Profile'); await waitText(/rating|Play a few games/i, 90000); await sleep(500); { const pt = await txt(); await shot('13-profile');
-  // Assert the stat elements, not the words. The old check matched /Rating/ case-sensitively, and the screen labels its
-  // stats "Game rating" and "Puzzle rating", so it failed on a screen that was rendering perfectly.
+await navTab('Progress'); await waitText(/Puzzle rating/i, 30000); { const pt = await txt(); await shot('13-progress-stats');
   const prof = await page.evaluate(() => {
-    const t = document.body.innerText;
-    const stats = [...document.querySelectorAll('.stat')].map((e) => (e.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 40));
-    return { stats: stats.length, sample: stats.slice(0, 4), loadError: /could not load/i.test(t) };
+    const page = document.querySelector('section[aria-label="Progress"]');
+    return !!page && [...page.querySelectorAll('.stat')].some((stat) => /Puzzle rating/i.test(stat.textContent || ''));
   });
-  check('Profile renders its sections', !prof.loadError && prof.stats >= 3, `${prof.stats} stat blocks${prof.sample.length ? ': ' + prof.sample.join(' / ') : ''}${prof.loadError ? ' - it says it could not load' : ''} :: ${pt.slice(0, 100)}`);
+  check('Progress renders its puzzle rating', prof, pt.slice(0, 100));
 }
 await click('Play'); await sleep(500);
 
@@ -475,6 +504,10 @@ const tapMs = async (label) => page.evaluate((label) => new Promise((resolve) =>
 for (const tab of ['Today', 'Train', 'Progress', 'Today', 'Train', 'Play']) { const r = await tapMs(tab); report.notes.push(`tap ${tab}: ${r.ms} ms, long tasks ${r.long}`); check(`tapping ${tab} switches the screen within 250 ms`, r.ms <= 250, `${r.ms} ms`); await sleep(500); }
 await click('Train'); await sleep(800); await shot('15-train');
 const openedOpenings = await page.evaluate(() => { const b = [...document.querySelectorAll('.big-card')].find((x) => x.textContent.includes('Openings')); if (b) { b.click(); return true; } return false; }); await sleep(1500);
+if (await openDetails('Your own opening sets')) {
+  await click('Open my sets');
+  await sleep(1500);
+}
 let ot = await txt(); await shot('16-openings');
 check('Openings opens and lists its sets as tappable rows', openedOpenings && await page.evaluate(() => document.querySelectorAll('.arsenal-row').length > 0), ot.slice(0, 160));
 check('Openings has no dead-end "No lines here yet"', !/No lines here yet/.test(ot));
@@ -504,8 +537,25 @@ await page.evaluate(() => [...document.querySelectorAll('.big-card')].find((x) =
 let pt = ''; for (let i = 0; i < 90; i++) { pt = await txt(); if (!/Preparing|Importing|Loading/i.test(pt)) break; await sleep(1000); } await sleep(1500); pt = await txt(); await shot('17-puzzles');
 report.notes.push('puzzles screen: ' + pt.slice(0, 300));
 check('Puzzles screen has no pack error', !/could not be prepared|missing from the app/i.test(pt), pt.slice(0, 200));
-check('Puzzles are available (not "No puzzles")', !/No puzzles available/i.test(pt), pt.slice(0, 160));
-await page.evaluate(() => [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Warm-up')?.click()); await sleep(2500); const wt = await txt(); await shot('18-warmup');
+check('Puzzles are available (not "No puzzles")', !/No puzzles (available|ready)/i.test(pt), pt.slice(0, 160));
+if (await openDetails('More practice')) {
+  await click('Repeat rounds and other drills');
+  await sleep(650);
+}
+const warmupOpened = await page.evaluate(() => {
+  const compact = document.querySelector('select[aria-label="Tactics sections"]');
+  if (compact?.offsetParent && [...compact.options].some((option) => option.value === 'warmup')) {
+    compact.value = 'warmup';
+    compact.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  }
+  const tab = [...document.querySelectorAll('button[role="tab"]')].find((button) => button.textContent.trim() === 'Warm-up');
+  if (!tab) return false;
+  tab.click();
+  return true;
+});
+await sleep(2500); await shot('18-warmup');
+check('Warm-up opens through the puzzle controls', warmupOpened && /15-minute warm-up/i.test(await txt()));
 await click('Start warm-up'); await sleep(3000); await shot('18b-warmup-board');
 check('Warm-up starts a puzzle board', await page.evaluate(() => !!document.querySelector('cg-board')), (await txt()).slice(0, 160));
 await click('Train'); await sleep(500);
@@ -514,7 +564,7 @@ await click('Play'); await sleep(1000);
 // --- Screen crawl: open every tappable thing on Today / Train / Progress (and the screens they lead to), record what shows ---
 const BAD = /undefined|NaN|\[object|\bnull\b|TypeError|stack|exception|failed to|could not|not available|missing from/i;
 const SKIP = /^(Start|Play|Begin|Resume|Resign|Yes|Delete|Erase|Reset|Restore|Sign out|Log out|Disconnect|Clear|Remove|Share|Export|Back up|Backup|Install|Update)/i;
-async function crawl(prefix, tabs = ['Today', 'Train', 'Progress', 'Profile'], depth = 2, seen = new Set()) {
+async function crawl(prefix, tabs = ['Today', 'Train', 'Progress', 'Play'], depth = 2, seen = new Set()) {
   for (const tab of tabs) {
     await click(tab); await sleep(900);
     const labels = await page.evaluate(() => [...document.querySelectorAll('main button, main summary, main [role=tab], main [role=radio]')].map((b) => b.textContent.trim().replace(/\s+/g, ' ')).filter(Boolean));
@@ -548,15 +598,18 @@ async function crawl(prefix, tabs = ['Today', 'Train', 'Progress', 'Profile'], d
     }
   }
 }
-await crawl('online'); await click('Play'); await sleep(500);
+await crawl('online'); await navTab('Play');
 try {
-report.notes.push('--- offline crawl ---'); sh('adb shell svc wifi disable'); sh('adb shell svc data disable'); sh('adb shell settings put global airplane_mode_on 1'); await sleep(2500);
-await crawl('offline', ['Train', 'Progress'], 1, new Set()); await shot('19-offline-end');
-sh('adb shell settings put global airplane_mode_on 0'); sh('adb shell svc wifi enable'); sh('adb shell svc data enable'); await click('Play'); await sleep(800);
-sh('adb shell am start -n org.grandmasterforge.app/.MainActivity'); await sleep(1500);
-
-} catch (e) { console.log('OFFLINE-STAGE ERROR', String(e.message).slice(0, 160)); await shot('19-offline-error'); sh('adb shell settings put global airplane_mode_on 0'); sh('adb shell svc wifi enable'); sh('adb shell svc data enable'); sh('adb shell am start -n org.grandmasterforge.app/.MainActivity'); await sleep(3000); await attach(); }
-check('app still responsive after offline crawl', (await onSetupScreen()) || (await boardInfo()).present, (await txt()).slice(0, 120));
+  sh('adb shell svc wifi disable'); sh('adb shell svc data disable'); sh('adb shell settings put global airplane_mode_on 1');
+  const reconnect = await waitText(/Connect to keep playing/i);
+  const hiddenNav = await page.evaluate(() => !document.querySelector('nav.bottom-nav'));
+  check('offline account shows the reconnect screen and hides gameplay', reconnect && hiddenNav, (await txt()).slice(0, 120));
+  await shot('19-offline-end');
+} finally {
+  sh('adb shell settings put global airplane_mode_on 0'); sh('adb shell svc wifi enable'); sh('adb shell svc data enable');
+}
+const restored = await waitText(/QA player/i, 30000);
+check('gameplay is reachable again after reconnect', restored && await navTab('Play') && await onSetupScreen(), (await txt()).slice(0, 120));
 
 // Game 2: restart the app mid-game; it must come back to the same game (paused), then resume
 check('game 2 starts (Black)', await startGame('Black')); await sleep(5000); await shot('07-g2-start'); // engine moves first
@@ -565,7 +618,12 @@ sh('adb shell input keyevent KEYCODE_HOME'); await sleep(2000); sh('adb shell am
 sh('adb shell am start -n org.grandmasterforge.app/.MainActivity'); page.close(); check('re-attach after force-stop', await attach()); await sleep(5000);
 const rt = await txt(); await shot('08-after-restart'); console.log('RESTART', rt.slice(0, 300));
 check('game survives app kill (the board comes back)', (await boardInfo()).pieces > 0 || (await resultCard()), rt.slice(0, 120));
-if (/Resume/i.test(rt)) { await click('Resume'); await sleep(2000); }
+const resume = await page.evaluate(() => {
+  const paused = document.querySelector('button[aria-label="Paused — tap to resume"]');
+  if (paused) paused.click();
+  return !!paused;
+});
+if (resume) await sleep(2000);
 await shot('09-resumed'); check('board back after resume', await page.evaluate(() => !!document.querySelector('cg-board')));
 for (let k = 0; k < 40 && !(await canMove('black')); k++) await sleep(500);
 check('can still move after restart', await randomMove('black')); await sleep(2500); await shot('10-moved-after-restart');
@@ -573,7 +631,7 @@ await click('Resign'); await sleep(500); await shot('11-resign-confirm'); await 
 const rr = await txt(); check('resign shows a result card', await resultCard(), rr.slice(0, 160)); await click('Done'); await sleep(1000);
 
 // Game 3: flag fall on a 1-minute clock
-await click('Custom'); await sleep(400);
+await openGameSettings(); await click('Custom'); await sleep(400);
 await page.evaluate(() => { const set = (el, v) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, v); el.dispatchEvent(new Event('input', { bubbles: true })); }; const ins = [...document.querySelectorAll('input[type=number]')]; if (ins.length >= 2) { set(ins[0], '1'); set(ins[1], '0'); } });
 check('game 3 (1+0) starts', await startGame('White')); await sleep(1000); await sendMove('e2', 'e4'); await shot('13-g3-start');
 const ok3 = await (async () => { const t0 = Date.now(); while (Date.now() - t0 < 130000) { if (await resultCard()) return true; await sleep(500); } return false; })();

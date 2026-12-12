@@ -5,9 +5,19 @@ import schemaV3 from './migrations/003_bridge_cap_end.sql?raw';
 import schemaV4 from './migrations/004_replace_guards.sql?raw';
 import schemaV5 from './migrations/005_woodpecker_set_delete_guard.sql?raw';
 import schemaV6 from './migrations/006_insert_guards_no_pragma.sql?raw';
+import schemaV7 from './migrations/007_cloud_accounts.sql?raw';
+import schemaV8 from './migrations/008_casual_play.sql?raw';
+import schemaV9 from './migrations/009_analysis_research.sql?raw';
+import schemaV10 from './migrations/010_local_game_integrity.sql?raw';
+import schemaV11 from './migrations/011_local_play.sql?raw';
+import schemaV12 from './migrations/012_cloud_retry.sql?raw';
+import schemaV13 from './migrations/013_review_reflection.sql?raw';
+import schemaV14 from './migrations/014_compact_puzzle_start.sql?raw';
+import schemaV15 from './migrations/015_analysis_lab.sql?raw';
+import schemaV16 from './migrations/016_study_marks.sql?raw';
 
-export const SCHEMA_VERSION = 6;
-const MIGRATIONS: Record<number, string> = { 1: schemaV1, 2: schemaV2, 3: schemaV3, 4: schemaV4, 5: schemaV5, 6: schemaV6 };
+export const SCHEMA_VERSION = 16;
+const MIGRATIONS: Record<number, string> = { 1: schemaV1, 2: schemaV2, 3: schemaV3, 4: schemaV4, 5: schemaV5, 6: schemaV6, 7: schemaV7, 8: schemaV8, 9: schemaV9, 10: schemaV10, 11: schemaV11, 12: schemaV12, 13: schemaV13, 14: schemaV14, 15: schemaV15, 16: schemaV16 };
 
 /**
  * Applies pending migrations using PRAGMA user_version. `overrides` replace bundled migration texts by number
@@ -22,9 +32,9 @@ export async function migrate(db: Db, overrides: Record<number, string> = {}): P
     const sql = sources[next];
     if (!sql) throw new Error(`Missing migration ${next}`);
     // One transaction per step: a crash mid-migration leaves user_version (and the schema) untouched.
-    await db.transaction(async () => {
-      await db.exec(sql);
-      await db.exec(`PRAGMA user_version = ${next}`);
+    await db.transaction(async (tx) => {
+      await tx.exec(sql);
+      await tx.exec(`PRAGMA user_version = ${next}`);
     });
     v = next;
   }

@@ -55,6 +55,7 @@ android {
     buildTypes {
         debug {
             minifyEnabled false
+            buildConfigField 'boolean', 'CHESS_BOY_QA_FIXTURE', (findProperty('chessBoyQaFixture') == 'true').toString()
         }
         release {
             // R8 (BRD M8 "R8/proguard rules for plugins"); keep rules in proguard-rules.pro.
@@ -114,6 +115,11 @@ dependencies {
     implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
     // Daily Lichess import (FR-LICH-02). Plain Worker API (no coroutines dependency).
     implementation "androidx.work:work-runtime:$androidxWorkVersion"
+    // Google sign-in (Credential Manager) and SDK-owned Drive authorization; no server/client secret.
+    implementation 'androidx.credentials:credentials:1.5.0'
+    implementation 'androidx.credentials:credentials-play-services-auth:1.5.0'
+    implementation 'com.google.android.libraries.identity.googleid:googleid:1.1.1'
+    implementation 'com.google.android.gms:play-services-auth:22.0.0'
     implementation project(':capacitor-android')
     implementation project(':capacitor-cordova-android-plugins')
 

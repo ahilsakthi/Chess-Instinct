@@ -1,0 +1,103 @@
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { Card, ErrorNote, Loading, Screen } from '../common/ui';
+import { errorText, useAsync, useOnline } from '../../ui/hooks';
+import { useServices } from '../../ui/ServicesContext';
+import { APP_NAME } from '../../shared/branding';
+
+/** An account must be restored before mounting any screen that can read player data. */
+export function AccountBoundary({ children }: { children: ReactNode }) {
+  const { account, gameService } = useServices();
+  const data = useAsync(async () => account ? account.status() : null, [account]);
+  const online = useOnline();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [legacyChoice, setLegacyChoice] = useState(false);
+  const conflictDialog = useRef<HTMLDivElement>(null);
+  const connected = online && data.data?.online !== false;
+  const pauseForConnection = async () => {
+    try {
+      const game = await gameService.getActiveGame();
+      if (game && game.clock.runningSince) await gameService.pause(game.id, 'BACKGROUNDED');
+    } catch (e) { setError(`Your game could not pause. ${errorText(e)}`); }
+  };
+  useEffect(() => account?.subscribe(data.reload), [account, data.reload]);
+  useEffect(() => { if (account) data.reload(); }, [account, online, data.reload]);
+  useEffect(() => { if (account && data.data?.player && !connected) void pauseForConnection(); }, [account, data.data?.player?.playerId, connected]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (data.data?.cloud.phase === 'CONFLICT') conflictDialog.current?.querySelector<HTMLButtonElement>('button')?.focus(); }, [data.data?.cloud.phase]);
+  if (!account) return <>{children}</>;
+  const act = async (fn: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(true); setError(null);
+    try { await fn(); setLegacyChoice(false); data.reload(); } catch (e) {
+      if ((e as { code?: string }).code === 'LEGACY_ACCOUNT_CHOICE') setLegacyChoice(true);
+      else setError(errorText(e));
+    } finally { setBusy(false); }
+  };
+  if (data.loading && !data.data) return <main className="start-failure"><Loading what="Opening your account" /></main>;
+  if (!data.data || !data.data.player) return <main className="start-failure sign-in">
+    <img src="/favicon.svg" alt="" width="64" height="64" />
+    <Screen title={APP_NAME}>
+      <p>Sign in to save your games and progress to Google Drive.</p>
+      {!connected && <p className="small muted">Connect to the internet to sign in.</p>}
+      <ErrorNote error={error ?? data.error} />
+      {legacyChoice ? <Card title="Keep the games on this phone?">
+        <p>There are games here from before sign-in. Choose whether they belong to this account.</p>
+        <div className="choice-list"><button type="button" className="btn" disabled={busy || !online} onClick={() => void act(() => account.signIn({ adoptLocalData: true }))}>Keep this phone’s games</button>
+          <button type="button" className="btn" disabled={busy || !online} onClick={() => void act(() => account.signIn({ adoptLocalData: false }))}>Use this account’s saved games</button></div>
+      </Card> : <button type="button" className="btn btn-primary" disabled={busy || !online} onClick={() => void act(() => account.signIn())}>{busy ? 'Signing in…' : 'Sign in with Google'}</button>}
+      {data.error && <button type="button" className="btn" onClick={data.reload}>Try again</button>}
+    </Screen>
+  </main>;
+  if (!connected) return <main className="start-failure"><Screen title="Connect to keep playing">
+    <p>Your games and progress are safe on this phone.</p>
+    <ErrorNote error={error} />
+    <button type="button" className="btn btn-primary" onClick={() => { setError(null); data.reload(); void pauseForConnection(); }}>Try again</button>
+  </Screen></main>;
+  const { player, cloud } = data.data;
+  return <div className="account-shell">
+    <header className="account-header">
+      {player.photoUrl && <img src={player.photoUrl} alt={player.name} referrerPolicy="no-referrer" />}
+      <span>{player.name}</span>
+      <span className="small muted" role="status">{cloud.phase === 'SYNCING' ? 'Saving your games…' : cloud.phase === 'ERROR' ? 'Save needs another try' : cloud.phase === 'PENDING' ? 'Waiting to save' : cloud.savedAt ? '✓ Saved' : ''}</span>
+    </header>
+    <div className="account-content" inert={cloud.phase === 'CONFLICT'}>{children}</div>
+    {cloud.phase === 'ERROR' && <div className="account-save-error"><ErrorNote error={error ?? cloud.message ?? 'Your games are safe on this phone. Saving to Drive failed.'} /><button type="button" className="btn" disabled={busy || !online} onClick={() => void act(account.sync)}>Try saving again</button></div>}
+    {cloud.phase === 'CONFLICT' && cloud.conflict && <div className="account-conflict" ref={conflictDialog} role="dialog" aria-modal="true" aria-labelledby="conflict-title" onKeyDown={(e) => {
+      if (e.key !== 'Tab') return;
+      const buttons = [...e.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];
+      const first = buttons[0], last = buttons.at(-1);
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); }
+    }}>
+      <Card><h1 id="conflict-title">Choose your games</h1>
+        <p>Two phones have different games. This phone has {cloud.conflict.phone.gameCount} games, the other has {cloud.conflict.cloud.gameCount}. Which one should I keep?</p>
+        <p className="small muted">This phone saved {cloud.conflict.phone.savedAt}. The other saved {cloud.conflict.cloud.savedAt}.</p>
+        <div className="choice-list"><button type="button" className="btn" disabled={busy} onClick={() => void act(() => account.resolveConflict('LOCAL'))}>Keep this phone’s {cloud.conflict.phone.gameCount} games</button>
+          <button type="button" className="btn" disabled={busy} onClick={() => void act(() => account.resolveConflict('CLOUD'))}>Keep the other phone’s {cloud.conflict.cloud.gameCount} games</button></div>
+        <ErrorNote error={error} />
+      </Card>
+    </div>}
+  </div>;
+}
+
+export function AccountSettings() {
+  const { account } = useServices();
+  const data = useAsync(async () => account ? account.status() : null, [account]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => account?.subscribe(data.reload), [account, data.reload]);
+  if (!account) return null;
+  const act = async (fn: () => Promise<void>) => {
+    setBusy(true); setError(null);
+    try { await fn(); data.reload(); } catch (e) { setError(errorText(e)); } finally { setBusy(false); }
+  };
+  return <Card title="Your account">
+    {data.loading && <Loading />}
+    {data.data?.player && <p>{data.data.player.name}</p>}
+    {data.data?.cloud.sheetUrl && <p><a href={data.data.cloud.sheetUrl} target="_blank" rel="noreferrer">Open your game log</a></p>}
+    {data.data?.cloud.phase === 'ERROR' && <p className="error">Your last save did not finish. Your games are still on this phone.</p>}
+    <ErrorNote error={error ?? data.error} />
+    <div className="row"><button type="button" className="btn" disabled={busy} onClick={() => void act(account.sync)}>Save now</button>
+      <button type="button" className="btn" disabled={busy} onClick={() => void act(account.signOut)}>Sign out of Google</button></div>
+  </Card>;
+}

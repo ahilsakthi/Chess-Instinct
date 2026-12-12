@@ -70,14 +70,14 @@ describe('capacitorDb', () => {
     const m = mockPlugin();
     const db = await openCapacitorDb({ sqlite: m.sqlite, database: 'forge' });
     m.log.length = 0;
-    const out = await db.transaction(async () => {
-      await db.run('INSERT 1');
-      return db.transaction(async () => { await db.run('INSERT 2'); return 42; });
+    const out = await db.transaction(async (tx = db) => {
+      await tx.run('INSERT 1');
+      return tx.transaction(async (nested = tx) => { await nested.run('INSERT 2'); return 42; });
     });
     expect(out).toBe(42);
     expect(m.log.filter((l) => ['BEGIN', 'COMMIT', 'ROLLBACK'].includes(l))).toEqual(['BEGIN', 'COMMIT']);
     m.log.length = 0;
-    await expect(db.transaction(async () => { await db.run('INSERT 3'); throw new Error('fail'); })).rejects.toThrow('fail');
+    await expect(db.transaction(async (tx = db) => { await tx.run('INSERT 3'); throw new Error('fail'); })).rejects.toThrow('fail');
     expect(m.log.filter((l) => ['BEGIN', 'COMMIT', 'ROLLBACK'].includes(l))).toEqual(['BEGIN', 'ROLLBACK']);
   });
 
@@ -88,7 +88,45 @@ describe('capacitorDb', () => {
     expect(await db.exportBytes()).toEqual(new Uint8Array([83, 81, 76]));
     expect(m.log).toContain('query:PRAGMA wal_checkpoint(TRUNCATE);');
     expect(readFile).toHaveBeenCalledWith('file:///data/user/0/app/databases/forgeSQLite.db');
-    await expect(db.transaction(() => db.exportBytes())).rejects.toThrow(/inside a transaction/);
+    await expect(db.transaction((tx = db) => tx.exportBytes())).rejects.toThrow(/inside a transaction/);
+  });
+
+  it('a failed BEGIN does not cause the next transaction to run without BEGIN', async () => {
+    const m = mockPlugin();
+    const db = await openCapacitorDb({ sqlite: m.sqlite, database: 'forge' });
+    m.conn.beginTransaction.mockRejectedValueOnce(new Error('busy'));
+    await expect(db.transaction(async () => 1)).rejects.toThrow('busy');
+    m.log.length = 0;
+    await db.transaction(async (tx = db) => { await tx.run('INSERT recovered'); });
+    expect(m.log).toEqual(['BEGIN', 'run:INSERT recovered:[]:false', 'COMMIT']);
+  });
+
+  it('queues unrelated writes and transactions after rollback rather than absorbing them', async () => {
+    const m = mockPlugin();
+    const db = await openCapacitorDb({ sqlite: m.sqlite, database: 'forge' });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let started!: () => void;
+    const inside = new Promise<void>((resolve) => { started = resolve; });
+    m.log.length = 0;
+    const failed = db.transaction(async (tx = db) => { await tx.run('INSERT rolled_back'); started(); await gate; throw new Error('rollback'); });
+    const rejection = expect(failed).rejects.toThrow('rollback');
+    await inside;
+    const write = db.run('INSERT survives');
+    const next = db.transaction(async (tx = db) => { await tx.run('INSERT next'); });
+    await Promise.resolve();
+    release();
+    await rejection;
+    await Promise.all([write, next]);
+    expect(m.log).toEqual(['BEGIN', 'run:INSERT rolled_back:[]:false', 'ROLLBACK', 'run:INSERT survives:[]:false', 'BEGIN', 'run:INSERT next:[]:false', 'COMMIT']);
+  });
+
+  it('refuses using a captured transaction handle after its callback completes', async () => {
+    const m = mockPlugin();
+    const db = await openCapacitorDb({ sqlite: m.sqlite, database: 'forge' });
+    let captured = db;
+    await db.transaction(async (tx = db) => { captured = tx; });
+    await expect(captured.run('INSERT too_late')).rejects.toThrow(/transaction.*finished/i);
   });
 
   it('close closes the db and the plugin connection once', async () => {

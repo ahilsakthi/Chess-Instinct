@@ -33,7 +33,7 @@ class LichessSyncPlugin : Plugin() {
             cfg.username = it
         }
         call.getString("tokenKey")?.let {
-            if (!SecureStore.NAME_PATTERN.matches(it)) {
+            if (it != "lichess_token") {
                 call.reject("invalid tokenKey", "BAD_ARGS")
                 return
             }
@@ -128,8 +128,23 @@ class LichessSyncPlugin : Plugin() {
     @PluginMethod
     fun deleteStaged(call: PluginCall) {
         val f = stagedFile(call) ?: return
-        f.delete()
+        if (!f.delete()) { call.reject("could not delete staged file", "IO_ERROR"); return }
         call.resolve()
+    }
+
+    /** Preserve invalid input privately for recovery; never log or send its contents. */
+    @PluginMethod
+    fun quarantineStaged(call: PluginCall) {
+        val source = stagedFile(call) ?: return
+        val dir = File(LichessSyncConfig.stagingDir(context), "quarantine").apply { mkdirs() }
+        val target = File(dir, source.name)
+        val part = File(dir, source.name + ".part")
+        try {
+            source.inputStream().use { input -> part.outputStream().use { output -> input.copyTo(output, 64 * 1024) } }
+            if (target.exists() && !target.delete()) throw IOException("quarantine replacement failed")
+            if (!part.renameTo(target)) throw IOException("quarantine finalization failed")
+            call.resolve()
+        } catch (_: IOException) { part.delete(); call.reject("could not preserve invalid staged input", "IO_ERROR") }
     }
 
     /** FR-DATA-03: stop the job and forget every Lichess sync setting and staged file. */
@@ -138,7 +153,10 @@ class LichessSyncPlugin : Plugin() {
         val cfg = LichessSyncConfig.load(context)
         cfg.clearAll()
         LichessSyncConfig.applySchedule(context)
-        LichessSyncConfig.stagingDir(context).listFiles()?.forEach { it.delete() }
+        LichessSyncConfig.stagingDir(context).listFiles()?.forEach { file ->
+            if (file.isDirectory && file.name == "quarantine") file.listFiles()?.forEach { it.delete() }
+            file.delete()
+        }
         call.resolve()
     }
 

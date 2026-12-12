@@ -6,8 +6,10 @@ import { useServices } from '../../ui/ServicesContext';
 import { BarChart, Gauge, LineChart, Matrix, RadarChart, ScatterChart } from '../../components/charts/Charts';
 import { Card, ErrorNote, Loading, Screen, Tabs } from '../../components/common/ui';
 import type { Day30Pending, KpiStatus, TrendPoint } from '../../ui/services';
+import { plainTheme } from '../../domain/themeNames';
+import { PlayerResults } from '../../components/charts/PlayerResults';
 
-const pts = (t: TrendPoint[]) => t.map((p) => ({ label: p.date.slice(5), value: p.value }));
+const pts = (t: TrendPoint[]) => t.map((p) => ({ label: new Date(`${p.date.slice(0, 10)}T12:00:00`).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }), value: p.value }));
 
 export function WarRoomScreen() {
   const s = useServices();
@@ -23,6 +25,7 @@ export function WarRoomScreen() {
   };
   return (
     <Screen title="Detailed stats">
+      <details className="options"><summary>Game results and openings</summary><PlayerResults detailed /></details>
       <Tabs<'30' | '90' | '365'> label="Time range" value={days} onChange={setDays} tabs={[{ id: '30', label: '30 days' }, { id: '90', label: '90 days' }, { id: '365', label: '1 year' }]} />
       {d.loading && <Loading />}
       <ErrorNote error={d.error} />
@@ -41,19 +44,22 @@ export function WarRoomScreen() {
               <tbody>
                 {d.data.kpis.map((k) => {
                   const met = k.current !== null && k.target !== null && (k.better === 'HIGHER' ? k.current >= k.target : k.current <= k.target);
-                  return <tr key={k.id} className={k.target === null ? '' : met ? 'kpi-met' : 'kpi-miss'}><td>{k.label}</td><td>{k.current ?? '—'}{k.unit === '%' ? '%' : ` ${k.unit}`}</td><td>{k.target === null ? 'day 30' : `${k.target}${k.unit === '%' ? '%' : ` ${k.unit}`}`}</td></tr>;
+                  const show = (v: number | null) => v === null ? '—' : `${v}${k.unit === '%' ? '%' : k.unit ? ` ${k.unit}` : ''}`;
+                  return <tr key={k.id} className={k.target === null ? '' : met ? 'kpi-met' : 'kpi-miss'}><td>{k.label}</td><td>{show(k.current)}</td><td>{show(k.target)}</td></tr>;
                 })}
               </tbody>
             </table>
+            {d.data.kpis.some((k) => k.target === null) && <p className="small muted">Targets are set after the 30-day baseline and your approval.</p>}
           </Card>
           <Matrix title="Accuracy by part of the game (quiet vs sharp)" cols={['Quiet', 'Sharp']}
             rows={d.data.phaseMatrix.map((r) => ({ label: r.phase.charAt(0) + r.phase.slice(1).toLowerCase(), values: [r.quiet, r.sharp] }))} />
-          <BarChart title="Points lost by mistake type" bars={d.data.pareto.map((p) => ({ label: p.theme, value: p.pointsLost }))} />
-          <RadarChart title="Openings that cost you most" axes={d.data.openingRadar.map((o) => ({ label: o.eco, value: o.evalAt15 }))} />
+          <BarChart title="Points lost by mistake type" bars={d.data.pareto.map((p) => ({ label: plainTheme(p.theme).name, value: p.pointsLost }))} />
+          <RadarChart title="Openings that cost you most" axes={d.data.openingRadar.map((o) => ({ label: o.name || o.eco, value: o.evalAt15 }))} />
           <ScatterChart title="Time used vs how sharp the position was" xLabel="how sharp" yLabel="seconds used"
             points={d.data.clockVsComplexity.map((p) => ({ x: p.complexity, y: p.seconds, tone: p.flag === 'IMPULSIVE_BLITZ' ? 'bad' : p.flag === 'TIME_SINKHOLE' ? 'warn' : 'ok' }))} />
           <LineChart title="Accuracy as the game goes on" points={d.data.stamina.map((x) => ({ label: x.moveBucket, value: x.accuracy }))} unit="%" />
           <LineChart title="Opening lines remembered" points={pts(d.data.trends.retention)} unit="%" />
+          <LineChart title="Calibrated rating" points={pts(d.data.trends.calibratedRating ?? [])} />
           <LineChart title="Puzzle rating" points={pts(d.data.trends.puzzleRating)} />
           <LineChart title="Practice game accuracy" points={pts(d.data.trends.sparringAccuracy)} unit="%" />
           <LineChart title="Lichess rating (as reported, not a promise)" points={pts(d.data.trends.lichessRating)} />

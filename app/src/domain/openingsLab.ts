@@ -9,10 +9,10 @@
 // Novelty Lab (PROPOSED parameters, all configurable): best-first (most played lines first) over the ECO subtree up to
 // game ply 14 using the authenticated Lichess Opening Explorer (cached) in the rating band player .. player+400; a player
 // move qualifies when it scores > 60% for the mover over >= 20 games and the on-device engine rates the resulting
-// position within ±0.20 for the mover (BOTH edges of the band). Opponent nodes expand their 3 most played replies,
+// position at least -0.20 for the mover. Positive advantages are retained. Opponent nodes expand their 3 most played replies,
 // player nodes their qualifying / most played moves. The scan is paginated (40 lookups a page, 400 in total) so it can run
 // as a cancellable background job. Online only.
-import type { Db } from '../shared/platform';
+import type { Db, IdSource, TimeSource } from '../shared/platform';
 import type { AnalysisProvider, ExplorerPort } from '../shared/ports';
 import type { Color, SearchLimits } from '../shared/types';
 import { lineCp } from './complexityIndex';
@@ -20,6 +20,8 @@ import { positionFromFen, uciToMove } from './featureExtractor';
 import { makeFen } from 'chessops/fen';
 import { parseSan, makeSan } from 'chessops/san';
 import { makeUci } from 'chessops/util';
+import { arsenalRetention, getNode, getRepertoire, getRepertoireNodes, inheritRepertoireProgress, playUci, upsertNode, type RepertoireNodeRow } from './srsScheduler';
+import { readSavedTrapAlerts } from './trapAlerts';
 
 const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 const normFen = (fen: string) => fen.trim().split(/\s+/).slice(0, 4).join(' ');
@@ -27,6 +29,94 @@ const sideOf = (fen: string): Color => (fen.split(' ')[1] === 'b' ? 'BLACK' : 'W
 const plyOf = (fen: string) => ((Number(fen.split(' ')[5] ?? '1') || 1) - 1) * 2 + (sideOf(fen) === 'BLACK' ? 1 : 0);
 
 interface NodeRow { id: string; repertoire_id: string; parent_id: string | null; fen_before: string; fen_after: string; uci: string; san: string; ply: number; is_player_move: number; concept_briefing: string; srs_next_review_at: string }
+type LineReviewMove = Pick<NodeRow, 'uci' | 'san' | 'concept_briefing'>;
+const REPERTOIRE_LEAF_PRUNED = 'REPERTOIRE_LEAF_PRUNED';
+
+export interface RepertoireTreeNode {
+  id: string; parentId: string | null; fenBefore: string; fenAfter: string; uci: string; san: string; playerMove: boolean; note: string | null;
+  traps?: string[];
+}
+
+function treeNode(node: RepertoireNodeRow): RepertoireTreeNode {
+  return { id: node.id, parentId: node.parent_id, fenBefore: node.fen_before, fenAfter: node.fen_after,
+    uci: node.uci, san: node.san, playerMove: node.is_player_move === 1, note: node.notes, traps: readSavedTrapAlerts(node.trap_alerts) };
+}
+
+export async function repertoireTree(db: Db, repertoireId: string): Promise<RepertoireTreeNode[]> {
+  if (!await getRepertoire(db, repertoireId)) throw new Error('This opening set was not found.');
+  return (await getRepertoireNodes(db, repertoireId)).map(treeNode);
+}
+
+export async function addTreeMove(db: Db, ids: IdSource, time: TimeSource, repertoireId: string,
+  input: { parentId: string | null; uci: string }): Promise<RepertoireTreeNode> {
+  return db.transaction(async (tx) => {
+    const repertoire = await getRepertoire(tx, repertoireId);
+    if (!repertoire) throw new Error('This opening set was not found.');
+    const parent = input.parentId === null ? null : await getNode(tx, input.parentId);
+    if (input.parentId !== null && parent?.repertoire_id !== repertoireId) throw new Error('Choose a move from this opening set first.');
+    const fenBefore = parent?.fen_after ?? START_FEN;
+    const move = playUci(positionFromFen(fenBefore), input.uci);
+    if (!move) throw new Error('That move is illegal in this position.');
+    const result = await upsertNode(tx, ids, time, { repertoireId, parentId: input.parentId, fenBefore, uci: move.uci,
+      playerColor: repertoire.color });
+    const node = await getNode(tx, result.id);
+    if (!node || node.fen_before !== fenBefore) throw new Error('This move is already saved from a different starting position.');
+    if (result.created) {
+      if (node.is_player_move) await inheritRepertoireProgress(tx, repertoireId, new Set([node.id]));
+      await tx.run('UPDATE repertoires SET version = version + 1, updated_at = ? WHERE id = ?', [time.nowIso(), repertoireId]);
+    }
+    return treeNode(node);
+  });
+}
+
+export async function saveTreeNote(db: Db, time: TimeSource, repertoireId: string, nodeId: string, note: string): Promise<void> {
+  await db.transaction(async (tx) => {
+    const node = await getNode(tx, nodeId);
+    if (node?.repertoire_id !== repertoireId) throw new Error('Choose a move from this opening set first.');
+    const value = note.trim() || null;
+    if (node.notes === value) return;
+    await tx.run('UPDATE repertoire_nodes SET notes = ? WHERE id = ?', [value, nodeId]);
+    await tx.run('UPDATE repertoires SET version = version + 1, updated_at = ? WHERE id = ?', [time.nowIso(), repertoireId]);
+  });
+}
+
+export async function saveTreeTrap(db: Db, time: TimeSource, repertoireId: string, nodeId: string, alerts: string[]): Promise<void> {
+  if (!Array.isArray(alerts) || !alerts.every((alert) => typeof alert === 'string')) throw new Error('Enter the opening traps as text.');
+  const cleaned = [...new Set(alerts.map((alert) => alert.trim()).filter(Boolean))];
+  await db.transaction(async (tx) => {
+    const node = await getNode(tx, nodeId);
+    if (node?.repertoire_id !== repertoireId) throw new Error('Choose a move from this opening set first.');
+    if (!node.is_player_move) throw new Error('Add trap alerts to positions where it is your side’s turn.');
+    if (JSON.stringify(readSavedTrapAlerts(node.trap_alerts)) === JSON.stringify(cleaned)) return;
+    await tx.run('UPDATE repertoire_nodes SET trap_alerts = ? WHERE id = ?', [JSON.stringify(cleaned), nodeId]);
+    await tx.run('UPDATE repertoires SET version = version + 1, updated_at = ? WHERE id = ?', [time.nowIso(), repertoireId]);
+  });
+}
+
+/** Prunes one last move. Its saved recall evidence and Line-Test report path remain in the audit record. */
+export async function pruneTreeLeaf(db: Db, ids: IdSource, time: TimeSource, repertoireId: string, nodeId: string): Promise<void> {
+  await db.transaction(async (tx) => {
+    const node = await getNode(tx, nodeId);
+    if (!node && await tx.get(`SELECT 1 FROM audit_log WHERE event = ? AND json_extract(detail, '$.node.id') = ?
+      AND json_extract(detail, '$.node.repertoire_id') = ?`, [REPERTOIRE_LEAF_PRUNED, nodeId, repertoireId])) return;
+    if (node?.repertoire_id !== repertoireId) throw new Error('Choose a move from this opening set first.');
+    if (await tx.get('SELECT 1 FROM repertoire_nodes WHERE parent_id = ? LIMIT 1', [nodeId])) throw new Error('Only the last move of a line can be removed.');
+    const game = await tx.get<{ id: string }>("SELECT id FROM games WHERE status = 'ACTIVE' AND source = 'IN_APP_LINE_TEST'");
+    if (game && await lineTestFor(tx, game.id) === nodeId) throw new Error('Finish your opening line test before removing this move.');
+    const path = (await pathTo(tx, nodeId)).map(({ uci, san, concept_briefing }): LineReviewMove => ({ uci, san, concept_briefing }));
+    const reviews = await tx.all('SELECT * FROM srs_review_log WHERE repertoire_node_id = ?', [nodeId]);
+    const shocks = await tx.all<{ id: string }>('SELECT id FROM shock_drills WHERE repertoire_node_id = ?', [nodeId]);
+    const changedAt = time.nowIso();
+    await tx.run('INSERT INTO audit_log (id, event, detail, created_at) VALUES (?, ?, ?, ?)',
+      [ids.newId(), REPERTOIRE_LEAF_PRUNED, JSON.stringify({ node, path, reviews, shockDrillIds: shocks.map(({ id }) => id) }), changedAt]);
+    // The guarded delete prevents cascading into any continuation, including one added after a stale view was opened.
+    const result = await tx.run(`DELETE FROM repertoire_nodes WHERE id = ? AND repertoire_id = ?
+      AND NOT EXISTS (SELECT 1 FROM repertoire_nodes WHERE parent_id = ?)`, [nodeId, repertoireId, nodeId]);
+    if (result.changes < 1) throw new Error('This line changed. Reopen it before removing the last move.');
+    await arsenalRetention(tx, time, undefined, repertoireId);
+    await tx.run('UPDATE repertoires SET version = version + 1, updated_at = ? WHERE id = ?', [changedAt, repertoireId]);
+  });
+}
 
 async function pathTo(db: Db, leafId: string): Promise<NodeRow[]> {
   const path: NodeRow[] = [];
@@ -71,6 +161,10 @@ export async function lineTestOptions(db: Db, limit = 30): Promise<LineTestOptio
 export const LINE_TEST_EVENT = 'LINE_TEST_STARTED';
 
 export async function recordLineTest(db: Db, id: string, gameId: string, lineId: string, nowIso: string): Promise<void> {
+  if (!await db.get(`SELECT 1 FROM repertoire_nodes n JOIN repertoires r ON r.id = n.repertoire_id
+    WHERE n.id = ? AND r.is_active = 1 AND NOT EXISTS (SELECT 1 FROM repertoire_nodes WHERE parent_id = n.id)`, [lineId])) {
+    throw new Error('This opening line is no longer available. Choose a line again.');
+  }
   await db.run('INSERT INTO audit_log (id, event, detail, created_at) VALUES (?, ?, ?, ?)', [id, LINE_TEST_EVENT, JSON.stringify({ gameId, lineId }), nowIso]);
 }
 
@@ -103,11 +197,27 @@ export interface LineTestReport {
   completedLine: boolean;
 }
 
+async function lineReviewPath(db: Db, lineId: string): Promise<LineReviewMove[]> {
+  const current = await pathTo(db, lineId);
+  if (current.length) return current;
+  const archived = await db.get<{ path: string | null }>(`SELECT json_extract(detail, '$.path') AS path FROM audit_log
+    WHERE event = ? AND json_extract(detail, '$.node.id') = ? AND json_type(detail, '$.path') = 'array'
+    ORDER BY created_at DESC, rowid DESC LIMIT 1`, [REPERTOIRE_LEAF_PRUNED, lineId]);
+  if (!archived?.path) return [];
+  const path: unknown = JSON.parse(archived.path);
+  const isReviewMove = (move: unknown): move is LineReviewMove => {
+    const item = move as Partial<LineReviewMove> | null;
+    return typeof item?.uci === 'string' && typeof item.san === 'string' && typeof item.concept_briefing === 'string';
+  };
+  return Array.isArray(path) && path.every(isReviewMove) ? path : [];
+}
+
 /** First deviation of a LINE_TEST game from its line (FR-OPEN-06). */
 export async function lineTestReport(db: Db, gameId: string, lineId: string): Promise<LineTestReport> {
   const g = await db.get<{ player_color: Color }>('SELECT player_color FROM games WHERE id = ?', [gameId]);
   if (!g) throw new Error('Unknown game');
-  const path = await pathTo(db, lineId);
+  const path = await lineReviewPath(db, lineId);
+  if (!path.length) return { gameId, lineId, exitPly: null, deviatedBy: 'NONE', completedLine: false };
   const moves = await db.all<{ ply: number; uci: string; san: string; side: Color }>('SELECT ply, uci, san, side FROM game_moves WHERE game_id = ? ORDER BY ply', [gameId]);
   for (let i = 0; i < path.length; i++) {
     const m = moves[i];
@@ -184,7 +294,7 @@ export interface NoveltyOptions {
   bandUp?: number; maxPly?: number;
   /** Lower edge of the sound band: the mover's eval must be >= -soundCp (default 20 = -0.20). */
   soundCp?: number;
-  /** Upper edge of the sound band: the mover's eval must be <= maxCp (default = soundCp, i.e. both sides of ±0.20). */
+  /** Optional custom upper bound; the approved default retains all sound positive advantages. */
   maxCp?: number;
   minScorePct?: number; minGames?: number;
   /** Total Explorer lookups for the whole scan (default 400). Hitting it ends the scan with complete=false and the lines found so far. */
@@ -226,7 +336,7 @@ export class NoveltyScan {
     this.ratings = ratingBand(o.playerRating, o.bandUp ?? 400);
     this.maxPly = Math.max(o.maxPly ?? 14, plyOf(this.root.fen) + 2);
     this.soundCp = o.soundCp ?? 20;
-    this.upperCp = o.maxCp ?? this.soundCp;
+    this.upperCp = o.maxCp ?? Infinity; // A sound unfamiliar move is useful even when it wins a lasting advantage.
     this.minScore = o.minScorePct ?? 60;
     this.minGames = o.minGames ?? 20;
     this.maxLookups = o.maxLookups ?? 400;
@@ -290,8 +400,7 @@ export class NoveltyScan {
         const l = a.lines[0];
         if (l) {
           const moverCp = -lineCp(l);
-          // Both sides of the band: a line that is too bad for the mover is unsound, and one that is far better than
-          // equal is not a "novelty within ±0.20" either (FR-OPEN-08 gate: only lines within ±0.20 and > 60%).
+          // Reject unsound lines while keeping unfamiliar moves with a lasting positive advantage.
           if (moverCp >= -this.soundCp && moverCp <= this.upperCp) {
             this.lines.push({ sanLine: [...node.san, san], uciLine: [...node.uci, m.uci], evalCp: moverCp, scorePct: Math.round(m.scorePct), games: m.games, playerColor: mover });
           }

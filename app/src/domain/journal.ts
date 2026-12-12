@@ -4,14 +4,20 @@
 // Mastered (retired) at 3 consecutive clean solves; the DB CHECK forbids is_mastered with < 3 clean solves.
 import type { Db, IdSource, TimeSource } from '../shared/platform';
 import type { Color, MistakeTier, Phase } from '../shared/types';
-import { addDays, parseJson } from './calibration';
+import type { AnalysisProvider } from '../shared/ports';
+import { addDays, ensureProfile, nextLocalDay, parseJson } from './calibration';
+import { isNearEqual, lineCp } from './complexityIndex';
+import { positionFromFen, uciToMove } from './featureExtractor';
+import { evaluateDrawState, playUci } from './drawRules';
+import { makeFen } from 'chessops/fen';
+import { recordFailedExercise } from './failedReplay';
 
 export const JOURNAL_TIERS: readonly MistakeTier[] = ['INACCURACY', 'MISTAKE', 'BLUNDER'];
 /** D-15 / BRD §3.1: the single ΔW trigger used everywhere. Fixed, deliberately not configurable. */
 export const JOURNAL_THRESHOLD_DW = 7;
-export const GRADUATION_SOLVES = 3; // D-03
+export const GRADUATION_SOLVES = 4; // R19.4 supersedes the old three-solve rule.
 /** PROPOSED growing intervals, indexed by consecutive clean solves after the update (1 -> 3 d, 2 -> 7 d). */
-export const JOURNAL_INTERVALS_DAYS = [1, 3, 7, 14] as const;
+export const JOURNAL_INTERVALS_DAYS = [1, 3, 7, 21] as const;
 
 export function isJournalTier(tier: MistakeTier): boolean { return JOURNAL_TIERS.includes(tier); }
 
@@ -26,12 +32,44 @@ export function nextIntervalDays(consecutiveAfter: number): number {
   return JOURNAL_INTERVALS_DAYS[Math.min(consecutiveAfter, JOURNAL_INTERVALS_DAYS.length - 1)]!;
 }
 
-/** Clean = first submitted move equals the best move and every further submitted ply matches the best line. */
-export function isCleanSolve(bestLine: string[], submitted: string[]): boolean {
-  if (!bestLine.length || !submitted.length) return false;
-  const n = Math.min(bestLine.length, submitted.length);
-  for (let i = 0; i < n; i++) if (bestLine[i] !== submitted[i]) return false;
-  return true;
+/** A non-mating answer must contain all of the saved continuation. */
+export function isCleanSolve(bestLine: readonly string[], submitted: readonly string[]): boolean {
+  return bestLine.length > 0 && submitted.length === bestLine.length && bestLine.every((uci, index) => uci === submitted[index]);
+}
+
+function journalHistory(fen: string, submitted: readonly string[]): string[] | null {
+  const fens = [fen];
+  try {
+    for (const uci of submitted) {
+      if (evaluateDrawState(fens).automatic) return null;
+      fens.push(playUci(fens[fens.length - 1]!, uci));
+    }
+  } catch {
+    return null;
+  }
+  return fens;
+}
+
+export function journalReply(fen: string, best: readonly string[], submitted: readonly string[]): { replyUci: string | null; done: boolean } {
+  const history = journalHistory(fen, submitted);
+  if (!history) throw new Error('That move is illegal in this exercise.');
+  const done = submitted.length >= best.length || evaluateDrawState(history).automatic !== null ||
+    !submitted.every((uci, index) => uci === best[index]);
+  if (done) return { replyUci: null, done: true };
+  if (submitted.length % 2 === 0) return { replyUci: null, done: false };
+  const replyUci = best[submitted.length]!;
+  const withReply = journalHistory(fen, [...submitted, replyUci]);
+  if (!withReply) return { replyUci: null, done: true };
+  return { replyUci, done: submitted.length + 1 >= best.length || evaluateDrawState(withReply).automatic !== null };
+}
+
+export function isCorrectJournalAnswer(fen: string, best: readonly string[], submitted: readonly string[]): boolean {
+  if (!submitted.length || submitted.length > best.length) return false;
+  const exact = isCleanSolve(best, submitted);
+  // A different final mating move counts only after the saved continuation, including the actual opponent replies.
+  if (!exact && (submitted.length % 2 === 0 || !submitted.slice(0, -1).every((uci, index) => uci === best[index]))) return false;
+  const history = journalHistory(fen, submitted);
+  return !!history && (exact || evaluateDrawState(history).automatic === 'CHECKMATE');
 }
 
 export interface JournalRow {
@@ -59,7 +97,7 @@ export async function createFromMove(db: Db, ids: IdSource, time: TimeSource, in
     `INSERT INTO mistake_journal (id, source_game_move_id, fen, player_color, mistake_tier, best_line_uci, mistake_tags, phase, autopsy_id, srs_next_review_at, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [id, input.sourceGameMoveId ?? null, input.fen, input.playerColor, input.tier, JSON.stringify(input.bestLineUci),
-      JSON.stringify(input.tags ?? []), input.phase ?? null, input.autopsyId ?? null, now, now]);
+      JSON.stringify(input.tags ?? []), input.phase ?? null, input.autopsyId ?? null, nextLocalDay(now), now]);
   return id;
 }
 
@@ -89,23 +127,43 @@ export async function due(db: Db, time: TimeSource, limit = 20): Promise<Journal
 
 export interface JournalSubmitResult { attemptId: string; clean: boolean; consecutiveCleanSolves: number; mastered: boolean; intervalDays: number; nextReviewAt: string; bestLineUci: string[] }
 
-export async function submit(db: Db, ids: IdSource, time: TimeSource, journalId: string, moves: string[], timeSpentMs = 0): Promise<JournalSubmitResult> {
+export async function recordJournalMiss(db: Db, time: TimeSource, row: JournalRow, best: string[]): Promise<void> {
+  const profile = await ensureProfile(db, time);
+  await recordFailedExercise(db, time, { id: row.id, source: 'JOURNAL', fen: row.fen,
+    rating: profile.calibrated_puzzle_rating ?? 800, themes: parseJson<string[]>(row.mistake_tags, []), solutionUci: best });
+}
+
+export async function submit(db: Db, ids: IdSource, time: TimeSource, journalId: string, moves: string[], timeSpentMs = 0, analysis?: AnalysisProvider | null, assisted = false): Promise<JournalSubmitResult> {
   const row = await db.get<JournalRow>('SELECT * FROM mistake_journal WHERE id = ?', [journalId]);
   if (!row) throw new Error(`Unknown journal item ${journalId}`);
   if (row.is_mastered) throw new Error('Journal item already mastered');
+  if (time.nowMs() < Date.parse(row.srs_next_review_at)) throw new Error('This review is due later. Give your memory time before trying again.');
   const best = parseJson<string[]>(row.best_line_uci, []);
-  const clean = isCleanSolve(best, moves);
+  let correct = isCorrectJournalAnswer(row.fen, best, moves);
+  if (!correct && !assisted && analysis && best.length === 1 && moves.length === 1) {
+    const pos = positionFromFen(row.fen), move = uciToMove(pos, moves[0]!);
+    if (move) {
+      pos.play(move);
+      const before = (await analysis.analyse(row.fen, { depth: 16, multiPv: 3 })).lines[0];
+      const after = (await analysis.analyse(makeFen(pos.toSetup()), { depth: 16, multiPv: 1 })).lines[0];
+      correct = !!before && !!after && isNearEqual(lineCp(before), -lineCp(after));
+    }
+  }
+  const clean = correct && !assisted;
   const consecutive = clean ? row.consecutive_clean_solves + 1 : 0;
   const mastered = consecutive >= GRADUATION_SOLVES;
   const interval = clean ? nextIntervalDays(consecutive) : 1;
   const now = time.nowIso();
-  const next = addDays(now, interval);
+  const next = nextLocalDay(now, interval);
   const attemptId = ids.newId();
-  await db.transaction(async () => {
-    await db.run('INSERT INTO journal_attempts (id, journal_id, submitted_moves, is_clean, time_spent_ms, attempted_at) VALUES (?, ?, ?, ?, ?, ?)',
+  await db.transaction(async (tx) => {
+    const current = await tx.get<JournalRow>('SELECT * FROM mistake_journal WHERE id = ?', [journalId]);
+    if (!current || current.is_mastered || current.srs_next_review_at !== row.srs_next_review_at || current.consecutive_clean_solves !== row.consecutive_clean_solves) throw new Error('This review has already been saved. Come back when it is due.');
+    await tx.run('INSERT INTO journal_attempts (id, journal_id, submitted_moves, is_clean, time_spent_ms, attempted_at) VALUES (?, ?, ?, ?, ?, ?)',
       [attemptId, journalId, JSON.stringify(moves), clean ? 1 : 0, timeSpentMs, now]);
-    await db.run('UPDATE mistake_journal SET consecutive_clean_solves = ?, srs_interval_days = ?, srs_next_review_at = ?, is_mastered = ? WHERE id = ?',
+    await tx.run('UPDATE mistake_journal SET consecutive_clean_solves = ?, srs_interval_days = ?, srs_next_review_at = ?, is_mastered = ? WHERE id = ?',
       [consecutive, interval, next, mastered ? 1 : 0, journalId]);
+    if (!correct) await recordJournalMiss(tx, time, row, best);
   });
   return { attemptId, clean, consecutiveCleanSolves: consecutive, mastered, intervalDays: interval, nextReviewAt: next, bestLineUci: best };
 }

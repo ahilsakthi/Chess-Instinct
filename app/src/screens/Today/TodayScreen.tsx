@@ -1,14 +1,65 @@
 // Today: one big button that picks what to practise (domain/todaySession.ts) and at most three quiet status lines.
-import { STEP_TAB } from '../../domain/todaySession';
-import { useAsync } from '../../ui/hooks';
+import { planStepParams } from '../../domain/todaySession';
+import { errorText, useAsync } from '../../ui/hooks';
+import { useState } from 'react';
 import { useServices } from '../../ui/ServicesContext';
 import { useNav } from '../../ui/stores';
 import { ErrorNote, Loading, Screen } from '../../components/common/ui';
+import { Icon } from '../../components/common/icons';
+import { LEARNING_LESSONS } from '../../domain/learning';
 import { PuzzlePackBanner } from '../../components/common/PuzzlePackBanner';
 
 export function TodayScreen() {
   const s = useServices();
+  return s.learning && s.practice ? <BeginnerToday /> : <LegacyToday />;
+}
+
+function BeginnerToday() {
+  const s = useServices();
   const go = useNav((n) => n.go);
+  const data = useAsync(async () => {
+    const [next, streak, due] = await Promise.all([s.learning!.next(), s.practice!.streak(), s.practice!.due()]);
+    const lesson = next.kind === 'LESSON' ? LEARNING_LESSONS.find(item => item.id === next.lessonId) : undefined;
+    return { next, lesson, streak, due: due.length };
+  }, []);
+  return <Screen title="Today">
+    {data.loading && <Loading />}
+    <ErrorNote error={data.error} />
+    {data.error && <button type="button" className="btn" onClick={data.reload}>Try again</button>}
+    {data.data && <>
+      <div className="lesson-feature">
+        <svg viewBox="0 0 120 152" className="lesson-art" aria-hidden="true">
+          <circle cx="65" cy="70" r="52" fill="var(--midnight-soft)"/>
+          <path fill="var(--ai-teal)" d="M17 15l3 8 8 3-8 3-3 8-3-8-8-3 8-3zM100 4l2 6 6 2-6 2-2 6-2-6-6-2 6-2z"/>
+          <path fill="var(--cream)" d="M27 114c0-27 32-27 35-53L40 73l-9 13-16-9 6-19 22-23-1-19 16 12 9-12 5 14c32 13 37 50 27 84z"/>
+          <path fill="var(--orange-light)" d="M74 38c26 20 21 49 12 76H63c20-29 26-48 11-76z"/>
+          <path fill="var(--midnight)" d="M40 53l14-8-5 10zM22 72l5-5 2 5z"/>
+          <path fill="var(--smile-orange)" d="M24 117h77l6 10H18zm-7 14h92l4 9H13z"/>
+        </svg>
+        <p className="lesson-kicker">{data.data.lesson ? `Level ${data.data.lesson.level} · ${data.data.lesson.minutes} min` : data.data.next.kind === 'LESSON' ? 'Next lesson' : 'All lessons complete!'}</p>
+        <h2>{data.data.next.title}</h2>
+        <button type="button" className="btn btn-primary" onClick={() => {
+          const next = data.data!.next;
+          if (next.kind === 'LESSON') go('learn', { lessonId: next.lessonId }); else go('tactics', { tab: 'daily' });
+        }}>{data.data.next.kind === 'LESSON' ? 'Continue' : 'Play daily puzzle'}</button>
+      </div>
+      <p className="streak-line small"><Icon name="today" />{data.data.streak.count > 0
+        ? <strong>{data.data.streak.count} {data.data.streak.count === 1 ? 'day' : 'days'} in a row</strong>
+        : data.data.streak.missed ? 'Start a new streak with one puzzle.' : 'Play a puzzle to start your streak.'}</p>
+      <div className="today-links">
+        {data.data.next.kind === 'LESSON' && <button type="button" onClick={() => go('tactics', { tab: 'daily' })}><Icon name="train" />Daily puzzle<Icon name="chevron" /></button>}
+        {data.data.due > 0 && <button type="button" onClick={() => go('tactics', { tab: 'review' })}><Icon name="back" />Review {data.data.due} {data.data.due === 1 ? 'puzzle' : 'puzzles'}<Icon name="chevron" /></button>}
+        <button type="button" onClick={() => go('review', { from: 'today' })}><Icon name="progress" />Game history<Icon name="chevron" /></button>
+      </div>
+    </>}
+  </Screen>;
+}
+
+function LegacyToday() {
+  const s = useServices();
+  const go = useNav((n) => n.go);
+  const [skipError,setSkipError] = useState<string | null>(null);
+  const [skipping,setSkipping] = useState(false);
   const d = useAsync(async () => {
     const [cal, plan, journal, srs, tour] = await Promise.all([
       s.training.calibration.status(), s.plans.today(), s.training.journal.due(),
@@ -22,9 +73,7 @@ export function TodayScreen() {
   const { cal, plan, journalDue, openingsDue, tour } = d.data;
 
   // The four steps are the guided path, so they are the screen: each one says how long it takes and starts itself.
-  const stepGo = (st: (typeof plan.steps)[number]) => go(st.target, {
-    ...(STEP_TAB[st.kind] ? { tab: STEP_TAB[st.kind]! } : {}), from: 'today', step: st.kind,
-  });
+  const stepGo = (st: (typeof plan.steps)[number]) => go(st.target, planStepParams(st, 'today'));
   const nextKind = plan.steps.find((x) => !x.done)?.kind;
 
   const lines: string[] = [];
@@ -63,9 +112,13 @@ export function TodayScreen() {
         <p className="quiet-offer muted small">
           New here? A 15-minute check finds your level.{' '}
           <button type="button" className="link-btn" onClick={() => go('calibration', { from: 'today' })}>Start check</button>{' · '}
-          <button type="button" className="link-btn" onClick={() => void s.training.calibration.skip().then(d.reload)}>Not now</button>
+          <button type="button" className="link-btn" disabled={skipping} onClick={() => {
+            setSkipError(null); setSkipping(true);
+            void s.training.calibration.skip().then(d.reload,(e: unknown) => setSkipError(errorText(e))).finally(() => setSkipping(false));
+          }}>Not now</button>
         </p>
       )}
+      <ErrorNote error={skipError} />
     </Screen>
   );
 }

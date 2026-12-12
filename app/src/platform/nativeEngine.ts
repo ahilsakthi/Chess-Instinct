@@ -2,8 +2,9 @@
 // The engine bridge (app/src/engine/engineBridge.ts, ENGINE) chooses between this and the WASM engine:
 // when the native process crashes, every pending call rejects with NativeEngineCrashedError so the bridge
 // can re-run the same FEN on stockfish.wasm without resetting or rolling back the game (BRD 6.1 item 5).
-import type { AnalysisResult, EngineImpl, PvLine, SearchLimits, UciEngine } from '../shared/types';
-import { parseInfoLine } from '../engine/uciParse';
+import type { AnalysisResult, EngineImpl, SearchLimits, UciEngine } from '../shared/types';
+import { uciPosition } from '../engine/uciPosition';
+import { collectSearchLines, parseBestMove } from '../engine/uciParse';
 import { Lc0, Stockfish, hasNativePlugin, type EngineExitEvent, type NativeUciPlugin, type PluginListenerHandle } from './plugins';
 
 export class NativeEngineCrashedError extends Error {
@@ -98,14 +99,22 @@ class NativeUciEngine implements UciEngine {
     this.waiters = this.waiters.filter((x) => x !== w);
   }
 
-  private waitFor(what: string, pred: (l: string) => boolean, timeoutMs: number, onLine?: (l: string) => void): Promise<string> {
-    return new Promise<string>((resolve, reject) => {
+  private async sendAndWait(command: string, what: string, pred: (l: string) => boolean, timeoutMs: number, onLine?: (l: string) => void): Promise<string> {
+    let waiter: Waiter | undefined;
+    const response = new Promise<string>((resolve, reject) => {
       const w: Waiter = {
         pred, onLine, resolve, reject,
         timer: setTimeout(() => { this.drop(w); reject(new NativeEngineTimeoutError(what)); }, timeoutMs),
       };
+      waiter = w;
       this.waiters.push(w);
     });
+    try {
+      const [line] = await Promise.all([response, this.send(command)]);
+      return line;
+    } finally {
+      if (waiter) this.drop(waiter);
+    }
   }
 
   private async send(command: string): Promise<void> {
@@ -123,9 +132,7 @@ class NativeUciEngine implements UciEngine {
     if (this.closed) throw new NativeEngineUnavailableError('engine was quit');
     if (!this.needsInit) return;
     await this.plugin.start(this.opts.weights ? { weights: this.opts.weights } : undefined);
-    const uciok = this.waitFor('uciok', (l) => l === 'uciok', 20_000);
-    await this.send('uci');
-    await uciok;
+    await this.sendAndWait('uci', 'uciok', (l) => l === 'uciok', 20_000);
     // Re-apply options after a restart (the new process has default settings).
     for (const [name, value] of this.options) await this.send(`setoption name ${name} value ${value}`);
     await this.isReady();
@@ -133,9 +140,7 @@ class NativeUciEngine implements UciEngine {
   }
 
   private async isReady(): Promise<void> {
-    const ok = this.waitFor('readyok', (l) => l === 'readyok', 20_000);
-    await this.send('isready');
-    await ok;
+    await this.sendAndWait('isready', 'readyok', (l) => l === 'readyok', 20_000);
   }
 
   // ---- UciEngine -------------------------------------------------------------------------------
@@ -164,6 +169,7 @@ class NativeUciEngine implements UciEngine {
 
   analyse(fen: string, limits: SearchLimits): Promise<AnalysisResult> {
     return this.run(async () => {
+      const position = uciPosition(fen, limits.history);
       await this.ensureReady();
       const mpv = limits.multiPv ?? this.multiPv;
       if (mpv !== this.multiPv) {
@@ -172,21 +178,15 @@ class NativeUciEngine implements UciEngine {
         await this.send(`setoption name MultiPV value ${mpv}`);
         await this.isReady();
       }
-      const best = new Map<number, PvLine>();
-      let depth = 0;
+      const search = collectSearchLines(mpv);
       const parts = ['go'];
       if (limits.depth) parts.push('depth', String(limits.depth));
       if (limits.movetimeMs) parts.push('movetime', String(limits.movetimeMs));
       if (limits.nodes) parts.push('nodes', String(limits.nodes));
       if (parts.length === 1) parts.push('depth', '12');
-      const done = this.waitFor('bestmove', (l) => l.startsWith('bestmove'), this.opts.analyseTimeoutMs ?? 10 * 60_000, (l) => {
-        const pv = parseInfoLine(l);
-        if (pv) { best.set(pv.multipv, pv); depth = Math.max(depth, pv.depth); }
-      });
-      await this.send(`position fen ${fen}\n${parts.join(' ')}`);
-      await done;
-      const lines = [...best.values()].filter((l) => l.multipv <= mpv).sort((a, b) => a.multipv - b.multipv);
-      return { fen, lines, depth, engine: this.impl, engineVersion: this.version };
+      const last = await this.sendAndWait(`${position.command}\n${parts.join(' ')}`, 'bestmove',
+        (l) => l.startsWith('bestmove'), this.opts.analyseTimeoutMs ?? 10 * 60_000, search.add);
+      return { fen, ...search.result(), engine: this.impl, engineVersion: this.version, bestMove: parseBestMove(last) ?? null, ...(position.key ? { historyKey: position.key } : {}) };
     });
   }
 

@@ -28,6 +28,8 @@ export const SLOT_GRACE_MS = 5_000;
 export interface QueueOptions {
   priority?: Priority;
   timeoutMs?: number;
+  /** Final synchronous eligibility check after waiting for the request slot. */
+  beforeDispatch?: () => void;
 }
 
 export interface LichessQueueDeps {
@@ -53,6 +55,7 @@ interface Item {
   req: HttpRequest;
   priority: Priority;
   timeoutMs: number;
+  beforeDispatch?: () => void;
   /** trySend: resolves null instead of rejecting/waiting; its deadline starts at enqueue. */
   nullable: boolean;
   retries429: number;
@@ -105,6 +108,7 @@ export class LichessQueue {
     return new Promise<HttpResponse | null>((resolve, reject) => {
       this.enqueue({
         req, priority: opts.priority ?? 'BACKGROUND', timeoutMs: opts.timeoutMs ?? this.defaultTimeoutMs,
+        beforeDispatch: opts.beforeDispatch,
         nullable: false, retries429: 0, settled: false, resolve, reject,
       });
     }) as Promise<HttpResponse>;
@@ -120,6 +124,7 @@ export class LichessQueue {
     return new Promise<HttpResponse | null>((resolve, reject) => {
       const item: Item = {
         req, priority: opts.priority ?? 'INTERACTIVE', timeoutMs: opts.timeoutMs ?? this.defaultTimeoutMs,
+        beforeDispatch: opts.beforeDispatch,
         nullable: true, retries429: 0, settled: false, resolve, reject,
       };
       item.timer = this.scheduler.setTimeout(() => {
@@ -216,6 +221,7 @@ export class LichessQueue {
 
     let res: HttpResponse;
     try {
+      item.beforeDispatch?.();
       res = await this.http.request({ ...item.req, timeoutMs: item.req.timeoutMs ?? item.timeoutMs });
     } catch (e) {
       clearTimeoutTimer();

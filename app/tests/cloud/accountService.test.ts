@@ -1,0 +1,179 @@
+import { freshDb } from '../shared/testDb';
+import { AccountService, LegacyAccountChoiceError, stablePlayerId } from '../../src/services/accountService';
+import { openSqlJsDb } from '../../src/data/sqljsDb';
+import type { GoogleAccount, GoogleAuth } from '../../src/shared/types';
+import { FakeTime, MemorySecretStore, seqIds } from '../data/helpers';
+import { GameService } from '../../src/services/gameService';
+import { FakeEngine, fakeDrawRules } from '../data/helpers';
+import { BackupService } from '../../src/services/backup';
+
+export class FakeGoogleAuth implements GoogleAuth {
+  identity: GoogleAccount | null = { subject: 'subject-A', name: 'Player A', email: 'old@example.test' };
+  async signIn(): Promise<GoogleAccount> { if (!this.identity) throw new Error('cancelled'); return this.identity; }
+  async restore(): Promise<GoogleAccount | null> { return this.identity; }
+  async signOut(): Promise<void> { this.identity = null; }
+  async request(): Promise<never> { throw new Error('offline'); }
+}
+export async function accountFixture() {
+  const db = await freshDb();
+  const auth = new FakeGoogleAuth();
+  const service = new AccountService({ db, auth, secrets: new MemorySecretStore(), createTempDb: (bytes) => openSqlJsDb(bytes), time: new FakeTime(), ids: seqIds('account') });
+  return { db, auth, service };
+}
+
+it('creates durable account/outbox tables without editing old migrations', async () => {
+  const db = await freshDb();
+  try {
+    const names = (await db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table'")).map((x) => x.name);
+    expect(names).toContain('cloud_accounts');
+    expect(names).toContain('cloud_outbox');
+  } finally { await db.close(); }
+});
+
+it('uses Google subject for identity and preserves a profile across email changes/restart', async () => {
+  const { db, auth, service } = await accountFixture();
+  try {
+    const first = await service.signIn();
+    await db.run('UPDATE player_profile SET calibrated_rating = 1740 WHERE id = 1');
+    await service.signOut();
+    auth.identity = { subject: 'subject-A', name: 'Player A', email: 'new@example.test' };
+    const next = await service.signIn();
+    expect(next.playerId).toBe(first.playerId);
+    expect(next.playerId).toBe(await stablePlayerId('subject-A'));
+    expect(await db.get('SELECT calibrated_rating FROM player_profile')).toEqual({ calibrated_rating: 1740 });
+    expect((await service.restore())?.email).toBe('new@example.test');
+  } finally { await db.close(); }
+});
+
+it('never exposes another account profile and restores each account when switching back', async () => {
+  const { db, auth, service } = await accountFixture();
+  try {
+    const a = await service.signIn();
+    await db.run('UPDATE player_profile SET calibrated_rating = 1725 WHERE id = 1');
+    auth.identity = { subject: 'subject-B', name: 'Player B' };
+    const b = await service.signIn();
+    expect(b.playerId).not.toBe(a.playerId);
+    expect(await db.get('SELECT display_name, calibrated_rating FROM player_profile')).toEqual({ display_name: 'Player B', calibrated_rating: null });
+    await db.run('UPDATE player_profile SET calibrated_rating = 1300 WHERE id = 1');
+    auth.identity = { subject: 'subject-A', name: 'Player A' };
+    await service.signIn();
+    expect(await db.get('SELECT calibrated_rating FROM player_profile')).toEqual({ calibrated_rating: 1725 });
+    expect((await service.current())?.playerId).toBe(a.playerId);
+  } finally { await db.close(); }
+});
+
+it('asks before binding pre-account progress and leaves it intact when declined', async () => {
+  const { db, auth, service } = await accountFixture();
+  try {
+    await db.run("INSERT INTO player_profile(id,display_name,calibrated_rating) VALUES(1,'Existing player',1800)");
+    await db.run("INSERT INTO rating_history(id,source,rating) VALUES('r','APP_CALIBRATED',1800)");
+    await expect(service.signIn()).rejects.toBeInstanceOf(LegacyAccountChoiceError);
+    expect(await service.current()).toBeNull();
+    auth.identity = { subject: 'subject-A', name: 'Player A' };
+    await service.signIn({ adoptLocalData: true });
+    expect(await db.get('SELECT calibrated_rating FROM player_profile')).toEqual({ calibrated_rating: 1800 });
+  } finally { await db.close(); }
+});
+
+it('keeps declined legacy progress in a separate local snapshot and starts the selected account cleanly', async () => {
+  const { db, service } = await accountFixture();
+  try {
+    await db.run("INSERT INTO player_profile(id,display_name,calibrated_rating) VALUES(1,'Existing player',1800)");
+    await db.run("INSERT INTO rating_history(id,source,rating) VALUES('r','APP_CALIBRATED',1800)");
+    await service.signIn({ adoptLocalData: false });
+    expect(await db.get('SELECT calibrated_rating FROM player_profile')).toEqual({ calibrated_rating: null });
+    const kept = await db.get<{ payload: string }>("SELECT payload FROM cloud_snapshots WHERE player_id LIKE 'legacy-%'");
+    expect(JSON.parse(kept!.payload).tables.rating_history[0].rating).toBe(1800);
+    expect((await service.current())?.subject).toBe('subject-A');
+  } finally { await db.close(); }
+});
+
+it('rejects a foreign or corrupted cloud snapshot without replacing local progress', async () => {
+  const { db, service } = await accountFixture();
+  try {
+    const player = await service.signIn();
+    const state = await service.capture();
+    await expect(service.apply({ ...state, playerId: 'somebody-else' })).rejects.toThrow(/account/i);
+    const corrupt = structuredClone(state);
+    corrupt.tables.player_profile![0]!.id = 2;
+    await expect(service.apply(corrupt)).rejects.toThrow();
+    expect((await service.current())?.playerId).toBe(player.playerId);
+    expect(await db.get('SELECT display_name FROM player_profile')).toEqual({ display_name: 'Player A' });
+  } finally { await db.close(); }
+});
+
+it('rejects illegal study branches and exercise answers in otherwise valid cloud data', async () => {
+  const { db, service } = await accountFixture();
+  const fen = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+  try {
+    await service.signIn(); const state = await service.capture(); const stamp = '2026-12-10T00:00:00Z';
+    state.tables.analysis_studies!.push({ id: 's', title: 'Study', root_fen: fen, source_game_id: null, created_at: stamp, updated_at: stamp });
+    state.tables.analysis_nodes!.push({ id: 'root', study_id: 's', parent_id: null, uci: null, san: null, fen, comment: '', created_at: stamp });
+    state.tables.analysis_nodes!.push({ id: 'bad', study_id: 's', parent_id: 'root', uci: 'e2e5', san: 'e5', fen, comment: '', created_at: stamp });
+    await expect(service.apply(state)).rejects.toThrow(/study|analysis|illegal/i);
+    expect(await db.get('SELECT COUNT(*) c FROM analysis_studies')).toEqual({ c: 0 });
+    const exercise = await service.capture();
+    exercise.tables.custom_exercises!.push({ id: 'exercise', title: 'Exercise', fen, solution_uci: '["e2e5"]', rating: 1200, source_study_id: null, source_node_id: null, engine_source: 'stockfish', analysis_depth: 10, created_at: stamp });
+    await expect(service.apply(exercise)).rejects.toThrow(/exercise|illegal/i);
+  } finally { await db.close(); }
+});
+
+it('preserves a foreground result written while another account snapshot is being validated', async () => {
+  const { db,auth,service } = await accountFixture();
+  try {
+    const first = await service.signIn();
+    auth.identity = { subject: 'subject-B',name: 'Player B' };
+    const restore = BackupService.prototype.restoreBackup;let changed=false;
+    vi.spyOn(BackupService.prototype,'restoreBackup').mockImplementation(async function(this: BackupService,bytes,manifest,options) {
+      if (options?.preserveCloudTables && !changed) { changed=true;await db.run('UPDATE player_profile SET calibrated_rating=1900 WHERE id=1'); }
+      return restore.call(this,bytes,manifest,options);
+    });
+    await expect(service.signIn()).rejects.toThrow(/new result|progress changed/i);
+    expect(await db.get('SELECT calibrated_rating FROM player_profile')).toEqual({ calibrated_rating: 1900 });
+    expect(await db.get('SELECT player_id FROM cloud_session')).toEqual({ player_id: first.playerId });
+  } finally { vi.restoreAllMocks();await db.close(); }
+});
+
+it('captures progress after intentional linked-account cleanup before fencing a switch', async () => {
+  const { db,auth,service } = await accountFixture();
+  try {
+    await service.signIn();
+    await db.run("INSERT INTO lichess_link(id,lichess_username,scopes) VALUES(1,'Player','[]')");
+    const switching = new AccountService({ db,auth,secrets: new MemorySecretStore(),createTempDb: (bytes) => openSqlJsDb(bytes),time: new FakeTime(),ids: seqIds('switch-cleanup'),beforeAccountChange: async () => {
+      await db.run('DELETE FROM lichess_link');
+      await db.run('UPDATE player_profile SET calibrated_rating=1900 WHERE id=1');
+    } });
+    auth.identity={ subject: 'subject-B',name: 'B' };
+    await expect(switching.signIn()).resolves.toMatchObject({ subject: 'subject-B' });
+    const saved=await db.get<{ payload: string }>("SELECT payload FROM cloud_snapshots WHERE player_id=(SELECT player_id FROM cloud_accounts WHERE google_subject='subject-A')");
+    expect(JSON.parse(saved!.payload).tables.player_profile[0].calibrated_rating).toBe(1900);
+  } finally { await db.close(); }
+});
+
+it('keeps a live game intact and refuses sign-out, switching and cloud capture', async () => {
+  const { db, auth, service } = await accountFixture();
+  try {
+    const first = await service.signIn();
+    const games = new GameService({ db, time: new FakeTime(), ids: seqIds('live'), engine: new FakeEngine(), drawRules: fakeDrawRules() });
+    await games.createGame({ mode: 'SPARRING', engineProfile: 'LADDER_SPARRING_HUMANLIKE', playerColor: 'WHITE', timeControl: { initialSec: 600, incrementSec: 0 } });
+    await expect(service.signOut()).rejects.toThrow(/finish your game/i);
+    auth.identity = { subject: 'subject-B', name: 'Other player' };
+    await expect(service.signIn()).rejects.toThrow(/finish your game/i);
+    await expect(service.capture()).rejects.toThrow(/finish your game/i);
+    expect((await service.current())?.playerId).toBe(first.playerId);
+    expect(await db.get("SELECT COUNT(*) count FROM games WHERE status='ACTIVE'")).toEqual({ count: 1 });
+  } finally { await db.close(); }
+});
+
+it('lets the same account recover its live game after a lost native sign-in session', async () => {
+  const { db, auth, service } = await accountFixture();
+  try {
+    const first = await service.signIn();
+    const games = new GameService({ db, time: new FakeTime(), ids: seqIds('resume'), engine: new FakeEngine(), drawRules: fakeDrawRules() });
+    await games.createGame({ mode: 'SPARRING', engineProfile: 'LADDER_SPARRING_HUMANLIKE', playerColor: 'WHITE', timeControl: { initialSec: 600, incrementSec: 0 } });
+    auth.identity = null; await service.restore();
+    auth.identity = { subject: 'subject-A', name: 'Player A' };
+    expect((await service.signIn()).playerId).toBe(first.playerId);
+    expect(await db.get("SELECT COUNT(*) count FROM games WHERE status='ACTIVE'")).toEqual({ count: 1 });
+  } finally { await db.close(); }
+});

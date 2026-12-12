@@ -16,7 +16,7 @@
 //   Weights: BO-01 .15, BO-02 .15, BO-03 .15, BO-04 .10, BO-05 .10, BO-06 .10, BO-07 .05, BO-08 .05, BO-09 .10, BO-10 .05.
 import { STANDARD_START_SQL } from './startPosition';
 import type { Db, IdSource, TimeSource } from '../shared/platform';
-import { DAY_MS, addDays, audit, getProfile } from './calibration';
+import { DAY_MS, addDays, audit, getProfile, localDate } from './calibration';
 
 export type KpiId = 'BO-01' | 'BO-02' | 'BO-03' | 'BO-04' | 'BO-05' | 'BO-06' | 'BO-07' | 'BO-08' | 'BO-09' | 'BO-10';
 export const KPI_IDS: readonly KpiId[] = ['BO-01', 'BO-02', 'BO-03', 'BO-04', 'BO-05', 'BO-06', 'BO-07', 'BO-08', 'BO-09', 'BO-10'];
@@ -50,7 +50,7 @@ const done = "status = 'COMPLETED' AND COALESCE(completed_at, started_at) >= ? A
 
 /** Least-squares slope of (t, y) with t in days; returns points per 30 days. */
 export function slopePer30Days(points: { tMs: number; y: number }[]): number | null {
-  if (points.length < 2) return null;
+  if (points.length < 2 || Math.max(...points.map((p) => p.tMs)) - Math.min(...points.map((p) => p.tMs)) < 14 * DAY_MS) return null;
   const xs = points.map((p) => p.tMs / DAY_MS), ys = points.map((p) => p.y);
   const mx = xs.reduce((a, b) => a + b, 0) / xs.length, my = ys.reduce((a, b) => a + b, 0) / ys.length;
   let num = 0, den = 0;
@@ -77,7 +77,8 @@ export async function computeKpis(db: Db, w: Window): Promise<KpiValue[]> {
   const themes = await db.all<{ theme: string; n: number }>(
     `SELECT j.value AS theme, COUNT(*) AS n FROM coaching_autopsies a JOIN game_moves m ON m.id = a.game_move_id JOIN games g ON g.id = m.game_id,
        json_each(json_array(json(a.tactical_motifs), json(a.positional_laws_broken))) arr, json_each(arr.value) j
-     WHERE m.side = g.player_color AND a.created_at >= ? AND a.created_at <= ? GROUP BY j.value ORDER BY n DESC LIMIT 3`, P);
+     WHERE m.side = g.player_color AND g.status = 'COMPLETED' AND g.analysis_status = 'DONE'
+       AND COALESCE(g.completed_at, g.started_at) >= ? AND COALESCE(g.completed_at, g.started_at) <= ? GROUP BY j.value ORDER BY n DESC LIMIT 3`, P);
   const g4 = (await db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM games WHERE ${done} AND analysis_status = 'DONE'`, P))!.n;
   const top3 = themes.reduce((a, t) => a + t.n, 0);
   out.push({ kpiId: 'BO-04', value: g4 ? top3 / g4 : null, sampleSize: g4 });
@@ -105,9 +106,11 @@ export async function computeKpis(db: Db, w: Window): Promise<KpiValue[]> {
   out.push({ kpiId: 'BO-08', value: 0, sampleSize: 0, detail: { hiddenEvalCompliancePct: 100 } });
 
   const days = (await db.get<{ n: number }>('SELECT COUNT(DISTINCT session_date) AS n FROM training_sessions WHERE completed = 1 AND session_date >= ? AND session_date <= ?',
-    [w.fromIso.slice(0, 10), w.toIso.slice(0, 10)]))!.n;
-  const weeks = Math.max(1, (Date.parse(w.toIso) - Date.parse(w.fromIso)) / (7 * DAY_MS));
-  const anyPlan = (await db.get<{ n: number }>('SELECT COUNT(*) AS n FROM training_sessions WHERE session_date >= ? AND session_date <= ?', [w.fromIso.slice(0, 10), w.toIso.slice(0, 10)]))!.n;
+    [localDate(w.fromIso), localDate(w.toIso)]))!.n;
+  const firstPlan = await db.get<{ first: string | null }>('SELECT MIN(session_date) AS first FROM training_sessions WHERE session_date >= ? AND session_date <= ?', [localDate(w.fromIso), localDate(w.toIso)]);
+  const observedFrom = firstPlan?.first ?? localDate(w.toIso);
+  const weeks = Math.max(1, (Date.parse(`${localDate(w.toIso)}T00:00:00Z`) - Date.parse(`${observedFrom}T00:00:00Z`) + DAY_MS) / (7 * DAY_MS));
+  const anyPlan = (await db.get<{ n: number }>('SELECT COUNT(*) AS n FROM training_sessions WHERE session_date >= ? AND session_date <= ?', [localDate(w.fromIso), localDate(w.toIso)]))!.n;
   out.push({ kpiId: 'BO-09', value: anyPlan ? days / weeks : null, sampleSize: anyPlan });
 
   const from90 = addDays(w.toIso, -90);
@@ -145,13 +148,14 @@ export async function baselineStatus(db: Db, time: TimeSource): Promise<Baseline
   const p = await getProfile(db);
   const start = p?.baseline_started_at ?? null;
   if (!start) return { started: false, startedAt: null, day: null, inBaseline: false, day30Reached: false };
-  const day = Math.floor((time.nowMs() - Date.parse(start)) / DAY_MS) + 1;
+  const day = Math.floor((Date.parse(`${localDate(time.nowIso())}T00:00:00Z`) - Date.parse(`${localDate(start)}T00:00:00Z`)) / DAY_MS) + 1;
   return { started: true, startedAt: start, day, inBaseline: day <= BASELINE_DAYS, day30Reached: day > BASELINE_DAYS };
 }
 
 /** Pure Day-30 rule (see header). */
 export function proposeTarget(spec: KpiSpec, baseline: number | null): number {
   if (baseline == null || spec.relImprovement == null) return spec.specTarget;
+  if (spec.direction === 'HIGHER' && baseline <= 0) return spec.specTarget;
   const r = spec.relImprovement;
   if (spec.direction === 'HIGHER') return baseline >= spec.bound ? baseline : Math.min(spec.bound, baseline * (1 + r));
   return baseline <= spec.bound ? baseline : Math.max(spec.bound, baseline * (1 - r));
@@ -183,16 +187,19 @@ export async function proposeDay30Targets(db: Db, time: TimeSource, opts: { forc
 export async function acceptDay30Targets(db: Db, ids: IdSource, time: TimeSource, proposals: TargetProposal[], opts: { acceptedIds?: KpiId[]; targetOverrides?: Partial<Record<KpiId, number>> } = {}): Promise<string[]> {
   const chosen = proposals.filter((p) => !opts.acceptedIds || opts.acceptedIds.includes(p.kpiId));
   const written: string[] = [];
-  await db.transaction(async () => {
+  await db.transaction(async (tx) => {
     const now = time.nowIso();
+    for (const p of proposals.filter((p) => !chosen.includes(p))) {
+      await tx.run("UPDATE kpi_targets SET status = 'ACTIVE' WHERE kpi_id = ? AND status = 'BASELINING'", [p.kpiId]);
+    }
     for (const p of chosen) {
-      await db.run("UPDATE kpi_targets SET status = 'SUPERSEDED' WHERE kpi_id = ? AND status <> 'SUPERSEDED'", [p.kpiId]);
+      await tx.run("UPDATE kpi_targets SET status = 'SUPERSEDED' WHERE kpi_id = ? AND status <> 'SUPERSEDED'", [p.kpiId]);
       const id = ids.newId();
-      await db.run("INSERT INTO kpi_targets (id, kpi_id, baseline_value, target_value, status, set_by, effective_from) VALUES (?, ?, ?, ?, 'ACTIVE', 'DAY30_RECALIBRATION', ?)",
+      await tx.run("INSERT INTO kpi_targets (id, kpi_id, baseline_value, target_value, status, set_by, effective_from) VALUES (?, ?, ?, ?, 'ACTIVE', 'DAY30_RECALIBRATION', ?)",
         [id, p.kpiId, p.baseline, opts.targetOverrides?.[p.kpiId] ?? p.proposedTarget, now]);
       written.push(id);
     }
-    await audit(db, ids, time, 'KPI_DAY30_RECALIBRATION', {
+    await audit(tx, ids, time, 'KPI_DAY30_RECALIBRATION', {
       accepted: chosen.map((p) => ({ ...p, finalTarget: opts.targetOverrides?.[p.kpiId] ?? p.proposedTarget })),
       rejected: proposals.filter((p) => !chosen.includes(p)).map((p) => p.kpiId),
     });
@@ -202,7 +209,7 @@ export async function acceptDay30Targets(db: Db, ids: IdSource, time: TimeSource
 
 // ------------------------------------------------------------------ Readiness Index (pure + DB)
 export function kpiScore(spec: KpiSpec, value: number, target: number): number {
-  if (spec.id === 'BO-10') return value >= 0 ? 1 : Math.max(0, 1 + value / 50);
+  if (spec.id === 'BO-10') return Math.min(1, Math.max(0, 0.5 + value / 100));
   if (spec.direction === 'HIGHER') return target <= 0 ? (value >= target ? 1 : 0) : Math.min(1, Math.max(0, value / target));
   if (value <= target) return 1;
   return target > 0 ? target / value : 1 / (1 + value);
@@ -211,7 +218,7 @@ export function kpiScore(spec: KpiSpec, value: number, target: number): number {
 export function readinessIndex(values: KpiValue[], targets: Partial<Record<KpiId, number>>): number | null {
   let sw = 0, s = 0;
   for (const v of values) {
-    if (v.value == null) continue;
+    if (v.value == null || v.kpiId === 'BO-08') continue;
     const spec = KPI_SPECS[v.kpiId];
     sw += spec.weight;
     s += spec.weight * kpiScore(spec, v.value, targets[v.kpiId] ?? spec.specTarget);

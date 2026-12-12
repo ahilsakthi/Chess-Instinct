@@ -1,0 +1,407 @@
+import type { Db, IdSource, SecretStore, TimeSource } from '../shared/platform';
+import { cryptoIds, systemTime } from '../shared/platform';
+import type { CloudRow, CloudSnapshot, GoogleAccount, GoogleAuth, GooglePlayer } from '../shared/types';
+import { migrate, SCHEMA_VERSION } from '../data/migrate';
+import { isCompactCatalogRow, isCompactCatalogTheme } from '../data/compactPuzzleBank';
+import { BackupError,BackupService, LICHESS_TOKEN_KEY, listTables, packBackup, sha256Hex, tableCounts, withRestoreInsertGuards,type RestoreResult } from './backup';
+
+export const CLOUD_CONTROL_TABLES = ['cloud_accounts', 'cloud_session', 'cloud_snapshots', 'cloud_outbox', 'cloud_sync_state', 'cloud_errors', 'cloud_game_log'] as const;
+const CONTROL = new Set<string>(CLOUD_CONTROL_TABLES);
+const SHIPPED = new Set(['content_items', 'middlegame_exercises', 'tablebase_verified', 'puzzles', 'puzzle_themes', 'puzzle_openings']);
+const PROGRESS = ['games', 'rating_history', 'repertoire_nodes', 'puzzle_attempts', 'woodpecker_sets', 'middlegame_attempts', 'mistake_journal', 'srs_review_log', 'training_sessions'];
+const ident = (name: string) => `"${name.replace(/"/g, '""')}"`;
+const TECHNICAL_AUDIT_EVENTS = new Set(['BACKUP_GENERATED','BACKUP_EXPORTED', 'BACKUP_RESTORED', 'BACKUP_RESTORE_REJECTED', 'BACKUP_EXPORT_REJECTED', 'CONTENT_SEEDED', 'PUZZLE_PACK_IMPORTED']);
+
+export class LegacyAccountChoiceError extends Error {
+  readonly code = 'LEGACY_ACCOUNT_CHOICE';
+  constructor() { super('This phone already has games. Keep them with this Google account?'); this.name = 'LegacyAccountChoiceError'; }
+}
+export class ActiveAccountGameError extends Error {
+  readonly code = 'ACTIVE_GAME_IN_PROGRESS';
+  constructor() { super('Finish your game before changing accounts or restoring games.'); }
+}
+export class LocalProgressChangedError extends Error {
+  readonly code = 'LOCAL_PROGRESS_CHANGED';
+  constructor() { super('A new result was saved on this phone. Check the cloud copy again before replacing it.'); }
+}
+
+export async function stablePlayerId(subject: string): Promise<string> {
+  if (!subject || subject.length > 512) throw new Error('Google did not return a valid account ID');
+  return `google-${await sha256Hex(new TextEncoder().encode(`google:${subject}`))}`;
+}
+
+/** These migrations add local controls and columns with defaults for older user rows. */
+export function compatibleCloudSnapshot(snapshot:CloudSnapshot):CloudSnapshot {
+  if (snapshot?.schemaVersion === 11 || snapshot?.schemaVersion === 12 || snapshot?.schemaVersion === 13 || snapshot?.schemaVersion === 14) {
+    return { ...snapshot, schemaVersion: 16 };
+  }
+  if(snapshot?.schemaVersion===15) return {...snapshot,schemaVersion:16};
+  return snapshot;
+}
+
+/** Canonical serialization makes equal data compare equal even after SQL or JSON changes row/property order. */
+export function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value && typeof value === 'object') return `{${Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
+  return JSON.stringify(value) ?? 'null';
+}
+
+/** Prefer the browser task scheduler; MessageChannel avoids nested-timer clamping during large background jobs. */
+export function yieldForCloudWork():Promise<void> {
+  const scheduler=(globalThis as typeof globalThis & { scheduler?:{ yield?:()=>Promise<void> } }).scheduler;
+  if(scheduler?.yield) return scheduler.yield();
+  if(typeof MessageChannel!=='undefined') return new Promise<void>((resolve) => {
+    const channel=new MessageChannel();
+    channel.port1.onmessage=() => { channel.port1.close();channel.port2.close();resolve(); };
+    channel.port2.postMessage(null);
+  });
+  return new Promise<void>((resolve) => setTimeout(resolve,0));
+}
+
+export async function snapshotHash(snapshot: CloudSnapshot): Promise<string> {
+  // Audit contains real learning progress too. Ignore only known transport/seed bookkeeping, never the whole table.
+  const catalogIds = new Set<string>();
+  for (const row of snapshot.tables.puzzles ?? []) {
+    if (isCompactCatalogRow(row)) catalogIds.add(String(row.puzzle_id));
+  }
+  const tables:string[]=[];let encoded=0;
+  for(const [name,rows] of Object.entries(snapshot.tables).filter(([name]) => !['fen_eval_cache','explorer_cache'].includes(name)).sort(([a],[b]) => a.localeCompare(b))) {
+    const canonicalRows:string[]=[];
+    for(const row of rows) {
+      if(name==='audit_log' && TECHNICAL_AUDIT_EVENTS.has(String(row.event))) continue;
+      if (name === 'puzzles' && catalogIds.has(String(row.puzzle_id))) continue;
+      if (name === 'puzzle_themes' && typeof row.puzzle_id === 'string' && catalogIds.has(row.puzzle_id) && isCompactCatalogTheme(row.puzzle_id, row.theme)) continue;
+      let progress=row;
+      if(name==='player_profile') { const { device_budgets:_device,updated_at:_updated,...rest }=row;progress=rest; }
+      if (name === 'game_moves' && row.player_reflection === null) {
+        // A missing note must keep the same sync baseline as it had before migration 013.
+        const { player_reflection: _empty, ...move } = row;
+        progress = move;
+      }
+      if (name === 'puzzles' && row.setup_plies === 1) {
+        const { setup_plies: _defaultSetup, ...puzzle } = row;
+        progress = puzzle;
+      }
+      if (name === 'study_evaluations' && row.evaluation_details === null) {
+        const { evaluation_details: _empty, ...evaluation } = row;
+        progress = evaluation;
+      }
+      if (name === 'analysis_nodes' && (row.marks_json === null || row.marks_json === '[]')) {
+        // A newly added empty field must preserve the exact pre-016 progress hash.
+        const { marks_json: _empty, ...node } = row;
+        progress = node;
+      }
+      // Encode once, not on every O(n log n) comparison. Cooperative batches keep background hashing
+      // from monopolising the WebView event loop, while preserving the existing canonical bytes exactly.
+      canonicalRows.push(canonicalJson(progress));
+      if(++encoded%256===0) await yieldForCloudWork();
+    }
+    await sortCanonicalRows(canonicalRows);
+    tables.push(`${JSON.stringify(name)}:[${canonicalRows.join(',')}]`);
+  }
+  return sha256Hex(new TextEncoder().encode(`{"playerId":${JSON.stringify(snapshot.playerId)},"tables":{${tables.join(',')}}}`));
+}
+
+/** Stable merge passes preserve localeCompare ordering without one long native sort on a huge table. */
+async function sortCanonicalRows(rows:string[]):Promise<void> {
+  const run=256;
+  for(let begin=0;begin<rows.length;begin+=run) {
+    const sorted=rows.slice(begin,begin+run).sort((a,b) => a.localeCompare(b));
+    for(let i=0;i<sorted.length;i++) rows[begin+i]=sorted[i]!;
+    if(begin && begin%1024===0) await yieldForCloudWork();
+  }
+  if(rows.length<=run) return;
+  let from=rows,to=new Array<string>(rows.length),comparisons=0;
+  for(let width=run;width<rows.length;width*=2) {
+    for(let begin=0;begin<rows.length;begin+=2*width) {
+      const middle=Math.min(begin+width,rows.length),end=Math.min(begin+2*width,rows.length);let left=begin,right=middle;
+      for(let at=begin;at<end;at++) {
+        to[at]=left<middle && (right>=end || from[left]!.localeCompare(from[right]!)<=0) ? from[left++]! : from[right++]!;
+        if(++comparisons%2048===0) await yieldForCloudWork();
+      }
+    }
+    [from,to]=[to,from];
+  }
+  if(from!==rows) for(let i=0;i<rows.length;i++) rows[i]=from[i]!;
+}
+
+export interface AccountServiceDeps {
+  db: Db;
+  auth: GoogleAuth;
+  secrets: SecretStore;
+  /** Must support opening bytes too; native bootstrap supplies the bundled sql.js WASM locator. */
+  createTempDb(bytes?: Uint8Array): Promise<Db>;
+  time?: TimeSource;
+  ids?: IdSource;
+  /** Integrator closes Lichess streams and clears its separate auth before switching Google accounts. */
+  beforeAccountChange?: () => Promise<void>;
+  /** Attach the build's deterministic catalog before exposing any restored account data. */
+  seedLocalCatalog?: (db: Db) => Promise<void>;
+}
+
+export class AccountService {
+  private readonly time: TimeSource;
+  private readonly ids: IdSource;
+  private readonly backup: BackupService;
+  private queue: Promise<unknown> = Promise.resolve();
+  private listeners = new Set<(account: GooglePlayer | null) => void>();
+  constructor(private readonly deps: AccountServiceDeps) {
+    this.time = deps.time ?? systemTime; this.ids = deps.ids ?? cryptoIds;
+    this.backup = new BackupService({ db: deps.db, secretStore: deps.secrets, time: this.time, ids: this.ids, openBytes: deps.createTempDb });
+  }
+  private serial<T>(work: () => Promise<T>): Promise<T> { const run = this.queue.then(work, work); this.queue = run.catch(() => undefined); return run; }
+  subscribe(listener: (account: GooglePlayer | null) => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
+  private async notify(): Promise<void> { const current = await this.current(); for (const listener of this.listeners) { try { listener(current); } catch { /* one view cannot break account state */ } } }
+  private async owner(): Promise<(GooglePlayer & { signedIn: boolean }) | null> {
+    const row = await this.deps.db.get<CloudRow>('SELECT a.*, s.signed_in FROM cloud_session s JOIN cloud_accounts a ON a.player_id = s.player_id WHERE s.id = 1');
+    return row ? { playerId: String(row.player_id), subject: String(row.google_subject), name: String(row.name), ...(row.email ? { email: String(row.email) } : {}), ...(row.photo_url ? { photoUrl: String(row.photo_url) } : {}), signedIn: Number(row.signed_in) === 1 } : null;
+  }
+  async current(): Promise<GooglePlayer | null> { const owner = await this.owner(); if (!owner?.signedIn) return null; const { signedIn: _, ...account } = owner; return account; }
+  /** Keep native identity stable for the whole HTTP/restore operation; switching/sign-out waits for this lease. */
+  withAccount<T>(work: (session: { account: GooglePlayer; capture(): Promise<CloudSnapshot>; apply(snapshot: CloudSnapshot, expectedLocalHash?: string): Promise<void>; validate(snapshot: CloudSnapshot): Promise<void>; hasProgress(): Promise<boolean> }) => Promise<T>): Promise<T> {
+    return this.serial(async () => {
+      const account = await this.current();
+      if (!account) throw new Error('Sign in to save your games');
+      return work({ account, capture: () => this.captureFor(account.playerId), apply: (snapshot, expectedLocalHash) => this.applyFor(snapshot, account.playerId, false, expectedLocalHash), validate: (snapshot) => this.applyFor(snapshot, account.playerId, true), hasProgress: () => this.hasProgress() });
+    });
+  }
+  async hasProgress(): Promise<boolean> {
+    for (const table of PROGRESS) if (await this.deps.db.get(`SELECT 1 FROM ${ident(table)} LIMIT 1`)) return true;
+    const audit = await this.deps.db.all<{ event: string }>('SELECT DISTINCT event FROM audit_log');
+    if (audit.some((row) => !TECHNICAL_AUDIT_EVENTS.has(row.event))) return true;
+    const profile = await this.deps.db.get<{ calibrated_rating: number | null; calibrated_puzzle_rating: number | null }>('SELECT calibrated_rating,calibrated_puzzle_rating FROM player_profile WHERE id=1');
+    if (profile?.calibrated_rating != null || profile?.calibrated_puzzle_rating != null) return true;
+    // New account-owned training/research tables must not become invisible when an additive migration lands.
+    const known = new Set([...PROGRESS, ...CONTROL, ...SHIPPED, 'player_profile', 'audit_log', 'lichess_link', 'calibration_runs', 'kpi_targets', 'repertoires', 'fen_eval_cache', 'explorer_cache', 'template_events']);
+    for (const table of await listTables(this.deps.db)) if (!known.has(table) && await this.deps.db.get(`SELECT 1 FROM ${ident(table)} LIMIT 1`)) return true;
+    return false;
+  }
+  private async noActiveGame(): Promise<void> { if (await this.deps.db.get("SELECT id FROM games WHERE status = 'ACTIVE'")) throw new ActiveAccountGameError(); }
+  async signIn(options: { adoptLocalData?: boolean } = {}): Promise<GooglePlayer> {
+    return this.serial(async () => {
+      // A signed-out owner must be able to sign back into the same account to resume its saved live game.
+      if ((await this.owner())?.signedIn) await this.noActiveGame();
+      const identity = await this.deps.auth.signIn();
+      try { const account = await this.bind(identity, options); await this.notify(); return account; }
+      catch (error) {
+        // Never leave account A's local state usable with account B's newly selected native credential.
+        await this.deps.auth.signOut().catch(() => undefined);
+        await this.deps.db.run('UPDATE cloud_session SET signed_in = 0 WHERE id = 1');
+        await this.notify(); throw error;
+      }
+    });
+  }
+  async restore(): Promise<GooglePlayer | null> {
+    return this.serial(async () => {
+      const identity = await this.deps.auth.restore();
+      if (!identity) { await this.deps.db.run('UPDATE cloud_session SET signed_in = 0 WHERE id = 1'); await this.notify(); return null; }
+      const owner = await this.owner();
+      if (!owner || owner.subject !== identity.subject) {
+        // Cold-start recovery may finish a known switch, but never silently adopt pre-account data.
+        const account = await this.bind(identity, {}); await this.notify(); return account;
+      }
+      await this.saveIdentity(identity, owner.playerId);
+      await this.deps.db.run('UPDATE cloud_session SET signed_in = 1 WHERE id = 1'); await this.notify(); return this.current();
+    });
+  }
+  async signOut(): Promise<void> {
+    return this.serial(async () => {
+      await this.noActiveGame();
+      const owner = await this.owner();
+      if (owner) await this.stash(await this.captureFor(owner.playerId));
+      await this.deps.beforeAccountChange?.();
+      await this.deps.auth.signOut();
+      await this.deps.db.run('UPDATE cloud_session SET signed_in = 0 WHERE id = 1'); await this.notify();
+    });
+  }
+  private async saveIdentity(identity: GoogleAccount, playerId: string): Promise<void> {
+    await this.deps.db.run(`INSERT INTO cloud_accounts(player_id, google_subject, name, email, photo_url, last_seen_at) VALUES(?,?,?,?,?,?)
+      ON CONFLICT(player_id) DO UPDATE SET name=excluded.name, email=excluded.email, photo_url=excluded.photo_url, last_seen_at=excluded.last_seen_at`,
+    [playerId, identity.subject, identity.name || 'Player', identity.email ?? null, identity.photoUrl ?? null, this.time.nowIso()]);
+  }
+  private async stash(snapshot: CloudSnapshot): Promise<void> {
+    await this.deps.db.run('INSERT INTO cloud_snapshots(player_id,payload) VALUES(?,?) ON CONFLICT(player_id) DO UPDATE SET payload=excluded.payload', [snapshot.playerId, JSON.stringify(snapshot)]);
+  }
+  private async bind(identity: GoogleAccount, options: { adoptLocalData?: boolean }): Promise<GooglePlayer> {
+    const playerId = await stablePlayerId(identity.subject);
+    const owner = await this.owner();
+    const legacyProgress = !owner && await this.hasProgress();
+    if (legacyProgress && options.adoptLocalData === undefined) throw new LegacyAccountChoiceError();
+    if (owner && owner.playerId !== playerId || !owner && !options.adoptLocalData) await this.noActiveGame();
+    let switchingFence: { ownerId: string | null; snapshotPlayerId: string; hash: string } | undefined;
+    if (owner && owner.playerId !== playerId) {
+      // Quiesce the linked account first: intentional auth cleanup is not a competing player result,
+      // and any result saved while cleanup waits must be included in the departing account snapshot.
+      await this.deps.beforeAccountChange?.();
+      const leaving = await this.captureFor(owner.playerId);
+      switchingFence = { ownerId: owner.playerId,snapshotPlayerId: owner.playerId,hash: await snapshotHash(leaving) };
+      await this.stash(leaving);
+    }
+    const separateLegacy = legacyProgress && options.adoptLocalData === false;
+    if (separateLegacy) {
+      const legacy = await this.captureFor('legacy-unassigned');
+      switchingFence = { ownerId: null,snapshotPlayerId: legacy.playerId,hash: await snapshotHash(legacy) };
+      const legacyId = `legacy-${await snapshotHash(legacy)}`;
+      legacy.playerId = legacyId;
+      await this.saveIdentity({ subject: `local:${legacyId}`, name: 'Games kept from before Google sign-in' }, legacyId);
+      await this.stash(legacy);
+    }
+    await this.saveIdentity(identity, playerId);
+    if (owner && owner.playerId !== playerId || separateLegacy) {
+      const cached = await this.deps.db.get<{ payload: string }>('SELECT payload FROM cloud_snapshots WHERE player_id = ?', [playerId]);
+      const state = cached ? JSON.parse(cached.payload) as CloudSnapshot : await this.emptySnapshot(playerId, identity.name);
+      await this.applyFor(state, playerId, false, undefined, switchingFence);
+    } else {
+      await this.deps.db.transaction(async (tx) => {
+        await tx.run('INSERT OR IGNORE INTO player_profile(id,display_name,reported_lichess_rapid) VALUES(1,?,1608)', [identity.name || 'Player']);
+        await tx.run('INSERT INTO cloud_session(id,player_id,signed_in) VALUES(1,?,1) ON CONFLICT(id) DO UPDATE SET player_id=excluded.player_id,signed_in=1', [playerId]);
+      });
+    }
+    return { ...identity, playerId };
+  }
+  async capture(): Promise<CloudSnapshot> { return this.serial(async () => { const account = await this.current(); if (!account) throw new Error('Sign in to save your games'); return this.captureFor(account.playerId); }); }
+  private async captureFor(playerId: string, db = this.deps.db): Promise<CloudSnapshot> {
+    const token = await this.deps.secrets.get(LICHESS_TOKEN_KEY);
+    let tables:Record<string,CloudRow[]>;
+    if(db===this.deps.db) {
+      // Keep the live connection lease short: copy a consistent file, then read/encode the entire
+      // isolated snapshot cooperatively. Foreground results need not wait for all puzzle/history rows.
+      const bytes=await db.exclusive(async (locked) => {
+        if(await locked.get("SELECT id FROM games WHERE status='ACTIVE'")) throw new ActiveAccountGameError();
+        return locked.exportBytes();
+      });
+      const isolated=await this.deps.createTempDb(bytes);
+      try { tables=await this.captureTables(isolated,true); }
+      finally { await isolated.close(); }
+    } else {
+      // The stale-progress fence supplies the destination transaction. Reading it directly is essential:
+      // exporting a separate file here would lose the atomic compare-and-replace guarantee.
+      tables=await db.transaction((tx) => this.captureTables(tx,false));
+    }
+    if(token) {
+      let checked=0;
+      for(const rows of Object.values(tables)) for(const row of rows) {
+        if(JSON.stringify(row).includes(token)) throw new Error('A sign-in secret was found in saved data. Nothing was uploaded.');
+        if(++checked%256===0) await yieldForCloudWork();
+      }
+    }
+    const profile = tables.player_profile?.[0];
+    return { format: 'chess-instinct-state/1', playerId, schemaVersion: SCHEMA_VERSION, savedAt: this.time.nowIso(), games: tables.games ?? [], rating: typeof profile?.calibrated_rating === 'number' ? profile.calibrated_rating : typeof profile?.reported_lichess_rapid === 'number' ? profile.reported_lichess_rapid : null, tables };
+  }
+  private async captureTables(db:Db,cooperative:boolean):Promise<Record<string,CloudRow[]>> {
+    if(await db.get("SELECT id FROM games WHERE status='ACTIVE'")) throw new ActiveAccountGameError();
+    const tables:Record<string,CloudRow[]>={};
+    for(const table of await listTables(db)) if(!CONTROL.has(table)) {
+      if(!cooperative) { tables[table]=await db.all(`SELECT * FROM ${ident(table)}`);continue; }
+      const schema=await db.get<{ sql:string }>("SELECT sql FROM sqlite_master WHERE type='table' AND name=?",[table]);
+      const keys=/\bWITHOUT\s+ROWID\b/i.test(schema?.sql ?? '')
+        ? (await db.all<{ name:string;pk:number }>(`PRAGMA table_info(${ident(table)})`)).filter((column) => column.pk>0).sort((a,b) => a.pk-b.pk).map((column) => column.name) : ['rowid'];
+      const columns=keys.map(ident).join(','),hasRowId=keys.length===1 && keys[0]==='rowid';let last:unknown[]|null=null;
+      const rows:CloudRow[]=[];
+      for(;;) {
+        const page:CloudRow[]=await db.all(`SELECT *${hasRowId ? ',rowid AS __snapshot_rowid':''} FROM ${ident(table)} ${last ? `WHERE (${columns})>(${keys.map(() => '?').join(',')})`:''} ORDER BY ${columns} LIMIT 256`,last ?? []);
+        if(!page.length) break;
+        const tail=page[page.length-1]!;last=keys.map((key) => key==='rowid' ? tail.__snapshot_rowid : tail[key]);
+        if(hasRowId) for(const row of page) delete row.__snapshot_rowid;
+        rows.push(...page);if(page.length<256) break;await yieldForCloudWork();
+      }
+      tables[table]=rows;
+    }
+    return tables;
+  }
+  private async emptySnapshot(playerId: string, name: string): Promise<CloudSnapshot> {
+    const current = await this.captureFor(playerId);
+    for (const table of Object.keys(current.tables)) if (!SHIPPED.has(table)) current.tables[table] = [];
+    current.tables.player_profile = [{ id: 1, display_name: name || 'Player', reported_lichess_rapid: 1608 }];
+    current.games = []; current.rating = 1608;
+    return current;
+  }
+  async apply(snapshot: CloudSnapshot): Promise<void> {
+    return this.serial(async () => { const player = await this.current(); if (!player) throw new Error('Sign in to restore your games'); await this.applyFor(snapshot, player.playerId); await this.notify(); });
+  }
+  /** Manual file restore keeps native identity/control state and records an explicit local restore intent. */
+  async restoreManualBackup(bytes: Uint8Array,options: { adoptLegacyData?: boolean } = {}): Promise<RestoreResult> {
+    return this.serial(async () => {
+      const account=await this.current(),identity=await this.deps.auth.restore();
+      if(!account || !identity || account.subject!==identity.subject || account.playerId!==await stablePlayerId(identity.subject)) throw new BackupError('NATIVE_ACCOUNT_MISMATCH','Sign in with the selected Google account before restoring this backup.');
+      await this.noActiveGame();
+      const result=await this.backup.restoreBackup(bytes,undefined,{
+        manualAccount:{ playerId:account.playerId,adoptLegacyData:options.adoptLegacyData },
+        beforeApply:async () => {
+          const matches=async () => (await this.deps.auth.restore())?.subject===account.subject;
+          if(!await matches()) throw new BackupError('NATIVE_ACCOUNT_MISMATCH','The selected Google account changed before this backup could be restored.');
+          await this.deps.beforeAccountChange?.();
+          if(!await matches()) throw new BackupError('NATIVE_ACCOUNT_MISMATCH','The selected Google account changed before this backup could be restored.');
+        },
+      });
+      // The replacement and account binding are committed. Metadata and listener refresh cannot change that outcome.
+      const refreshFailed = async (step: string) => {
+        await this.deps.db.run("INSERT INTO audit_log(id,event,detail,created_at) VALUES(?,'BACKUP_RESTORE_REFRESH_FAILED',?,?)",
+          [this.ids.newId(), JSON.stringify({ step }), this.time.nowIso()]).catch(() => undefined);
+      };
+      await this.saveIdentity(identity,account.playerId).catch(() => refreshFailed('account-metadata'));
+      await this.notify().catch(() => refreshFailed('account-view'));
+      return result;
+    });
+  }
+  private async applyFor(snapshot: CloudSnapshot, playerId: string, validateOnly = false, expectedLocalHash?: string, switchingFence?: { ownerId: string | null; snapshotPlayerId: string; hash: string }): Promise<void> {
+    await this.noActiveGame();
+    snapshot=compatibleCloudSnapshot(snapshot);
+    if (snapshot?.format !== 'chess-instinct-state/1' || snapshot.playerId !== playerId) throw new Error('The cloud save belongs to a different account');
+    if (snapshot.schemaVersion !== SCHEMA_VERSION || !snapshot.tables || !Number.isFinite(Date.parse(snapshot.savedAt))) throw new Error('The cloud save is from an unsupported version or is damaged');
+    if (canonicalJson(snapshot.games) !== canonicalJson(snapshot.tables.games)) throw new Error('The cloud game list does not match its saved data');
+    const temp = await this.deps.createTempDb();
+    try {
+      await migrate(temp);
+      const tables = (await listTables(temp)).filter((name) => !CONTROL.has(name));
+      if (canonicalJson(Object.keys(snapshot.tables).sort()) !== canonicalJson([...tables].sort())) throw new Error('The cloud save has unexpected or missing tables');
+      // Insert in FK creation order, restoring locked-set membership before locking and adding cycles.
+      await temp.transaction(async (temp) => withRestoreInsertGuards(temp, async () => {
+        const locks: Array<{ id: unknown; lockedAt: unknown }> = [];
+        for (const table of tables) {
+        const columns = new Set((await temp.all<{ name: string }>(`PRAGMA table_info(${ident(table)})`)).map((r) => r.name));
+        const rows = snapshot.tables[table];
+        if (!Array.isArray(rows)) throw new Error('The cloud save contains an invalid table');
+        for (const row of rows) {
+          if (!row || Array.isArray(row) || typeof row !== 'object' || Object.keys(row).some((key) => !columns.has(key))) throw new Error('The cloud save contains an invalid row');
+          const values = { ...row };
+          if (table === 'woodpecker_sets' && values.locked_at != null) { locks.push({ id: values.id, lockedAt: values.locked_at }); values.locked_at = null; }
+          const keys = Object.keys(values);
+          await temp.run(`INSERT INTO ${ident(table)} (${keys.map(ident).join(',')}) VALUES (${keys.map(() => '?').join(',')})`, keys.map((key) => values[key]));
+        }
+        if (table === 'woodpecker_set_puzzles') { for (const lock of locks) await temp.run('UPDATE woodpecker_sets SET locked_at = ? WHERE id = ?', [lock.lockedAt, lock.id]); locks.length = 0; }
+        }
+      }));
+      if ((await temp.all('PRAGMA foreign_key_check')).length) throw new Error('The cloud save has broken links between games and progress');
+      const profile = await temp.get<CloudRow>('SELECT * FROM player_profile WHERE id = 1');
+      const rating = typeof profile?.calibrated_rating === 'number' ? profile.calibrated_rating : typeof profile?.reported_lichess_rapid === 'number' ? profile.reported_lichess_rapid : null;
+      if (rating !== snapshot.rating) throw new Error('The cloud rating does not match its saved data');
+      if (!validateOnly) {
+        const localDevice = await this.deps.db.get<{ device_budgets: string }>('SELECT device_budgets FROM player_profile WHERE id=1');
+        await temp.run('UPDATE player_profile SET device_budgets=? WHERE id=1', [localDevice?.device_budgets ?? '{}']);
+        await this.deps.seedLocalCatalog?.(temp);
+      }
+      const bytes = await temp.exportBytes();
+      const manifest = { schemaVersion: SCHEMA_VERSION, createdAt: snapshot.savedAt, tableCounts: await tableCounts(temp), sha256: await sha256Hex(bytes) };
+      if (validateOnly) {
+        // Reuse the full legal-move, active-game, checksum and FK verifier against a disposable target.
+        const target = await this.deps.createTempDb();
+        try {
+          await migrate(target);
+          await new BackupService({ db: target, secretStore: this.deps.secrets, time: this.time, ids: this.ids, openBytes: this.deps.createTempDb }).restoreBackup(packBackup(manifest, bytes));
+        } finally { await target.close(); }
+        return;
+      }
+      await this.backup.restoreBackup(packBackup(manifest, bytes), undefined, {
+        preserveCloudTables: true, bindPlayerId: playerId,
+        ...(expectedLocalHash || switchingFence ? { assertTargetUnchanged: async (tx: Db) => {
+          const owner = await tx.get<{ player_id: string; signed_in: number }>('SELECT player_id,signed_in FROM cloud_session WHERE id=1');
+          if (switchingFence) {
+            if ((owner?.player_id ?? null) !== switchingFence.ownerId || await snapshotHash(await this.captureFor(switchingFence.snapshotPlayerId,tx)) !== switchingFence.hash) throw new LocalProgressChangedError();
+          } else if (owner?.player_id !== playerId || owner.signed_in !== 1 || await snapshotHash(await this.captureFor(playerId, tx)) !== expectedLocalHash) throw new LocalProgressChangedError();
+        } } : {}),
+      });
+      await this.stash(snapshot);
+    } finally { await temp.close(); }
+  }
+}

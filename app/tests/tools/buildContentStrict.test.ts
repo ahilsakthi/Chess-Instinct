@@ -1,5 +1,5 @@
 // H-4 (strict build fails on PENDING tablebase rows) and H-8 (release gate: GM_SOLITAIRE count > 0).
-import { mkdtempSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createNodeEngine } from '../../src/engine/nodeEngine';
@@ -8,6 +8,7 @@ import { verifyContent } from '../../../tools/verify_content.ts';
 import { buildContent, StrictBuildError } from '../../../tools/build_content.ts';
 import { verifyEndgames } from '../../../tools/verify_endgames.ts';
 import { offlineHttpClient } from '../../../tools/lib/http.ts';
+import { hashItem, type ContentItemDoc } from '../../../tools/lib/content.ts';
 import { HANGING_QUEEN_FEN, MATE_IN_ONE_FEN, MATE_IN_ONE_TB, endgame, exercise, makeContentDir, mockTablebase } from './helpers';
 
 let engine: UciEngine;
@@ -76,4 +77,42 @@ describe('build_content --strict (release gate)', () => {
     expect(err?.violations.join('\n')).toMatch(/item excluded: broken — FAILED_VERIFICATION/);
     expect(err?.violations.join('\n')).toMatch(/depth 8 < required 24/);
   }, 60000);
+});
+
+function packModelRightsFixture(ids: string[], blockedId: string) {
+  const read = <T,>(name: string): T => JSON.parse(readFileSync(new URL(`../../../content/${name}`, import.meta.url), 'utf8')) as T;
+  const source = read<{ items: ContentItemDoc[] }>('middlegame/gm_solitaire.json').items;
+  const docs = ids.map((id) => source.find((doc) => doc.id === id)!);
+  const blocked = docs.find(({ id }) => id === blockedId)!;
+  blocked.needs_source_check = true;
+  delete blocked.source_checked_by;
+  const dir = makeContentDir(docs), reportPath = join(dir, 'verify_report.json');
+  const rubrics = read<Record<string, unknown>>('middlegame/_gm_solitaire_rubrics.json');
+  writeFileSync(join(dir, 'middlegame/_gm_solitaire_rubrics.json'), JSON.stringify(Object.fromEntries(docs.map(({ id }) => [id, rubrics[id]]))));
+  const report = read<Awaited<ReturnType<typeof verifyContent>>>('verify_report.json');
+  report.items = docs.map((doc) => ({ ...report.items.find(({ id }) => id === doc.id)!, hash: hashItem(doc) }));
+  writeFileSync(reportPath, JSON.stringify(report));
+  const result = buildContent({ contentDir: dir, reportPath, out: join(dir, 'packed.json'), write: false });
+  return { result, blocked };
+}
+
+it('cannot disclose a rights-blocked checkpoint through a published model game replay', () => {
+  const first = 'gms-ruy-lopez-closed-m15-e5-wedge';
+  const excluded = 'gms-ruy-lopez-closed-m18-kick-the-rook';
+  const { result, blocked } = packModelRightsFixture([first, excluded], excluded);
+  expect(result.content_items.find(({ id }) => id === excluded)).toMatchObject({ published: 0, body: expect.not.objectContaining({ model_checkpoint: expect.anything() }) });
+  const published = result.content_items.find(({ id }) => id === first);
+  expect(published).toMatchObject({ published: 1, body: { model_checkpoint: { recorded: null, nextExerciseId: null, replay: [] } } });
+  expect(JSON.stringify(published)).not.toContain(blocked.positions[0]!.fen);
+});
+
+it('breaks the public replay before a rights-blocked middle checkpoint and keeps the later checkpoint playable', () => {
+  const first = 'gms-nimzo-rubinstein-m14-trade-the-bishop';
+  const excluded = 'gms-nimzo-rubinstein-m17-retreat-the-knight';
+  const last = 'gms-nimzo-rubinstein-m28-double-on-e5';
+  const { result, blocked } = packModelRightsFixture([first, excluded, last], excluded);
+  const firstPublished = result.content_items.find(({ id }) => id === first);
+  expect(firstPublished).toMatchObject({ published: 1, body: { model_checkpoint: { checkpoint: 1, checkpoints: 1, recorded: null, nextExerciseId: null, replay: [] } } });
+  expect(JSON.stringify(firstPublished)).not.toContain(blocked.positions[0]!.fen);
+  expect(result.content_items.find(({ id }) => id === last)).toMatchObject({ published: 1, body: { model_checkpoint: { checkpoint: 1, checkpoints: 1, moveNumber: 28 } } });
 });

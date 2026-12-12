@@ -4,6 +4,7 @@ import { errorText, useAsync } from '../../ui/hooks';
 import { useServices } from '../../ui/ServicesContext';
 import { useNav } from '../../ui/stores';
 import { Card, ErrorNote, Loading, Screen } from '../../components/common/ui';
+import { planStepParams } from '../../domain/todaySession';
 
 const PHASE_TEXT = { BUILD: 'Building: normal training volume.', SHARPEN: 'Sharpening: more long games and opening prep.', TAPER: 'Tapering: less volume, keep sharp, rest well.', EVENT_WEEK: 'Event week: light review, openings, sleep.' };
 
@@ -16,6 +17,8 @@ export function PlanScreen() {
   const [name, setName] = useState('');
   const [date, setDate] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [stepError,setStepError] = useState<string | null>(null);
+  const [savingStep,setSavingStep] = useState(false);
   const steps = today.data?.steps ?? [];
   const doneCount = steps.filter((x) => x.done).length;
 
@@ -44,6 +47,7 @@ export function PlanScreen() {
       <Card title="Today's session">
         {today.loading && <Loading />}
         <ErrorNote error={today.error} />
+        <ErrorNote error={stepError} />
         {today.data?.restDay && <p>Rest day. Light review only.</p>}
         {/* The same sentence Today shows, from the same source, so the two screens cannot disagree. */}
         {steps.length > 0 && (
@@ -52,11 +56,14 @@ export function PlanScreen() {
         <ol className="steps">
           {today.data?.steps.map((st) => (
             <li key={st.kind} className={st.done ? 'done' : ''}>
-              <button type="button" className="list-item" onClick={() => go(st.target)}>
+              <button type="button" className="list-item" onClick={() => go(st.target, planStepParams(st, 'plan'))}>
                 <span>{st.done ? '✓ ' : ''}<strong>{st.title.replace(/ \(SRS\)/, '')}</strong></span><span className="small muted">{st.minutes} min</span>
               </button>
               {/* "Mark done" is the action. A button that said just "Done" read as a status and contradicted Today. */}
-              {!st.done && <button type="button" className="btn btn-small" onClick={() => void s.plans.completeStep(st.kind).then(today.setData)}>Mark done</button>}
+              {!st.done && <button type="button" className="btn btn-small" disabled={savingStep} onClick={() => {
+                setStepError(null); setSavingStep(true);
+                void s.plans.completeStep(st.kind).then(today.setData,(e: unknown) => setStepError(errorText(e))).finally(() => setSavingStep(false));
+              }}>Mark done</button>}
             </li>
           ))}
         </ol>

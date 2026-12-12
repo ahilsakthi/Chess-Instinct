@@ -105,6 +105,9 @@ describe('real services: full on-device flow', () => {
     const nxe5 = review.moves.find((m) => m.uci === 'f3e5')!;
     expect(['INACCURACY', 'MISTAKE', 'BLUNDER']).toContain(nxe5.tier);
     expect(review.autopsies.some((x) => x.moveId === nxe5.id)).toBe(true);
+    // New BRD: mistakes become practice the following day, after time to reflect on the game.
+    expect(await s.training.journal.due()).toEqual([]);
+    time.advance(24 * 60 * 60 * 1000);
     const due = await s.training.journal.due();
     expect(due.some((j) => j.fen === AFTER_NC6 && j.playerColor === 'WHITE')).toBe(true);
     const card = await s.coach.autopsy(nxe5.id);

@@ -7,6 +7,7 @@ import androidx.work.WorkerParameters
 import org.grandmasterforge.app.AppVisibility
 import org.grandmasterforge.app.BuildConfig
 import org.grandmasterforge.app.secure.SecureStore
+import org.grandmasterforge.app.lichess.LichessAuthPolicy
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -33,6 +34,9 @@ import java.net.URLEncoder
  * The token (optional for public game export) is read from SecureStore and is never logged or staged.
  */
 class LichessSyncWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
+    @Volatile private var activeConnection: HttpURLConnection? = null
+
+    override fun onStopped() { activeConnection?.disconnect(); super.onStopped() }
 
     override fun doWork(): Result {
         val ctx = applicationContext
@@ -48,13 +52,15 @@ class LichessSyncWorker(context: Context, params: WorkerParameters) : Worker(con
         val pending = dir.listFiles { f -> LichessSyncConfig.STAGED_NAME.matches(f.name) }?.size ?: 0
         if (pending >= MAX_PENDING_FILES) return finish(cfg, "SKIPPED_BACKLOG", 0, Result.success())
 
-        val token = cfg.tokenKey?.takeIf { SecureStore.NAME_PATTERN.matches(it) }?.let { SecureStore.get(ctx, it) }
+        val expiry = SecureStore.get(ctx, LichessAuthPolicy.EXPIRY_KEY)
+        if (cfg.tokenKey != null && !LichessAuthPolicy.usable(expiry, System.currentTimeMillis())) return finish(cfg, "TOKEN_EXPIRED", 0, Result.success())
+        val token = if (LichessAuthPolicy.usable(expiry, System.currentTimeMillis())) cfg.tokenKey?.takeIf { it == "lichess_token" }?.let { SecureStore.get(ctx, it) } else null
         val url = URL(
             API_BASE + "/api/games/user/" + URLEncoder.encode(username, "UTF-8") +
-                "?since=" + cfg.sinceMs + "&max=" + MAX_GAMES_PER_RUN +
-                "&clocks=true&evals=true&opening=true&sort=dateAsc",
+                "?" + LichessAuthPolicy.gamesQuery(cfg.sinceMs, (MAX_GAMES_PER_RUN + cfg.boundaryCount).coerceAtMost(1000)),
         )
         val conn = url.openConnection() as HttpURLConnection
+        activeConnection = conn
         conn.connectTimeout = 20_000
         conn.readTimeout = 60_000
         conn.instanceFollowRedirects = false
@@ -63,6 +69,7 @@ class LichessSyncWorker(context: Context, params: WorkerParameters) : Worker(con
         conn.setRequestProperty("User-Agent", "Chess Instinct/" + BuildConfig.VERSION_NAME + " (Android)")
         if (!token.isNullOrEmpty()) conn.setRequestProperty("Authorization", "Bearer $token")
         try {
+            if (isStopped) return Result.retry()
             val code = conn.responseCode
             return when {
                 code == HttpURLConnection.HTTP_OK -> stage(cfg, dir, conn)
@@ -77,6 +84,7 @@ class LichessSyncWorker(context: Context, params: WorkerParameters) : Worker(con
             return finish(cfg, "NETWORK_ERROR", 0, retryOrGiveUp())
         } finally {
             conn.disconnect()
+            activeConnection = null
         }
     }
 
@@ -96,6 +104,8 @@ class LichessSyncWorker(context: Context, params: WorkerParameters) : Worker(con
         var count = 0
         var bytes = 0L
         var maxCreatedAt = cfg.sinceMs - 1
+        var boundaryCount = 0
+        var retryAt = Long.MAX_VALUE
         var yielded = false
         var completed = false
         try {
@@ -112,9 +122,11 @@ class LichessSyncWorker(context: Context, params: WorkerParameters) : Worker(con
                         if (line.isBlank()) continue
                         try {
                             val createdAt = JSONObject(line).optLong("createdAt", 0L)
-                            if (createdAt > maxCreatedAt) maxCreatedAt = createdAt
+                            if (createdAt <= 0) retryAt = cfg.sinceMs
+                            if (createdAt > maxCreatedAt) { maxCreatedAt = createdAt; boundaryCount = 1 }
+                            else if (createdAt == maxCreatedAt) boundaryCount++
                         } catch (_: JSONException) {
-                            continue // never stage a malformed line
+                            retryAt = cfg.sinceMs // preserve input for recoverable JS quarantine; do not skip its cursor
                         }
                         out.write(line)
                         out.write("\n")
@@ -147,8 +159,8 @@ class LichessSyncWorker(context: Context, params: WorkerParameters) : Worker(con
         }
         // Advance only after the file is safely in place; the next run continues after the newest game.
         // Monotonic: never move the cursor backwards (JS may have advanced it while this run was downloading).
-        val next = maxCreatedAt + 1
-        if (next > cfg.sinceMs) cfg.sinceMs = next
+        val next = maxOf(cfg.sinceMs, minOf(maxCreatedAt, retryAt))
+        if (next >= cfg.sinceMs) { cfg.sinceMs = next; cfg.boundaryCount = if (next == maxCreatedAt) boundaryCount else 0 }
         return finish(cfg, "STAGED", count, Result.success())
     }
 

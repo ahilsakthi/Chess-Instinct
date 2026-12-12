@@ -12,9 +12,8 @@
 //      big file is read;
 //   3. read the ndjson.gz, verify its SHA-256 against the manifest, decode EVERY line first (a malformed line or a
 //      count that disagrees with the manifest aborts before anything is written);
-//   4. insert in multi-row INSERT OR IGNORE statements. Each statement is atomic and idempotent, and NO explicit
-//      transaction is used: the Capacitor Db shares one transaction depth, so a long transaction would swallow
-//      unrelated writes (a committed chess move!) made while the import runs in the background;
+//   4. decode again and insert bounded multi-row INSERT OR IGNORE batches. Each statement is atomic/idempotent;
+//      no pack-wide transaction holds up unrelated foreground move writes;
 //   5. fill puzzle_themes / puzzle_openings (two set-based statements), then write the marker row LAST. A crash before
 //      the marker leaves a partial import that the next start simply completes.
 import type { Db } from '../shared/platform';
@@ -81,35 +80,46 @@ export async function sha256Hex(bytes: Uint8Array): Promise<string> {
   return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-async function decodeAll(gz: Uint8Array): Promise<PackPuzzle[]> {
+async function* decompressedChunks(gz: Uint8Array): AsyncGenerator<Uint8Array> {
   if (typeof DecompressionStream === 'undefined') {
-    // Older Android WebViews (Chrome before 80) have no DecompressionStream: unzip with pako instead (loaded only then).
-    const { ungzip } = (await import('pako')) as unknown as { ungzip: (b: Uint8Array) => Uint8Array };
-    const lines = new TextDecoder().decode(ungzip(gz)).split('\n').filter((l) => l.length > 0);
-    const res: PackPuzzle[] = [];
-    for (let i = 0; i < lines.length; i += 1500) {
-      for (const l of lines.slice(i, i + 1500)) res.push(decodePuzzle(l));
-      await new Promise<void>((r) => setTimeout(r, 0)); // keep the screen alive while a slow phone parses the pack
+    const { Inflate } = await import('pako');
+    const inflate = new Inflate({ chunkSize: 64 * 1024 });
+    let chunks: Uint8Array[] = [];
+    inflate.onData = (chunk: Uint8Array) => { chunks.push(chunk); };
+    // A small compressed feed also bounds the fallback's transient decompressed output at gzip's maximum ratio.
+    for (let i = 0; i < gz.length; i += 2048) {
+      inflate.push(gz.subarray(i, i + 2048), i + 2048 >= gz.length);
+      if (inflate.err) throw new Error('puzzle pack: invalid gzip');
+      for (const chunk of chunks) yield chunk;
+      chunks = [];
     }
-    return res;
+    return;
   }
-  // `new Response(blob).body` works on every WebView; Blob.stream() needs Chrome 76+.
   const stream = new Response(new Blob([gz as unknown as ArrayBuffer])).body!.pipeThrough(new DecompressionStream('gzip'));
   const reader = stream.getReader();
+  try {
+    for (;;) { const { value, done } = await reader.read(); if (value) yield value; if (done) return; }
+  } finally { await reader.cancel(); reader.releaseLock(); }
+}
+
+/** Lazy rows: at most a decoder chunk, one line and the caller's insert batch are retained. */
+export async function* iteratePackPuzzles(gz: Uint8Array): AsyncGenerator<PackPuzzle> {
   const dec = new TextDecoder();
-  const out: PackPuzzle[] = [];
   let buf = '';
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (value) buf += dec.decode(value, { stream: true });
-    let i;
-    while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); if (l) out.push(decodePuzzle(l)); }
-    if (done) break;
-    if (out.length % 3000 < 600) await new Promise<void>((r) => setTimeout(r, 0));
+  let count = 0;
+  for await (const chunk of decompressedChunks(gz)) {
+    buf += dec.decode(chunk, { stream: true });
+    let end: number;
+    while ((end = buf.indexOf('\n')) >= 0) {
+      if (end > 1024 * 1024) throw new Error('puzzle pack line is too large');
+      const line = buf.slice(0, end); buf = buf.slice(end + 1);
+      if (line.trim()) { yield decodePuzzle(line); if (++count % 1500 === 0) await new Promise<void>((resolve) => setTimeout(resolve, 0)); }
+    }
+    // Corrupt/bomb input cannot grow an unterminated line without limit.
+    if (buf.length > 1024 * 1024) throw new Error('puzzle pack line is too large');
   }
   buf += dec.decode();
-  if (buf.trim()) out.push(decodePuzzle(buf));
-  return out;
+  if (buf.trim()) yield decodePuzzle(buf);
 }
 
 // ------------------------------------------------------------------------------------------ sources
@@ -166,29 +176,37 @@ export async function importPuzzlePack(db: Db, manifestJson: unknown, gz: Uint8A
   if (await isPackImported(db, manifest)) return { status: 'ALREADY_IMPORTED', puzzles: manifest.counts.puzzles, packId: manifest.pack_id };
   const actual = await sha256Hex(gz);
   if (actual !== file.sha256) throw new Error(`puzzle pack ${file.path}: SHA-256 mismatch (manifest ${file.sha256}, file ${actual})`);
-  const puzzles = await decodeAll(gz);
-  if (puzzles.length !== manifest.counts.puzzles) throw new Error(`puzzle pack has ${puzzles.length} puzzles, manifest says ${manifest.counts.puzzles}`);
+  let total = 0;
+  for await (const _puzzle of iteratePackPuzzles(gz)) total++;
+  if (total !== manifest.counts.puzzles) throw new Error(`puzzle pack has ${total} puzzles, manifest says ${manifest.counts.puzzles}`);
 
   const batchRows = Math.max(1, Math.min(o.batchRows ?? 90, 99));
   const cols = '(puzzle_id, fen, moves_uci, rating, rating_deviation, popularity, nb_plays, themes, opening_tags, game_url)';
   const insertSql = (n: number) => `INSERT OR IGNORE INTO puzzles ${cols} VALUES ${Array.from({ length: n }, () => '(?,?,?,?,?,?,?,?,?,?)').join(',')}`;
   let done = 0;
-  for (let i = 0; i < puzzles.length; i += batchRows) {
-    const batch = puzzles.slice(i, i + batchRows);
+  let batches = 0;
+  let batch: PackPuzzle[] = [];
+  const flush = async () => {
     await db.run(insertSql(batch.length), batch.flatMap(puzzleParams));
     done += batch.length;
-    if (done === puzzles.length || (i / batchRows) % 8 === 0) o.onProgress?.(done, puzzles.length);
+    if (done === total || batches % 8 === 0) o.onProgress?.(done, total);
     // Hand the thread back to the UI every few batches, so taps stay instant while a pack imports on first launch.
-    if ((i / batchRows) % 2 === 1) await new Promise<void>((r) => setTimeout(r, o.yieldMs ?? 0));
+    if (batches++ % 2 === 1) await new Promise<void>((r) => setTimeout(r, o.yieldMs ?? 0));
+    batch = [];
+  };
+  for await (const puzzle of iteratePackPuzzles(gz)) {
+    batch.push(puzzle);
+    if (batch.length === batchRows) await flush();
   }
+  if (batch.length) await flush();
   await db.run('INSERT OR IGNORE INTO puzzle_themes (puzzle_id, theme) SELECT p.puzzle_id, j.value FROM puzzles p, json_each(p.themes) j');
   await db.run('INSERT OR IGNORE INTO puzzle_openings (puzzle_id, opening_tag) SELECT p.puzzle_id, j.value FROM puzzles p, json_each(p.opening_tags) j');
   await db.run('INSERT INTO audit_log (id, event, detail, created_at) VALUES (?, ?, ?, ?)', [
     `puzzle-pack-${manifest.pack_id}-${file.sha256.slice(0, 12)}`, IMPORT_AUDIT_EVENT,
-    JSON.stringify({ pack_id: manifest.pack_id, sha256: file.sha256, puzzles: puzzles.length, rating_min: manifest.rating.min, rating_max: manifest.rating.max, dump_date: manifest.source.dump_date }),
+    JSON.stringify({ pack_id: manifest.pack_id, sha256: file.sha256, puzzles: total, rating_min: manifest.rating.min, rating_max: manifest.rating.max, dump_date: manifest.source.dump_date }),
     (o.nowIso ?? (() => new Date().toISOString()))(),
   ]);
-  return { status: 'IMPORTED', puzzles: puzzles.length, packId: manifest.pack_id };
+  return { status: 'IMPORTED', puzzles: total, packId: manifest.pack_id };
 }
 
 /**

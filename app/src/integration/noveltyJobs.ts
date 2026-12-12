@@ -5,12 +5,13 @@
 //   - the fair-play lock is re-checked before every page (a live game that starts meanwhile aborts the job);
 //   - online-only, needs the Lichess token (the Explorer requires it).
 import type { Db, TimeSource } from '../shared/platform';
+import { APP_NAME } from '../shared/branding';
 import type { AnalysisProvider, ExplorerPort } from '../shared/ports';
 import type { DeviceBudgets } from '../shared/types';
 import * as cal from '../domain/calibration';
 import * as lab from '../domain/openingsLab';
 import type { NoveltyLine } from '../ui/services';
-import type { BackgroundJobs } from './backgroundJobs';
+import type { BackgroundJobs, BackgroundJobScope } from './backgroundJobs';
 import { JobCancelledError } from './backgroundJobs';
 
 export type NoveltyJobState = 'IDLE' | 'RUNNING' | 'DONE' | 'CANCELLED' | 'FAILED';
@@ -75,13 +76,13 @@ export class NoveltyJobs {
     this.cancelFlag = false;
     this.st = { ...IDLE, state: 'RUNNING', root: ecoRoot };
     const explorer = d.explorer;
-    const run = async (): Promise<NoveltyJobStatus> => {
+    const run = async (job?: BackgroundJobScope): Promise<NoveltyJobStatus> => {
       const scan = new lab.NoveltyScan(ecoRoot, {
         explorer, analysis: d.analysis ?? null, playerRating, playerColor, limits: d.budgets()?.perMode.ANALYSIS ?? { depth: 14 }, ...d.scanOptions,
-        guard: () => { d.jobs?.guard(); if (this.cancelFlag) throw new JobCancelledError('CANCELLED'); },
+        guard: () => { job?.guard(); if (this.cancelFlag) throw new JobCancelledError('CANCELLED'); },
         onProgress: (p) => {
           this.st.lookups = p.lookups; this.st.found = p.found;
-          d.jobs?.update({ progress: p.lookups, total: d.scanOptions?.maxLookups ?? 400, text: `Novelty Lab: ${p.found} lines found` });
+          job?.update({ progress: p.lookups, total: d.scanOptions?.maxLookups ?? 400, text: `Novelty Lab: ${p.found} lines found` });
         },
       });
       try {
@@ -106,7 +107,7 @@ export class NoveltyJobs {
         return (this.st = { ...this.st, state: 'FAILED', lines, found: lines.length, message: e instanceof Error ? e.message : String(e) });
       }
     };
-    this.running = d.jobs ? d.jobs.run({ title: 'Chess Instinct', text: 'Novelty Lab scan' }, run).catch((e: unknown) => {
+    this.running = d.jobs ? d.jobs.run({ title: APP_NAME, text: 'Novelty Lab scan' }, run).catch((e: unknown) => {
       return (this.st = { ...this.st, state: 'FAILED', message: e instanceof Error ? e.message : String(e) });
     }) : run();
     return this.status();

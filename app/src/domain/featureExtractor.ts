@@ -109,14 +109,19 @@ export function uciLineToSan(fen: string, ucis: readonly string[], maxPlies = In
 
 /**
  * Phase heuristic used when the caller does not supply one:
- * ENDGAME if total non-pawn material of both sides (N/B 3, R 5, Q 9) <= 26;
+ * ENDGAME if total non-pawn material (N/B 3, R 5, Q 9) <= 26, and queen positions have
+ * at most 8 phase units (minor 1, rook 2, queen 4). This retains queen-only endings but
+ * avoids treating queen-and-rook attacks as endings merely because material was traded.
  * OPENING if fullmove <= 12 and not endgame; otherwise MIDDLEGAME.
  */
 export function detectPhase(fen: string): Phase {
   const pos = positionFromFen(fen);
   let mat = 0;
-  for (const [, p] of pos.board) if (p.role !== 'pawn' && p.role !== 'king') mat += VALUE[p.role];
-  if (mat <= 26) return 'ENDGAME';
+  let phaseUnits = 0;
+  for (const [, p] of pos.board) if (p.role !== 'pawn' && p.role !== 'king') {
+    mat += VALUE[p.role]; phaseUnits += p.role === 'queen' ? 4 : p.role === 'rook' ? 2 : 1;
+  }
+  if (mat <= 26 && (pos.board.queen.isEmpty() || phaseUnits <= 8)) return 'ENDGAME';
   if (pos.fullmoves <= 12) return 'OPENING';
   return 'MIDDLEGAME';
 }
@@ -133,12 +138,6 @@ export function attackersOf(board: Board, s: Square, color: Color, occupied: Squ
       .union(kingAttacks(s).intersect(board.king))
       .union(pawnAttacks(opposite(color), s).intersect(board.pawn)),
   );
-}
-
-function minValue(board: Board, set: SquareSet): number {
-  let v = Infinity;
-  for (const s of set) { const r = board.getRole(s); if (r) v = Math.min(v, VALUE[r]); }
-  return v;
 }
 
 function pieceAttacks(board: Board, s: Square): SquareSet {
@@ -214,8 +213,9 @@ function refutationCapturesOn(ctx: Ctx, squares: Square[], n = 3): boolean {
 // ------------------------------------------------------------------ tactical detectors
 /**
  * HANGING_PIECE — in fenAfter, a mover piece X (value >= 3, not the king) is attacked by the opponent and
- *   expected loss >= 2, where loss = value(X) if X is undefended, else value(X) - min attacker value
- *   (0 if the cheapest attacker is not cheaper than X). If X stands on the played move's destination,
+ *   expected loss >= 2, after legal captures and recaptures on its square. Pinned attackers and defenders
+ *   cannot participate; every attacker is considered, rather than treating any defender as sufficient.
+ *   If X stands on the played move's destination,
  *   the value just captured is subtracted (so even trades are not flagged).
  *   Evidence: when a refutation is given, one of the opponent's first 3 refutation moves must capture on X.
  */
@@ -226,15 +226,35 @@ export function detectHangingPiece(ctx: Ctx): Finding | null {
     if (role === 'king' || VALUE[role] < 3) continue;
     const atk = attackersOf(b, s, ctx.opp);
     if (atk.isEmpty()) continue;
-    const def = attackersOf(b, s, ctx.mover);
-    const cheapest = minValue(b, atk);
-    let loss = def.isEmpty() ? VALUE[role] : (cheapest < VALUE[role] ? VALUE[role] - cheapest : 0);
+    let loss = legalExchangeGain(ctx.after, s);
     if (s === ctx.played.to) loss -= ctx.capturedValue;
     if (loss < 2) continue;
     if (ctx.refMoves.length > 0 && !refutationCapturesOn(ctx, [s])) continue;
     return { code: 'HANGING_PIECE', squares: [sq(s)], note: `${role} on ${sq(s)} can be won` };
   }
   return null;
+}
+
+/** Material won by the side to move in a sequence of legal captures on one square.
+ * Stopping is always permitted: this is conservative evidence of a material threat, not a forced-line solver.
+ * Each capture removes a piece, so the search terminates; memoization shares move-order transpositions.
+ */
+function legalExchangeGain(pos: Position, target: Square, memo = new Map<string, number>()): number {
+  const victim = pos.board.get(target);
+  if (!victim || victim.role === 'king' || victim.color === pos.turn) return 0;
+  const key = makeFen(pos.toSetup()).split(' ').slice(0, 4).join(' ');
+  const cached = memo.get(key); if (cached !== undefined) return cached;
+  let best = 0;
+  for (const from of attackersOf(pos.board, target, pos.turn)) {
+    if (!pos.dests(from).has(target)) continue;
+    const promotes = pos.board.getRole(from) === 'pawn' && (squareRank(target) === 0 || squareRank(target) === 7);
+    for (const promotion of promotes ? ['queen', 'rook', 'bishop', 'knight'] as const : [undefined]) {
+      const next = pos.clone(); next.play({ from, to: target, ...(promotion ? { promotion } : {}) });
+      const promotionGain = promotion ? VALUE[promotion] - VALUE.pawn : 0;
+      best = Math.max(best, VALUE[victim.role] + promotionGain - legalExchangeGain(next, target, memo));
+    }
+  }
+  memo.set(key, best); return best;
 }
 
 /**
@@ -405,13 +425,14 @@ export function detectOverloaded(ctx: Ctx): Finding | null {
   return null;
 }
 
-/** All legal moves of the side to move as chessops moves (pawn promotions to queen only). */
+/** All legal moves, including every promotion: a rook or knight can be the only useful choice. */
 function legalMoves(pos: Position): NormalMove[] {
   const out: NormalMove[] = [];
   for (const [from, dests] of pos.allDests()) {
     for (const to of dests) {
       const promo = pos.board.getRole(from) === 'pawn' && (squareRank(to) === 0 || squareRank(to) === 7);
-      out.push(promo ? { from, to, promotion: 'queen' } : { from, to });
+      if (promo) for (const promotion of ['queen', 'rook', 'bishop', 'knight'] as const) out.push({ from, to, promotion });
+      else out.push({ from, to });
     }
   }
   return out;

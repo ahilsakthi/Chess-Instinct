@@ -5,8 +5,8 @@ import type {
   AutopsyOutput, ClaimableDraw, AutomaticEnd,
 } from '../shared/ports';
 import type {
-  BoardArrow, ClockState, Color, DeviceBudgets, EngineImpl, EngineProfile, GameMode, GameSource, MistakeTier, Phase, PvLine,
-  TimeControl, TimeFlag,
+  BoardArrow, ClockPressurePosition, ClockState, Color, DeviceBudgets, EngineImpl, EngineProfile, GameMode, GameSource, MistakeTier, Phase, PvLine,
+  TimeControl, TimeFlag, GooglePlayer, GoogleCloudStatus, WoodpeckerCycleSummary,
 } from '../shared/types';
 
 // ---------------------------------------------------------------- games
@@ -15,12 +15,17 @@ export type GameResult = '1-0' | '0-1' | '1/2-1/2' | '*';
 export type InterruptionReason = 'BACKGROUNDED' | 'APP_KILLED' | 'CRASH' | 'SCREEN_OFF';
 
 export interface CreateGameOptions {
+  /** Explicit opt-in to casual local bot help; absent for every tournament/human game. */
+  casualBotId?: string;
+  localPlayerGame?: boolean;
   mode: GameMode;
   engineProfile: EngineProfile;
   engineStrengthCap?: number;
   playerColor: Color;
   timeControl: TimeControl;
   startingFen?: string;
+  /** Identifies the authored lesson when launched from the endgame curriculum. */
+  endgameLessonId?: string;
   touchMoveStrict?: boolean;
   /** LINE_TEST only: the repertoire line (leaf node id) the engine follows while the game stays in book (FR-OPEN-06). */
   lineTestId?: string;
@@ -30,6 +35,9 @@ export interface MoveView { ply: number; san: string; uci: string; side: Color; 
 
 /** Everything the live board needs. Never contains eval / lines / hints (Invariant 2, FR-RULE-04). */
 export interface LiveGameView {
+  localPlayerGame?: boolean;
+  canAbortBeforeFirstMove?: boolean;
+  casual?: { takeBacksRemaining: number; freeHintAvailable: boolean };
   id: string;
   mode: GameMode;
   engineProfile: EngineProfile;
@@ -68,10 +76,11 @@ export interface CommitMoveInput { gameId: string; uci: string; clientMoveId: st
 export interface CommitMoveResult { game: LiveGameView; coaching?: CoachingPause; }
 
 export interface GameSummary {
+  localPlayerGame?: boolean;
   /** null for imported games (Lichess / OTB), which have no in-app mode; see `source`. */
   id: string; mode: GameMode | null; source?: GameSource; engineProfile: EngineProfile; playerColor: Color; opponentName: string;
   result: GameResult; status: GameStatus; startedAt: string; completedAt?: string;
-  openingName?: string; analysisStatus: 'PENDING' | 'RUNNING' | 'DONE' | 'FAILED';
+  openingName?: string; analysisStatus: 'PENDING' | 'RUNNING' | 'DONE' | 'FAILED' | 'CANCELLED';
 }
 
 export interface ReviewMove extends MoveView {
@@ -79,9 +88,17 @@ export interface ReviewMove extends MoveView {
   fenBefore: string;
   fenAfter: string;
   tier?: MistakeTier;
+  winProbDrop?: number;
+  bestMoveSan?: string;
+  reason?: string;
+  reflection?: string;
+  /** Stored centipawns from this move's mover; flip BLACK moves for a White-perspective graph. */
+  evalBeforeCp?: number | null;
+  evalAfterCp?: number | null;
   timeFlag?: TimeFlag;
   phase?: Phase;
   clockRemainingMs?: number;
+  timeSpentMs?: number;
   isRootCause?: boolean;
   /** Engine lines for the position before this move (review only — game is COMPLETED). */
   engineLines?: PvLine[];
@@ -93,6 +110,9 @@ export interface RootCauseLink { moveId: string; ply: number; san: string; note:
 
 export interface ReviewView {
   game: GameSummary;
+  terminationReason?: string;
+  analysisProgress?: { done: number; total: number };
+  mistakesReady?: boolean;
   startingFen: string;
   moves: ReviewMove[];
   autopsies: AutopsyCardData[];
@@ -101,10 +121,18 @@ export interface ReviewView {
 }
 
 export interface GameService {
+  retryAnalysis?(gameId: string): Promise<void>;
+  cancelAnalysis?(gameId: string): Promise<void>;
+  commitLocalMove?(input: CommitMoveInput): Promise<CommitMoveResult>;
+  finishLocalGame?(gameId: string, outcome: { kind: 'DRAW' } | { kind: 'RESIGN'; side: Color }): Promise<LiveGameView>;
+  abortBeforeFirstMove?(gameId: string): Promise<LiveGameView>;
+  takeBack?(gameId: string): Promise<LiveGameView>;
+  hint?(gameId: string): Promise<{ san: string; from: string; to: string; free: boolean }>;
   createGame(opts: CreateGameOptions): Promise<LiveGameView>;
   getActiveGame(): Promise<LiveGameView | null>;
   commitMove(input: CommitMoveInput): Promise<CommitMoveResult>;
   claimDraw(gameId: string, rule: ClaimableDraw): Promise<LiveGameView>;
+  offerDraw?(gameId: string): Promise<{ accepted: boolean; game: LiveGameView }>;
   resign(gameId: string): Promise<LiveGameView>;
   /** D-17: freeze clocks + log interruption. */
   pause(gameId: string, reason: InterruptionReason): Promise<LiveGameView>;
@@ -112,6 +140,7 @@ export interface GameService {
   resume(gameId: string): Promise<LiveGameView>;
   /** Rejects unless the game is COMPLETED (FR-RULE-05). */
   getReview(gameId: string): Promise<ReviewView>;
+  saveReflection?(gameId: string, moveId: string, text: string): Promise<string | null>;
   listGames(limit?: number): Promise<GameSummary[]>;
   /**
    * Engine lines for a position of a REVIEWED game only (M-2 / Invariant 5: there is no free-FEN analysis box).
@@ -130,6 +159,10 @@ export interface GameService {
 
 /** Makes a review position "derived from the reviewed game" (M-2). `fromPly` 0 = the start position. */
 export interface ReviewAnalysisContext { gameId: string; fromPly: number; variation?: string[] }
+
+export type PositionThreatRequest =
+  | { kind: 'REVIEW'; fen: string; context: ReviewAnalysisContext }
+  | { kind: 'STUDY'; studyId: string; nodeId: string };
 
 // ---------------------------------------------------------------- coach
 export interface SandboxLine { startFen: string; sanLine: string[]; uciLine: string[]; }
@@ -159,11 +192,14 @@ export interface ArsenalSummary {
 export interface SrsCard {
   nodeId: string; arsenalId: string; fen: string; playerColor: Color; moveNumber: number;
   briefing?: string; isShock?: boolean; firstTime?: boolean;
+  /** First-exposure demonstration only; subsequent recall answers are scored normally. */
+  expectedUci?: string;
+  expectedSan?: string;
   /** Trap / anti-theory warnings for this position (FR-OPEN-07); shown before the answer is given. */
   traps?: string[];
 }
 export interface SrsSession { cards: SrsCard[]; shockPct: number; }
-export interface SrsReviewResult { correct: boolean; expectedSan: string; explanation?: string; requeued: boolean; offerBridgeFen?: string; }
+export interface SrsReviewResult { correct: boolean; expectedSan: string; explanation?: string; requeued: boolean; offerBridgeFen?: string; shockDrillId?: string }
 
 export interface OpeningDebrief {
   gameId: string; exitPly: number | null; deviatedBy: 'PLAYER' | 'OPPONENT' | 'NONE';
@@ -182,6 +218,15 @@ export interface NoveltyJobStatus {
 export interface TrapAlert { nodeId: string; arsenalId: string; arsenalName: string; moveNumber: number; san: string; fen: string; playerColor: Color; alerts: string[]; source: 'REPERTOIRE_NOTE' | 'BRIEFING'; }
 export interface ModelGameLink { exerciseId: string; title: string; gameTitle: string | null; moveNumber: number | null; ecoCode: string | null; }
 export interface Dossier { id: string; opponentName: string; summary: string[]; drillCount: number; minutes: number; }
+export interface ScoutingDrill {
+  kind: 'WEAK_LINE' | 'EXPECTED_LINE' | 'CLOCK_PLAN';
+  playerColor: Color | null;
+  fen: string | null;
+  sanLine: string[];
+  uciLine: string[];
+  minutes: number;
+  note: string;
+}
 
 export type MiddlegameKind = 'PILLAR' | 'BLIND' | 'SOLITAIRE' | 'ONLY_MOVE' | 'STRUCTURE' | 'CHAOS' | 'ASSESSMENT';
 export interface MiddlegameExercise {
@@ -196,12 +241,14 @@ export interface MiddlegameExercise {
   requiredMoves?: number;
   onlyMove?: boolean;
   prophylaxisPrompt?: string | null;
+  model?: import('../domain/modelReplay').ModelCheckpoint;
 }
 export interface ExerciseResult {
   correct: boolean; expectedSan: string; explanation: string;
   solutionSan?: string[]; alignment?: number; acceptedBy?: 'SOLUTION' | 'ENGINE_NEAR_EQUAL' | null;
+  modelAssessment?: import('../domain/modelReplay').ModelAssessment;
 }
-export interface MiddlegameAnswer { uciLine: string[]; plan?: string; blind?: boolean; fading?: boolean; timeMs?: number; assessment?: boolean; }
+export interface MiddlegameAnswer { uciLine: string[]; plan?: string; planChoiceId?: string; receiptId?: string; blind?: boolean; fading?: boolean; timeMs?: number; assessment?: boolean; }
 export interface WeeklyMiddlegameAssessment {
   attempts: number; passRate: number | null; weakestPillar: string | null; needsWork: boolean; blindAccuracy: number | null;
   byPillar: { pillar: string; attempts: number; passRate: number }[];
@@ -209,7 +256,10 @@ export interface WeeklyMiddlegameAssessment {
 export interface StructurePlaybook { id: string; title: string; structure: string; summary: string; plansWhite: string[]; plansBlack: string[]; ecoCodes: string[]; }
 
 /** `moves` = how many of your moves the solution needs (opponent replies are played automatically). */
-export interface Puzzle { id: string; fen: string; rating: number; themes: string[]; playerColor: Color; blind?: boolean; moves?: number; }
+export interface Puzzle { id: string; fen: string; rating: number; themes: string[]; playerColor: Color; blind?: boolean; moves?: number; attemptId?: string; }
+export type TacticsPuzzleMode = 'LADDER' | 'WARMUP' | 'FAILED' | 'ROUND';
+/** The specific serve event for a pack puzzle and its originating exercise. */
+export interface TacticsPuzzleAttempt { attemptId: string; mode: TacticsPuzzleMode; }
 export interface PuzzleResult { correct: boolean; solutionSan: string[]; newRating?: number; }
 /** Auto-played opponent reply in a multi-move drill; done = grade the line now. */
 export interface DrillReply { replyUci: string | null; done: boolean; }
@@ -217,6 +267,7 @@ export interface DrillReply { replyUci: string | null; done: boolean; }
 export interface WoodpeckerState {
   setId: string | null; size: number; cycle: number; cycleDays: number; solved: number;
   cooldownUntil: string | null; locked: boolean; overrideAllowed: boolean;
+    deadline?: string; daysLeft?: number; expectedByToday?: number; targetToday?: number; behindBy?: number;
   /** DRAFT = set made, round 1 not started; ACTIVE = a round is being solved; COOLDOWN = round finished, next one waits. */
   status?: 'DRAFT' | 'ACTIVE' | 'COOLDOWN';
   /** Puzzles already attempted (right or wrong) in the current round. */
@@ -225,7 +276,7 @@ export interface WoodpeckerState {
 
 export interface JournalItem {
   id: string; fen: string; playerColor: Color; theme: string; phase: Phase; tier: MistakeTier;
-  streak: number; dueAt: string; sourceGameId?: string;
+  streak: number; dueAt: string; sourceGameId?: string; reflection?: string; moves?: number; playedSan?: string;
 }
 
 export interface EndgamePosition {
@@ -233,6 +284,7 @@ export interface EndgamePosition {
   /** TABLEBASE only with a real Syzygy result; everything else is engine/literature-verified (FR-END-01). */
   verification: 'TABLEBASE' | 'ENGINE' | 'LITERATURE'; pieces: number;
   explanation?: string; level?: string; theme?: string;
+  mastery?: import('../domain/endgames').EndgameMastery;
   /** Decomposition drills (FR-END-03). */
   step?: { sourceId: string; index: number; total: number; label: string; stripped: string[] };
 }
@@ -285,11 +337,18 @@ export interface TrainingServices {
   repertoire: {
     list(): Promise<ArsenalSummary[]>;
     importPgn(arsenalId: string, pgn: string): Promise<ArsenalSummary>;
+    lines?(arsenalId: string): Promise<Array<{ lineId: string; sanLine: string[]; retentionPct: number | null; reviews: number }>>;
+    tree?(arsenalId: string): Promise<import('../domain/openingsLab').RepertoireTreeNode[]>;
+    addMove?(arsenalId: string, input: { parentId: string | null; uci: string }): Promise<import('../domain/openingsLab').RepertoireTreeNode>;
+    saveNote?(arsenalId: string, nodeId: string, note: string): Promise<void>;
+    pruneLeaf?(arsenalId: string, nodeId: string): Promise<void>;
+    saveTrap?(arsenalId: string, nodeId: string, alerts: string[]): Promise<void>;
   };
   srs: {
     /** `repertoireId` drills one opening set; omit it for the mixed session across every set. */
-    buildSession(o?: { repertoireId?: string }): Promise<SrsSession>;
+    buildSession(o?: { repertoireId?: string; lineIds?: string[] }): Promise<SrsSession>;
     review(nodeId: string, playedUci: string): Promise<SrsReviewResult>;
+    saveShockToRepertoire?(shockDrillId: string): Promise<void>;
   };
   openings: {
     debriefs(): Promise<OpeningDebrief[]>;
@@ -305,9 +364,18 @@ export interface TrainingServices {
     /** Model games linked to a repertoire line (FR-OPEN-03). */
     modelGames(nodeId: string): Promise<ModelGameLink[]>;
   };
-  scouting: { buildDossier(input: { opponentName: string; lichessUsername?: string; pgnText?: string }): Promise<Dossier>; };
+  scouting: {
+    buildDossier(input: { opponentName: string; lichessUsername?: string; pgnText?: string }): Promise<Dossier>;
+    startDrills?(dossierId: string): Promise<ScoutingDrill[]>;
+  };
   middlegame: {
-    list(kind: MiddlegameKind, pillar?: string, filter?: { structure?: string; minDifficulty?: number; maxDifficulty?: number }): Promise<MiddlegameExercise[]>;
+    list(kind: MiddlegameKind, pillar?: string, filter?: { structure?: string; minDifficulty?: number; maxDifficulty?: number; exerciseId?: string }): Promise<MiddlegameExercise[]>;
+    clockPressure?: {
+      positions(gameId: string): Promise<ClockPressurePosition[]>;
+      check(gameId: string, moveId: string, uci: string): Promise<ExerciseResult>;
+      published(): Promise<MiddlegameExercise[]>;
+      checkPublished(exerciseId: string, uci: string): Promise<ExerciseResult>;
+    };
     /** Opponent reply for multi-move (blind) trees; never reveals whether the line is right. */
     reply(exerciseId: string, uciLine: string[]): Promise<DrillReply>;
     submit(exerciseId: string, answer: MiddlegameAnswer): Promise<ExerciseResult>;
@@ -316,23 +384,32 @@ export interface TrainingServices {
     playbooks(): Promise<StructurePlaybook[]>;
   };
   tactics: {
+    downloadablePacks?: import('../data/optionalPuzzlePacks').OptionalPuzzlePacks;
+    failedReview?: {
+      next(): Promise<(Puzzle & { attemptId: string; source: 'PACK' | 'PRACTICE' | 'CUSTOM' | 'JOURNAL' }) | null>;
+      reply(attemptId: string, line: string[]): Promise<DrillReply>;
+      submit(attemptId: string, line: string[]): Promise<PuzzleResult>;
+    };
     /** ROUND = the next unsolved puzzle of the current Repeat-rounds cycle (null when the round is finished). */
-    nextPuzzle(mode: 'LADDER' | 'WARMUP' | 'FAILED' | 'ROUND'): Promise<Puzzle | null>;
+    nextPuzzle(mode: TacticsPuzzleMode): Promise<Puzzle | null>;
     /** Next opponent reply of the solution. silent (blind / calibration) = no early stop on a wrong move. */
-    reply(puzzleId: string, uciLine: string[], opts?: { silent?: boolean }): Promise<DrillReply>;
+    reply(puzzleId: string, uciLine: string[], opts?: { silent?: boolean; attempt?: TacticsPuzzleAttempt }): Promise<DrillReply>;
     /** uciLine = the whole line from the puzzle position (your moves + replies). */
-    submit(puzzleId: string, uciLine: string[], timeMs: number): Promise<PuzzleResult>;
+    submit(puzzleId: string, uciLine: string[], timeMs: number, attempt?: TacticsPuzzleAttempt): Promise<PuzzleResult>;
     rating(): Promise<number>;
     failedPuzzles(): Promise<Puzzle[]>;
   };
   woodpecker: {
     state(): Promise<WoodpeckerState>;
+    history?(): Promise<WoodpeckerCycleSummary[]>;
+    availableCount?(): Promise<number>;
     createSet(size: number): Promise<WoodpeckerState>;
     startCycle(override?: boolean): Promise<WoodpeckerState>;
   };
   journal: {
     due(): Promise<JournalItem[]>;
-    submit(itemId: string, uci: string): Promise<{ correct: boolean; streak: number; graduated: boolean; bestSan: string }>;
+    reply?(itemId: string, line: string[]): Promise<DrillReply>;
+    submit(itemId: string, line: string | string[]): Promise<{ correct: boolean; streak: number; graduated: boolean; bestSan: string; solutionSan?: string[] }>;
   };
   endgames: {
     curriculum(): Promise<EndgamePosition[]>;
@@ -388,6 +465,7 @@ export interface LichessService {
    */
   clearLiveGameLock(opts?: { confirmedGameOver?: boolean }): Promise<{ cleared: boolean; message: string }>;
   signIn(): Promise<LichessStatus>;
+  resumeSignIn?(callbackUrl: string): Promise<LichessStatus | null>;
   /** Also erases the Keystore token. */
   signOut(): Promise<LichessStatus>;
   syncGames(): Promise<{ imported: number }>;
@@ -396,13 +474,14 @@ export interface LichessService {
    * accepted (a result of "*" is refused: it may be a live game, Invariant 5). Imported games are analysed afterwards.
    */
   importPgn(text: string, opts?: { playerName?: string; playerColor?: Color }): Promise<PgnImportSummary>;
+  importGameUrl?(url: string, opts?: { playerName?: string; playerColor?: Color }): Promise<PgnImportSummary>;
   bot: BotSparringService;
   studies: StudySyncService;
 }
 
 // ---------------------------------------------------------------- plans
 export type SessionStepKind = 'WARMUP' | 'FOCUS' | 'SPARRING' | 'REVIEW';
-export interface SessionStep { kind: SessionStepKind; title: string; minutes: number; done: boolean; target: RouteName; }
+export interface SessionStep { kind: SessionStepKind; title: string; minutes: number; done: boolean; target: RouteName; targetCount?: number; targetTab?: string; }
 export interface TodayPlan { date: string; steps: SessionStep[]; focus: string; restDay: boolean; }
 export interface WeekPlan { days: { date: string; label: string; focus: string; minutes: number; done: boolean }[]; weights: Record<string, number>; }
 export interface Tournament { name: string; date: string; daysLeft: number; phase: 'BUILD' | 'SHARPEN' | 'TAPER' | 'EVENT_WEEK'; }
@@ -425,7 +504,7 @@ export interface WarRoomData {
   openingRadar: { eco: string; name: string; evalAt15: number }[];
   clockVsComplexity: { complexity: number; seconds: number; flag: TimeFlag }[];
   stamina: { moveBucket: string; accuracy: number }[];
-  trends: { retention: TrendPoint[]; puzzleRating: TrendPoint[]; sparringAccuracy: TrendPoint[]; lichessRating: TrendPoint[] };
+  trends: { retention: TrendPoint[]; puzzleRating: TrendPoint[]; sparringAccuracy: TrendPoint[]; lichessRating: TrendPoint[]; calibratedRating: TrendPoint[] };
   kpis: KpiStatus[];
   /** 0-100, or null while nothing but the takeback count has been measured (no honest number yet). */
   readiness: number | null;
@@ -439,6 +518,7 @@ export type MonthlyOutcome =
 export interface MaintenanceReport { monthly: MonthlyOutcome; day30: Day30Pending | null }
 
 export interface AnalyticsService {
+  playerStats?(): Promise<import('../services/playerStats').PlayerStatsSnapshot>;
   warRoom(days: number): Promise<WarRoomData>;
   /** Day-30 KPI proposals waiting for the player (null = none / already decided). Never applied automatically. */
   day30Proposals(): Promise<Day30Pending | null>;
@@ -454,7 +534,9 @@ export interface AnalyticsService {
 export interface BackupService {
   /** Whole SQLite + repertoire PGNs, never the token (FR-DATA-01). */
   export(): Promise<{ fileName: string; bytes: Uint8Array }>;
-  restore(file: Uint8Array): Promise<{ ok: boolean; message: string }>;
+  restore(file: Uint8Array, options?: { adoptLegacyData?: boolean }): Promise<{ ok: boolean; message: string }>;
+  /** Only a confirmed file save counts; generating backup bytes does not. */
+  lastSuccessfulExport?(): Promise<{ savedAt: string } | null>;
   /**
    * FR-DATA-03: wipes DB, signs out of Lichess and erases Keystore token. While a game is in progress it rejects
    * (ACTIVE_GAME_IN_PROGRESS) unless `resignActiveGame` is true: then the game is resigned first (recorded as a loss, M-6).
@@ -468,6 +550,11 @@ export interface EngineStatus {
   lc0Enabled: boolean; lc0Mode: 'OFF' | 'AUTO'; benchmarkNps?: number; measuredAt?: string;
 }
 export interface AppSettings {
+  soundEnabled?: boolean;
+  hapticsEnabled?: boolean;
+  dailyMinutes?: number;
+  blindSubmissionThreshold?: number;
+  woodpeckerCooldownHours?: number;
   theme: 'system' | 'light' | 'dark';
   touchMoveDefault: boolean;
   fadingBoardDefault: boolean;
@@ -477,7 +564,7 @@ export interface AppSettings {
   /** Ask for board:play + challenge:write at Lichess sign-in (FR-LICH-09). */
   botSparring: boolean;
   /** Board squares the learner picked (v15). Default keeps the board the app has always shown. */
-  boardTheme: 'classic' | 'paper' | 'green';
+  boardTheme: 'classic' | 'paper' | 'green' | 'blue';
   /** Piece edge the learner picked (v15). */
   pieceTheme: 'classic' | 'bold';
 }
@@ -494,6 +581,7 @@ export interface SettingsService {
 /** Outcome of a file hand-off to Android. `ok` is true ONLY when the save / share was confirmed (C-1). */
 export interface FileExportOutcome { ok: boolean; via: 'saveAs' | 'share' | 'download'; fileName: string; uri?: string; cancelled?: boolean; error?: string }
 export interface FilesService {
+  exportProblemReport?(): Promise<FileExportOutcome>;
   exportBackup(): Promise<FileExportOutcome>;
   exportSelfReport(format: 'pdf' | 'md'): Promise<FileExportOutcome>;
   /** Pending explanation reports; they are marked exported only after a confirmed hand-off. */
@@ -508,28 +596,57 @@ export interface PuzzlePackService { progress(): PuzzlePackProgress; subscribe(c
 export type UpdateGateState = 'BLOCK' | 'ASK_LATER' | 'NONE';
 export interface AppUpdateStatus {
   gate: UpdateGateState; versionName?: string; notes?: string; sizeMb?: number;
+  /** The native installer requires a confirmed file backup for this attempt. */
+  requiresBackup?: boolean;
+  /** A local installed-version check confirmed that no previously offered update is still required. */
+  policyResolved?: boolean;
   /** The release needs a newer Android than this phone has: one plain dismissible line, never a blocking gate. */
   androidNotice?: { requiredSdk: number; deviceSdk: number | null };
 }
-/** What the update screen shows: a progress bar, then "confirm in the Android window", or a plain failure message. */
+/** What the update screen shows while saving the backup, downloading or confirming the installer. */
 export type AppUpdatePhase =
+  | { phase: 'BACKING_UP' }
+  | { phase: 'BACKUP_SAVED' }
+  | { phase: 'BACKUP_CANCELLED' }
   | { phase: 'DOWNLOADING'; fraction: number | null }
   | { phase: 'CONFIRM' }
   | { phase: 'DONE' }
   | { phase: 'CANCELLED' }
   | { phase: 'FAILED'; message: string };
 export interface AppUpdateService {
+  /** Fires when a game-start check discovers a mandatory update between screen refreshes. */
+  subscribe?(listener: (status: AppUpdateStatus) => void): () => void;
   /** Never throws. Offline / rate limit / nothing newer all read as gate NONE (the app keeps working). */
   check(): Promise<AppUpdateStatus>;
   /** True while Android still needs the one-time "allow installs from this app" switch. */
   needsInstallPermission(): Promise<boolean>;
   openInstallPermission(): Promise<void>;
-  /** Download (SHA-256 verified natively) and hand to Android's installer. Progress and the final outcome go to `onPhase`. */
+  /** Save a confirmed native backup, verify the download and then open Android's installer. */
   start(onPhase: (p: AppUpdatePhase) => void): Promise<void>;
   cancel(): Promise<void>;
 }
 
 export interface AppServices {
+  positionThreats?(request: PositionThreatRequest): Promise<import('../domain/opponentThreats').OpponentThreatReport>;
+  reportError?(error: import('../services/errorReporter').ErrorReportInput): Promise<void>;
+  watch?: Pick<import('../services/watchPlay').WatchPlay, 'start' | 'current' | 'step' | 'pause' | 'resume' | 'stop'>;
+  /** True only for the standalone browser demonstration, whose data is simulated. */
+  isDemo?: boolean;
+  account?: {
+    status(): Promise<{ player: GooglePlayer | null; cloud: GoogleCloudStatus; online?: boolean }>;
+    signIn(opts?: { adoptLocalData?: boolean }): Promise<void>;
+    signOut(): Promise<void>;
+    sync(): Promise<void>;
+    resolveConflict(choice: 'LOCAL' | 'CLOUD'): Promise<void>;
+    subscribe(listener: () => void): () => void;
+  };
+  learning?: Pick<import('../domain/learning').LearningService,
+    'levels' | 'lesson' | 'submitStep' | 'placement' | 'submitPlacement' | 'skipPlacement' | 'changeLevel' | 'status' | 'next'>;
+  practice?: Pick<import('../domain/practice').PracticeService,
+    'themes' | 'next' | 'hint' | 'submit' | 'reply' | 'due' | 'startTimed' | 'timed' | 'daily' | 'streak' | 'weaknesses' | 'rating' | 'mistakes' | 'openings' | 'openingReply' | 'endgameDrills' | 'endgameResult' | 'startSurvival' | 'survival' | 'checkmates' | 'customs' | 'completedPuzzleIds'> &
+    Partial<Pick<import('../domain/practice').PracticeService, 'startRush' | 'rush' | 'rushStats' | 'nextRush' | 'replyRush' | 'submitRush' | 'openingDemo'>>;
+  study?: Pick<import('../services/studyService').StudyService,
+    'collections' | 'createCollection' | 'addGames' | 'mergeCollections' | 'games' | 'studies' | 'createStudy' | 'tree' | 'addMove' | 'comment' | 'sources' | 'evaluate' | 'analysisSettings' | 'saveAnalysisSettings' | 'exportFen' | 'exportPgn' | 'research' | 'openingTrends' | 'plans' | 'playerDossier' | 'openingExplorer' | 'createExercise' | 'startGuess' | 'guess' | 'guessState'> & Partial<Pick<import('../services/studyService').StudyService,'saveMarks'>>;
   gameService: GameService;
   coach: CoachService;
   training: TrainingServices;
@@ -548,7 +665,8 @@ export interface AppServices {
 
 export type RouteName =
   | 'today' | 'play' | 'train' | 'progress'
-  | 'calibration' | 'plan' | 'openings' | 'middlegame' | 'tactics' | 'endgames' | 'modes'
-  | 'review' | 'warroom' | 'settings' | 'about';
+  | 'learn' | 'calibration' | 'plan' | 'openings' | 'middlegame' | 'tactics' | 'endgames' | 'modes'
+  | 'review' | 'analysis' | 'research' | 'warroom' | 'settings' | 'about';
+// Additional finished-game analysis workspace (BRD v20).
 
 export type { BoardArrow };

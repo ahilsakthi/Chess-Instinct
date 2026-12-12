@@ -68,11 +68,21 @@ const REVERTERS = new Set(['revert', 'rollback', 'reverse']);
 const LAST = new Set(['last', 'previous', 'prev']);
 const MOVE_NOUNS = new Set(['move', 'moves', 'ply', 'plies']);
 const LIVE_GAME_PATH = /(^|\/)(services\/gameService\.ts|engine\/|components\/board\/|screens\/Play\/|lichess\/botBridge\.ts|lichess\/lichessStream)/;
+// R21.6, explicitly approved 10 Dec 2026: only this named action crosses the persisted casual-game boundary.
+// Other reversal names and all tournament/human-game paths remain forbidden; SQL/runtime tests enforce the 3-use limit.
+const CASUAL_ACTION_PATHS = new Set(['app/src/services/casualPlay.ts', 'app/src/integration/realServices.ts', 'app/src/ui/services.ts', 'app/src/screens/Play/LiveGame.tsx']);
 
 // URL allowlist: exact URL prefixes per scope. A URL matches prefix P when it equals P or continues with / ? or #
 // (or P ends with '/'), so https://lichess.org.evil.example and https://lichess.org@evil.example never match.
 const NAMESPACE_URLS = ['http://schemas.android.com', 'http://www.w3.org', 'https://www.w3.org'];
 const RUNTIME_URLS = [
+  'https://www.googleapis.com/drive/v3/files',
+  'https://www.googleapis.com/upload/drive/v3/files',
+  'https://sheets.googleapis.com/v4/spreadsheets',
+  'https://docs.google.com/spreadsheets/d/',
+  'https://www.googleapis.com/auth/drive.file',
+  'https://www.googleapis.com/oauth2/v3/certs',
+  'https://accounts.google.com',
   'https://lichess.org', 'https://explorer.lichess.org', 'https://tablebase.lichess.ovh',
   'https://github.com/ahilsakthi/Chess-Instinct',
   'https://github.com/ahilsakthi/chess-instinct',      // the project's own source / Releases (optional puzzle packs)
@@ -92,6 +102,7 @@ const BUILD_URLS = [
   'https://github.com/${GITHUB_REPOSITORY}',               // workflow text
   'https://api.github.com/repos/ahilsakthi/Chess-Instinct',
   'https://services.gradle.org/distributions/',
+  'https://downloads.gradle.org/distributions/',
   'https://registry.npmjs.org/',
 ];
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '10.0.2.2']);
@@ -249,6 +260,7 @@ export function analyseSource(rel, src) {
   };
 
   const checkName = (n, name, kind) => {
+    if (name === 'takeBack' && CASUAL_ACTION_PATHS.has(rel)) return;
     const why = takebackReason(name, live);
     if (why) report(n, `takeback-style ${kind} "${name}" ${why} (Invariant 2)`);
   };
@@ -379,6 +391,13 @@ export function analyseText(rel, srcRaw) {
   const allow = isBuildScope(rel) ? BUILD_URLS : RUNTIME_URLS;
   const ext = extname(rel);
   let src = ext === '.properties' ? srcRaw.replace(/\\:/g, ':') : srcRaw;
+  // Generated Capacitor manifests use these identifiers as XML namespaces; they are never network requests.
+  // Keep them out of the runtime URL allowlist, so using the same string in Kotlin/JS still fails.
+  if (ext === '.xml') src = src.replace(/(\bxmlns(?::[\w.-]+)?\s*=\s*["'])(http:\/\/cordova\.apache\.org\/ns\/1\.0|http:\/\/schemas\.amazon\.com\/apk\/res\/android)(["'])/g,
+    (_match, prefix, value, quote) => prefix + ' '.repeat(value.length) + quote);
+  // The generated puzzle source citation records the offline pack's origin. It is not a runtime endpoint.
+  if (rel === 'app/src/generated/content.json') src = src.replace(/^([\t ]*"source_url"[\t ]*:[\t ]*")(https:\/\/database\.lichess\.org\/lichess_db_puzzle\.csv\.zst)("[\t ]*,?[\t ]*\r?)$/gm,
+    (_match, prefix, value, suffix) => prefix + ' '.repeat(value.length) + suffix);
   if (/\.(kt|java|gradle|kts)$/.test(rel)) src = joinAdjacentLiterals(src);
   if (ext === '.sql' || /\.(kt|java|gradle|kts)$/.test(rel)) {
     // Comments may talk about REPLACE; code (and SQL inside Kotlin / Java strings) may not use it. Blank the comments (keeping
@@ -393,7 +412,9 @@ export function analyseText(rel, srcRaw) {
   }
   src.split('\n').forEach((ln, i) => {
     const where = `${rel}:${i + 1}`;
-    problems.push(...urlProblems(ln, allow, where));
+    // JVM unit-test vectors deliberately contain rejected URLs; these files are never packaged in the app.
+    // Production native code and its actual request policy are still scanned in full.
+    if (!rel.startsWith('android/app/src/test/')) problems.push(...urlProblems(ln, allow, where));
     if (/https?:\/\/(?:\$\{?\w|["']\s*\+)/.test(ln)) problems.push(`${where}: URL with a computed host cannot be checked against the allowlist (Invariant 1)`);
     if (/\.(gradle|kts|toml|xml)$/.test(rel) && AI_GRADLE.test(ln)) problems.push(`${where}: forbidden AI/LLM dependency (D-02)`);
     if (/\.(kt|java)$/.test(rel)) {

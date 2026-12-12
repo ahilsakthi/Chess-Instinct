@@ -10,16 +10,16 @@ function scale(v: number, min: number, max: number, a: number, b: number): numbe
   return a + ((v - min) / (max - min)) * (b - a);
 }
 
-function Frame({ title, children, desc }: { title: string; children: ReactNode; desc?: string }) {
+function Frame({ title, children, desc, interactive }: { title: string; children: ReactNode; desc?: string; interactive?: boolean }) {
   return (
     <figure className="chart">
       <figcaption>{title}</figcaption>
-      <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={desc ?? title}>{children}</svg>
+      <svg viewBox={`0 0 ${W} ${H}`} role={interactive ? "group" : "img"} aria-label={desc ?? title}>{children}</svg>
     </figure>
   );
 }
 
-export function LineChart({ title, points, unit = '' }: { title: string; points: { label: string; value: number }[]; unit?: string }) {
+export function LineChart({ title, points, unit = '', onSelectPoint, pointLabel }: { title: string; points: { label: string; value: number }[]; unit?: string; onSelectPoint?(index: number): void; pointLabel?(index: number): string }) {
   if (!points.length) return <Frame title={title}><text x={W / 2} y={H / 2} textAnchor="middle" className="chart-label">No data yet</text></Frame>;
   const vals = points.map((p) => p.value);
   const min = Math.min(...vals);
@@ -28,12 +28,27 @@ export function LineChart({ title, points, unit = '' }: { title: string; points:
   const y = (v: number) => scale(v, min, max, H - PAD.b, PAD.t);
   const d = points.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(p.value).toFixed(1)}`).join(' ');
   return (
-    <Frame title={title} desc={`${title}: from ${vals[0]}${unit} to ${vals[vals.length - 1]}${unit}`}>
+    <Frame title={title} interactive={!!onSelectPoint} desc={`${title}: from ${vals[0]}${unit} to ${vals[vals.length - 1]}${unit}`}>
       <line x1={PAD.l} x2={W - PAD.r} y1={H - PAD.b} y2={H - PAD.b} className="chart-axis" />
       <text x={PAD.l - 4} y={y(max) + 4} textAnchor="end" className="chart-label">{max}{unit}</text>
-      <text x={PAD.l - 4} y={y(min) + 4} textAnchor="end" className="chart-label">{min}{unit}</text>
+      {min !== max && <text x={PAD.l - 4} y={y(min) + 4} textAnchor="end" className="chart-label">{min}{unit}</text>}
       <path d={d} className="chart-line" fill="none" />
       {points.map((p, i) => <circle key={i} cx={x(i)} cy={y(p.value)} r={2.5} className="chart-dot"><title>{`${p.label}: ${p.value}${unit}`}</title></circle>)}
+      {onSelectPoint && points.map((p, i) => {
+        // Full-height tap lanes avoid tiny targets and preserve the nearest move on a dense graph.
+        const left = i === 0 ? PAD.l - 8 : (x(i - 1) + x(i)) / 2;
+        const right = i === points.length - 1 ? W : (x(i) + x(i + 1)) / 2;
+        return <rect key={i} x={left} y={0} width={right - left} height={H - PAD.b + 6}
+          role="button" tabIndex={i === 0 ? 0 : -1} aria-label={pointLabel?.(i) ?? p.label} fill="transparent" cursor="pointer"
+          onClick={() => onSelectPoint(i)} onKeyDown={(e) => {
+            const adjacent = e.key === 'ArrowLeft' ? e.currentTarget.previousElementSibling : e.key === 'ArrowRight' ? e.currentTarget.nextElementSibling : null;
+            if (adjacent?.getAttribute('role') === 'button') {
+              e.preventDefault();
+              (adjacent as SVGRectElement).focus();
+            }
+            if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelectPoint(i); }
+          }} />;
+      })}
       <text x={PAD.l} y={H - 6} className="chart-label">{points[0]!.label}</text>
       <text x={W - PAD.r} y={H - 6} textAnchor="end" className="chart-label">{points[points.length - 1]!.label}</text>
     </Frame>
@@ -46,13 +61,13 @@ export function BarChart({ title, bars, unit = '' }: { title: string; bars: { la
   return (
     <Frame title={title}>
       {bars.map((b, i) => {
-        const w = scale(Math.abs(b.value), 0, max, 0, W - 140);
+        const w = scale(Math.abs(b.value), 0, max, 0, W - 190);
         const yy = PAD.t + i * rowH;
         return (
           <g key={b.label}>
-            <text x={4} y={yy + rowH * 0.62} className="chart-label">{b.label}</text>
-            <rect x={110} y={yy + 3} width={w} height={rowH - 6} rx={3} className={b.value < 0 ? 'chart-bar-neg' : 'chart-bar'} />
-            <text x={114 + w} y={yy + rowH * 0.62} className="chart-label">{b.value}{unit}</text>
+            <text x={4} y={yy + rowH * 0.62} className="chart-label" textLength={b.label.length > 23 ? 146 : undefined} lengthAdjust="spacingAndGlyphs">{b.label}</text>
+            <rect x={160} y={yy + 3} width={w} height={rowH - 6} rx={3} className={b.value < 0 ? 'chart-bar-neg' : 'chart-bar'} />
+            <text x={164 + w} y={yy + rowH * 0.62} className="chart-label">{b.value}{unit}</text>
           </g>
         );
       })}

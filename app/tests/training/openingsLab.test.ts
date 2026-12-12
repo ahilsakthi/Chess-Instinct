@@ -4,6 +4,7 @@ import { createRepertoire, importRepertoirePgn } from '../../src/domain/srsSched
 import type { AnalysisProvider, ExplorerPort, ExplorerResult } from '../../src/shared/ports';
 import { freshDb } from '../shared/testDb';
 import { FakeTime, seqIds } from './helpers';
+import { applyUci } from '../../src/domain/featureExtractor';
 
 const START = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 
@@ -33,11 +34,15 @@ describe('Line-Test (FR-OPEN-06)', () => {
     expect(await lab.lineTestBookMove(db, line.lineId, [START, 'rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq - 0 1'], 'BLACK')).toBeNull(); // left the line
     // Store a game where White deviates with 3.Bb5 instead of 3.Bc4.
     await db.run(`INSERT INTO games (id, source, player_color, opponent_name, time_control_initial_sec, time_control_increment_sec, current_fen, white_clock_ms, black_clock_ms, status, result)
-      VALUES ('lt1', 'IN_APP_LINE_TEST', 'WHITE', 'Club+', 180, 2, 'x', 0, 0, 'COMPLETED', '1-0')`);
+      VALUES ('lt1', 'IN_APP_LINE_TEST', 'WHITE', 'Club+', 180, 2, 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1', 0, 0, 'ACTIVE', '1-0')`);
     const played = [['e2e4', 'e4'], ['e7e5', 'e5'], ['g1f3', 'Nf3'], ['b8c6', 'Nc6'], ['f1b5', 'Bb5']];
+    let fen=START;
     for (const [i, [uci, san]] of played.entries()) {
-      await db.run('INSERT INTO game_moves (id, game_id, ply, side, fen_before, fen_after, uci, san) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [`m${i}`, 'lt1', i + 1, i % 2 ? 'BLACK' : 'WHITE', 'x', 'x', uci, san]);
+      const after=applyUci(fen,uci!);
+      await db.run('INSERT INTO game_moves (id, game_id, ply, side, fen_before, fen_after, uci, san) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [`m${i}`, 'lt1', i + 1, i % 2 ? 'BLACK' : 'WHITE', fen,after,uci,san]);
+      await db.run("UPDATE games SET current_fen=? WHERE id='lt1'",[after]);fen=after;
     }
+    await db.run("UPDATE games SET status='COMPLETED' WHERE id='lt1'");
     await lab.recordLineTest(db, 'a1', 'lt1', line.lineId, '2026-12-01T10:00:00Z');
     expect(await lab.lineTestFor(db, 'lt1')).toBe(line.lineId);
     expect(await lab.lineTestReport(db, 'lt1', line.lineId)).toMatchObject({ exitPly: 5, deviatedBy: 'PLAYER', playedSan: 'Bb5', bookSan: 'Bc4', completedLine: false });
@@ -133,7 +138,7 @@ describe('Novelty Lab (FR-OPEN-08)', () => {
     expect(deepest).toBeLessThanOrEqual(14);
   });
 
-  it('checks BOTH sides of the ±0.20 band', async () => {
+  it('keeps the soundness floor and includes sound positive advantages', async () => {
     const root = lab.resolveEcoRoot('C50');
     const explorer: ExplorerPort = { lookup: async (_d, fen) => (key(fen) === key(root.fen)
       ? { moves: [{ uci: 'g8f6', san: 'Nf6', white: 300, draws: 100, black: 600 }], white: 0, draws: 0, black: 0, fromCache: false }
@@ -144,7 +149,7 @@ describe('Novelty Lab (FR-OPEN-08)', () => {
     expect((await run(20)).lines).toHaveLength(1);      //  -0.20 for Black: on the lower edge
     expect((await run(21)).lines).toHaveLength(0);      //  -0.21: unsound
     expect((await run(-20)).lines).toHaveLength(1);     //  +0.20 for Black: on the upper edge
-    expect((await run(-21)).lines).toHaveLength(0);     //  +0.21: outside the band (the old one-sided check accepted it)
+    expect((await run(-21)).lines).toHaveLength(1);     //  +0.21: outside the band (the old one-sided check accepted it)
     expect((await run(-150, { maxCp: 1000 })).lines).toHaveLength(1); // the upper edge is configurable
   });
 

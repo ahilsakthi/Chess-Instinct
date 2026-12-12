@@ -29,28 +29,41 @@ class AnalysisServicePlugin : Plugin() {
     override fun load() {
         AnalysisService.ensureChannel(context)
         AnalysisService.listener = object : AnalysisService.Listener {
-            override fun onCancelRequested() = notifyListeners("cancelRequested", JSObject(), true)
+            override fun onCancelRequested(jobId: String) = notifyListeners("cancelRequested", JSObject().put("jobId", jobId), true)
             override fun onTimeout() = notifyListeners("timeout", JSObject(), true)
         }
     }
 
     @PluginMethod
     fun start(call: PluginCall) {
+        val jobId = call.getString("jobId")
+        if (jobId.isNullOrBlank()) {
+            call.reject("analysis job identity is required", "JOB_REQUIRED")
+            return
+        }
         val intent = Intent(context, AnalysisService::class.java).setAction(AnalysisService.ACTION_START).apply {
+            putExtra(AnalysisService.EXTRA_JOB_ID, jobId)
             call.getString("title")?.let { putExtra(AnalysisService.EXTRA_TITLE, it) }
             call.getString("text")?.let { putExtra(AnalysisService.EXTRA_TEXT, it) }
             putExtra(AnalysisService.EXTRA_PROGRESS, call.numberInt("progress") ?: 0)
             putExtra(AnalysisService.EXTRA_TOTAL, call.numberInt("total") ?: 0)
         }
-        try {
-            ContextCompat.startForegroundService(context, intent)
-            call.resolve()
-        } catch (e: IllegalStateException) {
-            // ForegroundServiceStartNotAllowedException (Android 12+) extends IllegalStateException:
-            // a foreground service can only be started while the app is visible.
-            call.reject("cannot start background analysis now", "FGS_NOT_ALLOWED", e)
-        } catch (e: SecurityException) {
-            call.reject("foreground service not permitted", "FGS_NOT_ALLOWED", e)
+        Handler(Looper.getMainLooper()).post {
+            try {
+                startAnalysisNotification(
+                    handover = {
+                        AnalysisService.instance?.handover(jobId, call.getString("title"), call.getString("text"),
+                            call.numberInt("progress") ?: 0, call.numberInt("total") ?: 0) == true
+                    },
+                    start = { ContextCompat.startForegroundService(context, intent) },
+                )
+                call.resolve()
+            } catch (e: IllegalStateException) {
+                // A new foreground service may only be started while the app is visible.
+                call.reject("cannot start background analysis now", "FGS_NOT_ALLOWED", e)
+            } catch (e: SecurityException) {
+                call.reject("foreground service not permitted", "FGS_NOT_ALLOWED", e)
+            }
         }
     }
 
@@ -61,8 +74,10 @@ class AnalysisServicePlugin : Plugin() {
             call.reject("analysis service is not running", "NOT_RUNNING")
             return
         }
-        svc.update(call.getString("title"), call.getString("text"), call.numberInt("progress"), call.numberInt("total"))
-        call.resolve()
+        Handler(Looper.getMainLooper()).post {
+            AnalysisService.instance?.update(call.getString("jobId"), call.getString("title"), call.getString("text"), call.numberInt("progress"), call.numberInt("total"))
+            call.resolve()
+        }
     }
 
     @PluginMethod

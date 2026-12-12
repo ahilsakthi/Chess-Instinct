@@ -58,8 +58,11 @@ export class TrainingServices {
 
   readonly srs = {
     /** Weighted multi-arsenal session with shock injection; answers are final (no undo). `repertoireId` drills one set. */
-    buildSession: (o: { limit?: number; repertoireId?: string } = {}) =>
-      srs.buildSession(this.db, this.ids, this.time, { ...o, explorer: this.explorer, analysis: this.analysis, rng: this.rng }),
+    buildSession: async (o: { limit?: number; repertoireId?: string } = {}) => {
+      await srs.recheckPendingShocks(this.db,this.ids,this.time,this.analysis);
+      return srs.buildSession(this.db, this.ids, this.time, { ...o, explorer: this.explorer, analysis: this.analysis, rng: this.rng });
+    },
+    recheckPendingShocks: () => srs.recheckPendingShocks(this.db,this.ids,this.time,this.analysis),
     addShockToRepertoire: (shockDrillId: string) => srs.addShockToRepertoire(this.db, this.ids, this.time, shockDrillId),
   };
 
@@ -78,14 +81,14 @@ export class TrainingServices {
     createFromMove: (i: journal.CreateJournalInput) => journal.createFromMove(this.db, this.ids, this.time, i),
     createFromGame: (gameId: string) => journal.createFromGame(this.db, this.ids, this.time, gameId),
     due: (limit?: number) => journal.due(this.db, this.time, limit),
-    submit: (id: string, moves: string[], ms?: number) => journal.submit(this.db, this.ids, this.time, id, moves, ms),
+    submit: (id: string, moves: string[], ms?: number) => journal.submit(this.db, this.ids, this.time, id, moves, ms, this.analysis),
   };
 
   readonly woodpecker = {
     createSet: (i: wp.CreateSetInput & { puzzleIds?: string[] }) => wp.createSet(this.db, this.ids, this.time, i),
     startSet: (setId: string) => wp.startSet(this.db, this.ids, this.time, setId),
     nextPuzzle: (setId: string) => wp.nextSetPuzzle(this.db, setId),
-    submit: (i: { setId: string; puzzleId: string; submittedMoves: string[]; timeSpentMs: number }) => wp.submitWoodpeckerAttempt(this.db, this.ids, this.time, i),
+    submit: (i: Parameters<typeof wp.submitWoodpeckerAttempt>[3]) => wp.submitWoodpeckerAttempt(this.db, this.ids, this.time, i),
     startNextCycle: (setId: string, override = false) => wp.startNextCycle(this.db, this.ids, this.time, setId, { override }),
     motifWeights: () => wp.motifWeightsFromMisses(this.db),
   };

@@ -12,15 +12,15 @@
 //   3-7 TAPER (60%, +0.20, rest at 7 and 4 days out); 2 days out LIGHT (30%, opening review only); 1 day out REST;
 //   event day EVENT. BUILD rests at 21 days out, SHARPEN at 10 days out (instead of Sunday).
 import type { Db, IdSource, TimeSource } from '../shared/platform';
-import { DAY_MS, parseJson, readSettings, updateSettings, type TournamentSetting } from './calibration';
+import { DAY_MS, localDate, parseJson, readSettings, updateSettings, type TournamentSetting } from './calibration';
 import { weeklyAssessment } from './middlegame';
 
 export type PlanModule = 'OPENING' | 'MIDDLEGAME' | 'TACTICS' | 'ENDGAME' | 'STAMINA';
 export const PLAN_MODULES: readonly PlanModule[] = ['OPENING', 'MIDDLEGAME', 'TACTICS', 'ENDGAME', 'STAMINA'];
 export type PhaseWeights = Record<PlanModule, number>;
 
-export const STABLE_WEIGHTS: PhaseWeights = { OPENING: 0.20, MIDDLEGAME: 0.25, TACTICS: 0.25, ENDGAME: 0.20, STAMINA: 0.10 };
-export const UNSTABLE_BOOST = 0.15;
+export const STABLE_WEIGHTS: PhaseWeights = { OPENING: 0.15, MIDDLEGAME: 0.20, TACTICS: 0.45, ENDGAME: 0.20, STAMINA: 0 };
+export const UNSTABLE_BOOST = 0.05;
 export const STABILITY_WINDOWS = 3;
 export const STABILITY_MIN_GAMES = 2;
 export const STABILITY_MAX_SPREAD = 0.15;
@@ -58,7 +58,7 @@ export function phaseWeights(s: { openingStable: boolean; middlegameStable: bool
 }
 
 // ------------------------------------------------------------------ dates
-export function dateOnly(iso: string): string { return iso.slice(0, 10); }
+export function dateOnly(iso: string): string { return localDate(iso); }
 export function addDaysDate(date: string, n: number): string { return new Date(Date.parse(`${date}T00:00:00Z`) + n * DAY_MS).toISOString().slice(0, 10); }
 export function daysBetween(from: string, to: string): number { return Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / DAY_MS); }
 /** Monday (UTC) of the week containing `date`. */
@@ -84,7 +84,7 @@ export function countdownDay(daysToEvent: number | null, isSunday: boolean): Cou
 
 // ------------------------------------------------------------------ plan building (pure)
 export type SessionItemType = 'WARMUP' | 'FOCUSED_MODULE' | 'SPARRING' | 'REVIEW';
-export interface PlanSessionItem { type: SessionItemType; module: string; minutes: number }
+export interface PlanSessionItem { type: SessionItemType; module: string; minutes: number; targetCount?: number }
 export interface PlanDay { date: string; rest: boolean; countdown: CountdownPhase; daysToEvent: number | null; focus: PlanModule | null; minutes: number; items: PlanSessionItem[] }
 export interface WeeklyPlan { weekStart: string; weights: PhaseWeights; stability: { opening: boolean; middlegame: boolean }; tournament: TournamentSetting | null; days: PlanDay[] }
 
@@ -95,14 +95,22 @@ export const FOCUS_ACTIVITY: Record<PlanModule, string> = {
 /** Daily order is fixed: warm-up -> focused module -> sparring -> review (FR-PLAN-02). */
 export function dailyItems(focus: PlanModule, minutes: number, light = false, openingPrep = false): PlanSessionItem[] {
   const focusModule = focus === 'OPENING' && openingPrep ? 'OPENING_PREP_KILL_DOSSIER' : FOCUS_ACTIVITY[focus];
-  if (light) return [{ type: 'FOCUSED_MODULE', module: 'OPENING_LIGHT_REVIEW', minutes: Math.max(10, minutes - 5) }, { type: 'REVIEW', module: 'MISTAKE_JOURNAL', minutes: 5 }];
-  const rest = Math.max(0, minutes - WARMUP_MINUTES - REVIEW_MINUTES);
-  const sparring = Math.round(rest * 0.4);
+  const budget = Math.max(0, Math.floor(minutes));
+  if (!budget) return [];
+  if (light) {
+    const review = Math.min(5, Math.floor(budget / 3)), focused = budget - review;
+    return [{ type: 'FOCUSED_MODULE', module: 'OPENING_LIGHT_REVIEW', minutes: focused, targetCount: Math.max(1, Math.floor(focused / 3)) },
+      ...(review ? [{ type: 'REVIEW' as const, module: 'MISTAKE_JOURNAL', minutes: review, targetCount: 1 }] : [])];
+  }
+  // A 15+10 game needs about45 minutes. A short day omits the game instead of promising an unfinished one.
+  const sparring = budget >= 65 ? 45 : 0, warmup = Math.min(WARMUP_MINUTES, Math.max(1, Math.floor(budget / 5)));
+  const review = Math.min(REVIEW_MINUTES, Math.max(0, Math.floor((budget - sparring - warmup) / 3)));
+  const focused = budget - sparring - warmup - review;
   return [
-    { type: 'WARMUP', module: 'TACTICS_WARMUP', minutes: Math.min(WARMUP_MINUTES, minutes) },
-    { type: 'FOCUSED_MODULE', module: focusModule, minutes: rest - sparring },
-    { type: 'SPARRING', module: 'SPARRING_GAME', minutes: sparring },
-    { type: 'REVIEW', module: 'GAME_REVIEW_AND_JOURNAL', minutes: REVIEW_MINUTES },
+    { type: 'WARMUP', module: 'TACTICS_WARMUP', minutes: warmup, targetCount: Math.max(1, Math.floor(warmup / 3)) },
+    ...(focused ? [{ type: 'FOCUSED_MODULE' as const, module: focusModule, minutes: focused, targetCount: Math.max(1, Math.floor(focused / 3)) }] : []),
+    ...(sparring ? [{ type: 'SPARRING' as const, module: 'SPARRING_GAME', minutes: sparring }] : []),
+    ...(review ? [{ type: 'REVIEW' as const, module: 'GAME_REVIEW_AND_JOURNAL', minutes: review, targetCount: Math.max(1, Math.floor(review / 5)) }] : []),
   ];
 }
 
@@ -204,6 +212,13 @@ export async function getWeeklyPlan(db: Db, weekStart: string): Promise<{ planId
 
 /** Sets the target event (FR-PLAN-03): stored in settings.tournament and the current week is regenerated. */
 export async function setTournament(db: Db, ids: IdSource, time: TimeSource, t: TournamentSetting | null): Promise<WeeklyPlan> {
+  if(t){
+    const ms=Date.parse(`${t.date}T00:00:00Z`);
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(t.date)||!Number.isFinite(ms)||new Date(ms).toISOString().slice(0,10)!==t.date)throw new Error('Choose a real event date.');
+    if(t.date<dateOnly(time.nowIso()))throw new Error('Choose today or a future event date, rather than a date in the past.');
+    if(!t.name.trim()||t.name.trim().length>120)throw new Error('Give the event a name of 1 to120 letters.');
+    t={...t,name:t.name.trim()};
+  }
   await updateSettings(db, time, { tournament: t });
   return (await generateWeeklyPlan(db, ids, time)).plan;
 }

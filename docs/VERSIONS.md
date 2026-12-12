@@ -102,19 +102,19 @@ Tags must be exactly `vMAJOR.MINOR.PATCH`. `versionName` is the tag; `versionCod
 The `CHANGELOG.md` section for the tag is written as part of the work, not on release day: `release.yml` refuses a tag
 whose section is missing, empty or not a plain 1-6 bullet list.
 
-## What must be filled in before the first release (the release workflow stops early until it is done)
+## Preparing signed builds and optional content
 
-`release.yml` checks all of this in its first steps and fails within seconds, with instructions, if anything is missing or
-malformed (wrong length, not hexadecimal).
+The default signed APK uses the pinned Stockfish WASM engine and includes the 700 curated practice puzzles. The APK build uses
+the established signing secrets. Optional packs publish independently under the `puzzle-packs` prerelease, which leaves the latest APK update unchanged.
 
-1. **Stockfish pins.** Run the `build` workflow on `main` once. In its "Fetch + verify Stockfish binaries" step (and job summary) copy the
+1. **Optional native Stockfish.** Set the repository variable `CHESS_BOY_NATIVE_ENGINE` to `1` only for the larger engine build. Run `build` on `main`. In its "Fetch + verify Stockfish binaries" step (and job summary) copy the
    **full** computed values into the rows above: `SF_COMMIT` (full 40-character git commit of `sf_19`), `SF_ARM64_ASSET_SHA256`
    (64 hex characters, sha256 of the `SF_ARM64_ASSET_NAME` archive) and `SF_ARM64_SO_SHA256` (64 hex characters, sha256 of the extracted
    executable). Never type a value from memory. Also confirm `SF_ARM64_ASSET_NAME` appears in the "Release assets for sf_19" list.
-2. **Puzzle dump pin.** Run the `puzzle-pin` workflow (Actions tab > puzzle-pin > Run workflow). It downloads the dump named in
+2. **Optional puzzle pack refresh.** Run `puzzle-pin` to verify the CC0 dump for the `Optional puzzle packs` workflow. It downloads the dump named in
    `tools/puzzle_pack.pin.json` and prints its SHA-256 and row count in the job summary. Copy the 64-hex SHA-256 into `input_sha256` in that
    file and check the row count against `expected_rows` (if Lichess published a newer dump, update `dump_date`, `expected_rows` and
-   `input_sha256` together).
+   `input_sha256` together). `Optional puzzle packs` publishes the smaller hashed rating shards and their catalog. Players choose them in Tactics.
 3. **Signing secrets** (section above) and, after the first release, the `ANDROID_CERT_SHA256` repository variable.
 4. **A protected release environment (to be created by the sponsor in the repository settings).** Settings > Environments > New
    environment, name it `release`, tick "Required reviewers" and add yourself. Until it exists `release.yml` does not reference it (a
@@ -122,10 +122,9 @@ malformed (wrong length, not hexadecimal).
    job so every release waits for your approval. `release.yml` already refuses a tag that is not on `main`.
 
 ## Database schema and backups (pre-release notes)
-- The database is at `PRAGMA user_version` 6 (`app/src/data/migrations/001`-`006`). A backup records the schema version it was made at, and
-  **restore only accepts a backup made at the same version as the running build** (`SCHEMA_VERSION_MISMATCH`, nothing changed). A backup made by an
-  older build therefore cannot be restored by a newer one. This is accepted while the app is pre-release (no installed base); a restore path
-  that migrates an older backup forward is not built yet and must exist before the first public release that changes the schema.
+- The database is at `PRAGMA user_version` 14 (`app/src/data/migrations/001` through `014`). Complete file backups are validated and older supported SQLite
+  schemas are migrated before restoring. Google Drive snapshots from v11 through v13 receive the newer nullable/default field semantics without changing prior
+  progress hashes. Starter puzzles are carried through older cloud restores.
 - Analysed games keep the numbers they were analysed with. Rows analysed before decision D-24 (BO-03 counts Blunders in Moves 13-35) keep
   their old BO-03 counts until the games are analysed again.
 
@@ -147,7 +146,7 @@ is uninstalling, which deletes the player's data (unless backed up). Never rotat
 | Tag | strictly `vMAJOR.MINOR.PATCH` (MINOR, PATCH < 1000; MAJOR <= 2100). Other tags are ignored by the app and rejected by CI. | `release.yml` "Derive version from tag", `parseReleaseTag` in `app/src/platform/appUpdate.ts` |
 | versionCode | `MAJOR*1000000 + MINOR*1000 + PATCH` (e.g. v1.2.3 = 1002003). Must be strictly greater than the previous published release, or the release job fails. | `release.yml` "Verify update contract", `versionCodeFromTag` |
 | versionName | the tag (e.g. `v1.2.3`) | `release.yml` |
-| Assets | `grandmaster-forge-<tag>-arm64-v8a.apk` and `SHA256SUMS.txt` (lists that file name). The emulator APK and puzzle pack are also uploaded. | `release.yml`, `checkForUpdate` |
+| Assets | `chessboom-<tag>-arm64-v8a.apk` and `SHA256SUMS.txt` (lists that file name). The emulator APK is also uploaded. | `release.yml`, `checkForUpdate` |
 | Endpoints the app calls | `https://api.github.com/repos/ahilsakthi/Chess-Instinct/releases/latest`, then the asset URLs on `github.com` (redirecting to `objects.githubusercontent.com` / `release-assets.githubusercontent.com`). No token, no account. | `tools/check_forbidden.mjs`, `UpdateUrlPolicy.kt` |
 | Pre-releases and drafts | ignored by the app (GitHub's "latest" never returns them) | `evaluateRelease` |
 | Android floor | a release's notes carry `android-floor: <minSdk>`. A phone whose Android version is below it is never offered that release and never gets a blocking gate: it sees one dismissible line instead. `ANDROID_FLOOR_SDK` in `app/src/platform/appUpdate.ts` must equal `minSdkVersion` in `android/variables.gradle`; `release.yml` fails if they disagree. | `releaseFloorSdk`, `androidSdkFromUserAgent`, `shouldBlockForUpdate` in `app/src/platform/appUpdate.ts`; `release.yml` "Assert the app's Android floor matches minSdkVersion" |

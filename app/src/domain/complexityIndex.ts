@@ -257,14 +257,21 @@ export function kingDanger(pos: Position, color: CColor): number {
  * With a single legal move S_narrow = 0 (no choice → no corridor to miss). Terminal positions
  * (no legal moves) get S_narrow = S_vol = 0.
  */
-export function computePci(fen: string, analysis: PciAnalysis): PciBreakdown {
+export function computePci(
+  fen: string,
+  analysis: PciAnalysis,
+  opts: { requireMultiPv?: boolean } = {},
+): PciBreakdown {
   const pos = positionFromFen(fen);
   const legalCount = [...pos.allDests().values()].reduce((n, s) => n + s.size(), 0);
   const deepLines = analysis.deep.lines;
   let narrow = 0;
   if (legalCount >= 2) {
-    if (deepLines.length < 2) throw new Error('computePci: deep analysis needs MultiPV ≥ 2');
-    narrow = Math.min(100, 2.8 * Math.max(0, winProb(lineCp(deepLines[0]!)) - winProb(lineCp(deepLines[1]!))));
+    if (deepLines.length < 2) {
+      if (opts.requireMultiPv ?? true) throw new Error('computePci: deep analysis needs MultiPV ≥ 2');
+    } else {
+      narrow = Math.min(100, 2.8 * Math.max(0, winProb(lineCp(deepLines[0]!)) - winProb(lineCp(deepLines[1]!))));
+    }
   }
   const counts = tensionCounts(pos);
   const tension = Math.min(100, 12 * counts.checks + 10 * counts.captures + 15 * counts.hangingOrPinned);

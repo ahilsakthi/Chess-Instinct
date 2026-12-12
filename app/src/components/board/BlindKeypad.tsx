@@ -29,8 +29,10 @@ export function BlindKeypad({ fen, disabled, onSubmit }: { fen: string; disabled
         <button type="button" className="key" disabled={disabled} onClick={() => add('x')}>x</button>
         <button type="button" className="key" disabled={disabled} onClick={() => add('=')}>=</button>
         <button type="button" className="key" disabled={disabled} onClick={() => add('O-O')}>O-O</button>
+        <button type="button" className="key" disabled={disabled} onClick={() => add('O-O-O')}>O-O-O</button>
         {FILES.map((k) => <button key={k} type="button" className="key" disabled={disabled} onClick={() => add(k)}>{k}</button>)}
         {RANKS.map((k) => <button key={k} type="button" className="key" disabled={disabled} onClick={() => add(k)}>{k}</button>)}
+        <button type="button" className="key" disabled={disabled || !text} onClick={() => { setText((t) => t.slice(0, -1)); setError(null); }} aria-label="Backspace">⌫</button>
         <button type="button" className="key key-wide" disabled={disabled || !text} onClick={() => setText('')} aria-label="Clear typed text">Clear</button>
       </div>
     </div>

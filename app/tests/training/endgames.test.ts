@@ -5,6 +5,7 @@ import type { Db } from '../../src/shared/platform';
 import type { TablebasePort, TablebaseResult } from '../../src/shared/ports';
 import { freshDb } from '../shared/testDb';
 import { FakeTime } from './helpers';
+import { legalUcis,playUci,positionFromFen } from '../../src/domain/drawRules';
 
 const KQK = '8/8/8/4k3/8/8/8/4K2Q w - - 0 1';
 
@@ -25,6 +26,7 @@ async function addMove(db: Db, gameId: string, ply: number, side: 'WHITE' | 'BLA
   await db.run(
     `INSERT INTO game_moves (id, game_id, ply, side, fen_before, fen_after, uci, san, phase, eval_before_cp) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [`${gameId}-${ply}`, gameId, ply, side, before, after, uci, uci, extra.phase ?? null, extra.evalBefore ?? null]);
+  await db.run('UPDATE games SET current_fen=? WHERE id=?',[after,gameId]);
 }
 
 class FakeTb implements TablebasePort {
@@ -40,7 +42,7 @@ describe('curriculum (FR-END-01)', () => {
     // (The shipped bundle now carries real Syzygy MATCH rows, which this test adds back one at a time below.)
     await db.run('DELETE FROM tablebase_verified');
     const c = await eg.curriculum(db);
-    expect(c.length).toBe(40);
+    expect(c.length).toBe(41);
     expect(c.every((p) => p.verification === 'ENGINE' && p.verificationLabel === 'Engine/literature-verified')).toBe(true);
     expect(c[0]!.order).toBe(0.01); // the rules band (content/rules) sorts before the endgame band
     await db.run("INSERT INTO tablebase_verified (fen_normalized, wdl, dtz, best_moves, verified_at) VALUES (?, 2, 19, '[]', 'x')", ['8/8/8/4k3/8/8/8/4K2Q w - -']);
@@ -84,22 +86,33 @@ describe('decomposition (FR-END-03)', () => {
     expect(steps[2]!.fen).toBe(ENDING);
   });
 
-  it('comes from his own games (repertoire ECOs first) and advances as steps are played', async () => {
+  it('skips unverified stripped results instead of copying the full position win claim', async () => {
     const db = await setup();
     await addGame(db, { id: 'g1', source: 'LICHESS_IMPORT', start: 'x', result: '1/2-1/2', eco: 'B12' });
     await addMove(db, 'g1', 59, 'WHITE', ENDING, ENDING, 'g1f1', { phase: 'ENDGAME', evalBefore: 220 });
     const first = (await eg.decompositionNext(db))!;
-    expect(first).toMatchObject({ sourceId: 'g1:59', index: 0, goal: 'WIN', fen: '6k1/5ppp/8/8/8/8/5PPP/6K1 w - - 0 30' });
+    expect(first).toMatchObject({ sourceId: 'g1:59', index: 2, goal: 'WIN', fen: ENDING });
     await addGame(db, { id: 'p1', source: 'IN_APP_ENDGAME', start: first.fen, result: '1-0' });
-    expect((await eg.decompositionNext(db))!.index).toBe(1);
+    expect(await eg.decompositionNext(db)).toBeNull();
+  });
+
+  it('uses each stripped position own exact result, even when the full position was winning', async () => {
+    const db = await setup(), fen = '3r2k1/7p/8/8/8/2N5/7P/3R2K1 w - - 0 30';
+    await addGame(db, { id: 'own', source: 'LICHESS_IMPORT', start: 'x', result: '1-0' });
+    await addMove(db, 'own', 59, 'WHITE', fen, fen, 'g1f1', { phase: 'ENDGAME', evalBefore: 220 });
+    const stripped = eg.stripTo(fen, [])!;
+    await db.run("INSERT INTO tablebase_verified (fen_normalized,wdl,dtz,best_moves,verified_at) VALUES (?,0,0,'[]','x')", [stripped.split(' ').slice(0,4).join(' ')]);
+    expect(await eg.decompositionNext(db)).toMatchObject({ index: 0, goal: 'DRAW', fen: stripped });
   });
 });
 
 describe('practical sparring metrics (FR-END-04)', () => {
   it('conversion speed, fortress holds and 50-move awareness are stored per game and summarised', async () => {
     const db = await setup();
-    await addGame(db, { id: 'w1', source: 'IN_APP_ENDGAME', start: KQK, result: '1-0', termination: 'CHECKMATE' });
-    for (let i = 1; i <= 9; i++) await addMove(db, 'w1', i, i % 2 ? 'WHITE' : 'BLACK', KQK, `8/8/8/4k3/8/8/8/4K2Q ${i % 2 ? 'b' : 'w'} - - ${i} 1`, 'h1h2');
+    await addGame(db, { id: 'w1', source: 'IN_APP_ENDGAME', start: KQK, result: '1-0', termination: 'RESIGNATION',status:'ACTIVE' });
+    let fen=KQK;
+    for (let i = 1; i <= 9; i++) {const uci=legalUcis(positionFromFen(fen))[0]!,after=playUci(fen,uci);await addMove(db,'w1',i,i%2?'WHITE':'BLACK',fen,after,uci);fen=after;}
+    await db.run("UPDATE games SET status='COMPLETED' WHERE id='w1'");
     const m = (await eg.recordSparringMetrics(db, 'w1'))!;
     expect(m).toMatchObject({ goal: 'WIN', outcome: 'WIN', converted: true, conversionMoves: 5, fiftyMoveRisk: false });
     const drawLesson = (await eg.curriculum(db)).find((p) => p.goal === 'DRAW')!;

@@ -23,7 +23,7 @@ test('Train > a card with nothing due is not a button', async () => {
   s.training.journal.due = async () => [];
   render(<App services={s} />);
   fireEvent.click(within(screen.getByRole('navigation', { name: 'Main' })).getByRole('button', { name: 'Train' }));
-  await screen.findByText(/No mistake from your games is due/);
+  await screen.findByText(/No mistakes due/);
   expect(screen.queryByRole('button', { name: /After games/ })).toBeNull();
-  expect(screen.getByText(/Game history/)).toBeTruthy();
+  expect(screen.getByRole('button', {name: 'Game history'})).toBeTruthy();
 });

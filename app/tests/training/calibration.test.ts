@@ -1,7 +1,7 @@
 // FR-PLAY-01, FR-PLAY-03, BRD §3.8
 import { describe, expect, it } from 'vitest';
 import { freshDb } from '../shared/testDb';
-import { FakeTime, insertGame, seqIds } from './helpers';
+import { FakeTime, insertGame, insertSparringGame, seqIds } from './helpers';
 import {
   completeCalibration, eloExpected, estimatePuzzleRating, estimateRatingFromGames, getProfile, isMonthlyRecalibrationDue, monthlyRecalibration,
   nextAssessmentCap, provisionalRating, puzzleTestK, readSettings, recordAssessmentGame, startCalibration, submitOpeningRecall, submitPuzzleTest, DEFAULT_PROTOCOL,
@@ -66,7 +66,7 @@ describe('calibration runs', () => {
     const baseline = p.baseline_started_at;
     time.advanceDays(31);
     expect(await isMonthlyRecalibrationDue(db, time)).toBe(true);
-    for (let i = 0; i < 4; i++) await insertGame(db, { id: `m${i}`, cap: 1900, result: '1-0', completedAt: time.nowIso() });
+    for (let i = 0; i < 4; i++) await insertSparringGame(db, { id: `m${i}`, cap: 1900, result: '1-0', at: time.nowIso() });
     const m = await monthlyRecalibration(db, ids, time);
     expect(m.gamesUsed).toBe(4);
     expect(m.rating).toBeGreaterThan(res.rating);

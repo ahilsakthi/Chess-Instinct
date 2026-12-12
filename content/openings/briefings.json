@@ -281,7 +281,7 @@
         "bad_trades": ["Giving up your light-squared bishop: you need it for the kingside attack", "Opening the queenside yourself"],
         "opponent_threats": ["c4-c5 opening the c-file", "A knight landing on c4 or b5 hitting d6 and c7", "f2-f3 and g2-g4 to block your attack"],
         "king_safety": "Your king is behind the g7-bishop; keep it there and attack — passive defence loses this race.",
-        "target_endgame": "Few endgames arise; if they do, a good dark-squared bishop and the e5 square favour Black."
+        "target_endgame": "After the queens are traded, compare the pawn structure and piece activity again. The g7-bishop can be blocked by its own central pawns; it is not automatically a good bishop."
       },
       "positions": [
         {
@@ -477,7 +477,7 @@
         "ideal_piece_squares": ["knights: c6 and e4, with the e4-knight supported by d5", "dark-squared bishop: e7 or d6", "light-squared bishop: f5 or e6", "rooks: e8 and d8 behind the centre"],
         "good_trades": ["Trading your e4-knight when it removes White's most active piece", "Swapping light-squared bishops on d3 when White's bishop is the stronger one"],
         "bad_trades": ["Giving up the d5-pawn's support (the knight on f6 or e4) without a plan", "Trading queens early when White has the safer king"],
-        "opponent_threats": ["c2-c4 to attack d5 and break open the centre", "a rook on the e-file, pressing against your e7-bishop", "the queen going to b3, hitting b7 and the b4-knight"],
+        "opponent_threats": ["c2-c4 to attack d5 and break open the centre", "a rook on the e-file, pressing against your e7-bishop", "the queen going to b3 to attack the b4-knight; pressure on b7 needs the b-file to open"],
         "king_safety": "Castle short quickly. The structure is very solid; the only danger is White gaining time with attacks on your pieces while your king is still in the centre.",
         "target_endgame": "Equal, solid endgames. Your sound pawn on d5 and active pieces make them hard for White to win."
       },
@@ -510,7 +510,7 @@
         "ideal_piece_squares": ["dark-squared bishop: g7, aimed at the centre and the c3-pawn", "queen: a5 or c7, pressing c3 and the d4-pawn", "knights: c6 and f6/d7", "rooks: c8 and d8"],
         "good_trades": ["Trading the dark-squared bishops if it leaves White's pawn centre without support", "Exchanging queens on d2 or a5 when White's centre is left weaker than yours"],
         "bad_trades": ["Letting White keep a strong centre while you trade your g7-bishop", "Opening the kingside before your pieces have attacked the d4-pawn"],
-        "opponent_threats": ["The d4-d5 push, gaining space and shutting out the g7-bishop", "Bishop pins on g4, or a bishop on h6, to trade your key bishop", "A rook on the b-file, attacking your b7-pawn"],
+        "opponent_threats": ["The d4-d5 push, gaining space and shutting out the g7-bishop", "A bishop on g5 pinning the f6-knight, or on h6 offering to trade your g7-bishop", "A rook on the b-file, attacking your b7-pawn"],
         "king_safety": "Castle short behind the g7-bishop. Your king is safe as long as the bishop stays; White's chances come from a quick centre and open files, not from a direct attack.",
         "target_endgame": "Endgames where White's big pawn centre has been traded away and your bishop on the long diagonal dominates."
       },
@@ -543,7 +543,7 @@
         "ideal_piece_squares": ["light-squared bishop: g2 on the long diagonal", "knights: c3 and f3, later d2 or e4", "rooks: b1 for the b-pawn push, then c1 or d1", "queen: c2 or a4 after the centre opens"],
         "good_trades": ["Trading off Black's c6-knight (a main guard of e5) when it leaves the e5-pawn loose", "Exchanging pieces when you hold the queenside space advantage"],
         "bad_trades": ["Giving up the Bg2 for a knight, since it is your best piece", "Trading both c3-knight and f3-knight without a clear gain"],
-        "opponent_threats": ["...f5 and ...e4 to gain space and drive the f3-knight away", "a bishop pin on g4 and a capture on f3 to damage your kingside pawns", "...f5 and ...e4 together, cramping your pieces"],
+        "opponent_threats": ["...f5 and ...e4 to gain space and drive the f3-knight away", "a bishop pin on g4 and a capture on f3 to damage your kingside pawns", "The ...d5 break, opening the centre when Black has prepared it"],
         "king_safety": "Castle short; the bishop on g2 and the g3-pawn make a compact shelter. Avoid weakening the kingside with early pawn pushes.",
         "target_endgame": "Slightly better endgames where White's queenside space and long-diagonal bishop give a small, lasting edge."
       },

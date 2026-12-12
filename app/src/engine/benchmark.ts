@@ -54,24 +54,30 @@ export function budgetsFromNps(nps: number): DeviceBudgets['perMode'] {
 
 /** PROPOSED hash sizing: 16 MB per GB of RAM above 2 GB, clamped 16..256 MB. */
 export function hashForMemory(gb: number): number {
+  if (!Number.isFinite(gb)) return 32; // D-19 4 GB default
   return Math.max(16, Math.min(256, Math.round((gb - 2) * 16)));
 }
 
 export async function runBenchmark(engine: OptionedEngine, opts: BenchmarkOptions = {}): Promise<DeviceBudgets> {
   const time = opts.time ?? systemTime;
   const nodes = opts.nodes ?? 2_000_000;
-  const cores = Math.max(1, opts.cores ?? 1);
-  // PROPOSED: leave one core for the UI thread on phones with ≥ 4 cores.
-  const threads = cores >= 4 ? cores - 1 : 1;
+  const rawCores = opts.cores ?? 1;
+  const cores = Number.isFinite(rawCores) ? Math.max(1, Math.floor(rawCores)) : 1;
+  // PROPOSED: leave one core for the UI thread on phones with ≥ 4 cores; cap at 4 (B-26).
+  const threads = Math.min(4, cores >= 4 ? cores - 1 : 1);
   const hashMb = hashForMemory(opts.deviceMemoryGb ?? 4);
+  const maxMs = opts.maxMs ?? 10_000;
   const t0 = time.nowMs();
-  const res = await engine.analyseWith(opts.fen ?? BENCH_FEN, { nodes, movetimeMs: opts.maxMs ?? 10_000, multiPv: 1 },
-    { UCI_LimitStrength: false });
+  // B-26: always measure single-threaded (Threads: 1) so re-running the benchmark never double-counts threads.
+  const res = await engine.analyseWith(opts.fen ?? BENCH_FEN, { nodes, movetimeMs: maxMs, multiPv: 1 },
+    { UCI_LimitStrength: false, Threads: 1 });
   const elapsed = Math.max(1, time.nowMs() - t0);
-  const searched = res.nodes ?? nodes;
-  // Single-thread measurement scaled by threads (PROPOSED 0.7 efficiency per extra thread).
+  const hasNodes = typeof res.nodes === 'number' && Number.isFinite(res.nodes) && res.nodes >= 0;
+  const searched = hasNodes ? res.nodes! : (elapsed >= maxMs ? 0 : nodes);
   const nps1 = (searched * 1000) / elapsed;
-  const nps = Math.round(nps1 * (1 + 0.7 * (threads - 1)));
+  // Single-threaded WASM never scales across CPU cores; only native multi-thread scales (0.7 efficiency per extra thread).
+  const scale = res.engine === 'STOCKFISH_NATIVE' ? 1 + 0.7 * (threads - 1) : 1;
+  const nps = Math.round(nps1 * scale);
 
   let lc0Enabled = false;
   if (opts.lc0Probe) {

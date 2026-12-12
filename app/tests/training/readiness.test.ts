@@ -22,12 +22,14 @@ describe('KPI computation', () => {
     const rep = await createRepertoire(db, ids, time, { name: 'r', color: 'WHITE', coverage: 'WHITE_ALL', arsenalType: 'CLASSICAL_PRIMARY' });
     await importRepertoirePgn(db, ids, time, rep, '1. e4 e5 2. Nf3 *');
     const [e4, , nf3] = await getRepertoireNodes(db, rep);
+    await db.run('UPDATE repertoire_nodes SET last_reviewed_at = ?', [time.nowIso()]); // already taught before the recall measurement
     time.advanceDays(1);
     await reviewNode(db, ids, time, e4!.id, 'e2e4');
     await reviewNode(db, ids, time, nf3!.id, 'b1c3');
-    await insertGame(db, { id: 'a', completedAt: time.nowIso(), eval15: 0.2, clock15: 70, middlegameBlunders: 2 });
+    await insertGame(db, { id: 'a', completedAt: time.nowIso(), eval15: 0.2, clock15: 70, middlegameBlunders: 2,active:true });
     await insertGame(db, { id: 'b', completedAt: time.nowIso(), eval15: -1.2, clock15: 70, middlegameBlunders: 0 });
-    await db.run("INSERT INTO game_moves (id, game_id, ply, side, fen_before, fen_after, uci, san, time_flag) VALUES ('m1', 'a', 1, 'WHITE', 'x', 'y', 'e2e4', 'e4', 'IMPULSIVE_BLITZ')");
+    await db.run("INSERT INTO game_moves (id, game_id, ply, side, fen_before, fen_after, uci, san, time_flag) VALUES ('m1', 'a', 1, 'WHITE', 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1', 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1', 'e2e4', 'e4', 'IMPULSIVE_BLITZ')");
+    await db.run("UPDATE games SET status='COMPLETED' WHERE id='a'");
     for (const [i, r] of [1600, 1610, 1630].entries()) await db.run("INSERT INTO rating_history (id, source, rating, recorded_at) VALUES (?, 'LICHESS_RAPID', ?, ?)", [`r${i}`, r, new Date(time.nowMs() - (20 - i * 10) * 86_400_000).toISOString()]);
     const k = Object.fromEntries((await computeKpis(db, { fromIso: start, toIso: time.nowIso() })).map((x) => [x.kpiId, x]));
     expect(k['BO-01']).toMatchObject({ value: 50, sampleSize: 2 });
@@ -69,7 +71,7 @@ describe('baseline & Day-30 recalibration', () => {
       { kpi_id: 'BO-03', status: 'ACTIVE', target_value: 1.5, baseline_value: 2 },
     ]);
     expect((await db.get<{ status: string }>("SELECT status FROM kpi_targets WHERE kpi_id = 'BO-02' AND set_by = 'SPEC_DEFAULT'"))!.status).toBe('SUPERSEDED');
-    expect((await db.get<{ status: string }>("SELECT status FROM kpi_targets WHERE kpi_id = 'BO-01'"))!.status).toBe('BASELINING');
+    expect((await db.get<{ status: string }>("SELECT status FROM kpi_targets WHERE kpi_id = 'BO-01'"))!.status).toBe('ACTIVE');
     const audit = await db.get<{ detail: string }>("SELECT detail FROM audit_log WHERE event = 'KPI_DAY30_RECALIBRATION'");
     expect(JSON.parse(audit!.detail).rejected).toContain('BO-01');
     expect((await currentTargets(db))['BO-03']!.target_value).toBe(1.5);
@@ -88,10 +90,10 @@ describe('Readiness Index', () => {
     expect(readinessIndex([{ kpiId: 'BO-01', value: 90, sampleSize: 1 }, { kpiId: 'BO-08', value: 0, sampleSize: 0 }], {})).toBe(100);
     expect(readinessIndex([{ kpiId: 'BO-01', value: 45, sampleSize: 1 }], {})).toBe(50);
     expect(kpiScore(KPI_SPECS['BO-06'], 1, 0)).toBe(0.5);
-    expect(kpiScore(KPI_SPECS['BO-10'], -25, 0)).toBe(0.5);
+    expect(kpiScore(KPI_SPECS['BO-10'], -25, 0)).toBe(0.25);
     const { db, time } = await calibrated();
     const rep = await readinessReport(db, time);
-    expect(rep.readinessIndex).toBe(100); // only BO-08 has data on day 1
+    expect(rep.readinessIndex).toBeNull(); // a fixed guarantee is not a measured skill
     expect(rep.baseline.inBaseline).toBe(true);
   });
 });

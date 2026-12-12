@@ -10,12 +10,13 @@ import {
 const top2 = (w: Record<PlanModule, number>) => [...PLAN_MODULES].sort((a, b) => w[b] - w[a]).slice(0, 2).sort();
 
 describe('weekly weights', () => {
-  it('opening & middlegame are weighted highest until both are stable', () => {
+  it('balanced practice responds to weak phases without crowding out tactics', () => {
     const unstable = phaseWeights({ openingStable: false, middlegameStable: false });
-    expect(top2(unstable)).toEqual(['MIDDLEGAME', 'OPENING']);
+    expect(top2(unstable)).toEqual(['MIDDLEGAME', 'TACTICS']);
+    expect(unstable.OPENING + unstable.MIDDLEGAME).toBeLessThan(0.5);
     expect(PLAN_MODULES.reduce((a, m) => a + unstable[m], 0)).toBeCloseTo(1, 2);
     const openingOnly = phaseWeights({ openingStable: false, middlegameStable: true });
-    expect([...PLAN_MODULES].sort((a, b) => openingOnly[b] - openingOnly[a])[0]).toBe('OPENING');
+    expect(openingOnly.OPENING).toBeGreaterThan(phaseWeights({ openingStable: true, middlegameStable: true }).OPENING);
     const stable = phaseWeights({ openingStable: true, middlegameStable: true });
     expect(stable.OPENING).toBeLessThan(unstable.OPENING);
     expect(stable.TACTICS).toBeGreaterThan(unstable.TACTICS);
@@ -51,7 +52,7 @@ describe('daily session & plan persistence', () => {
       expect(d.items.reduce((a, i) => a + i.minutes, 0)).toBe(75);
     }
     const focus = plan.days.filter((d) => d.focus).map((d) => d.focus);
-    expect(focus.filter((f) => f === 'OPENING' || f === 'MIDDLEGAME').length).toBeGreaterThanOrEqual(4);
+    expect(focus.filter((f) => f === 'TACTICS' || f === 'ENDGAME').length).toBeGreaterThanOrEqual(3);
     const again = await generateWeeklyPlan(db, ids, time);
     expect(again.planId).toBe(planId); // regenerated in place (week_start UNIQUE)
     const s = await todaySession(db, ids, time);

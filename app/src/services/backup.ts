@@ -3,9 +3,13 @@
 import { Chess, isNormal, parseUci } from 'chessops';
 import { normalizeMove } from 'chessops/chess';
 import { makeFen, parseFen } from 'chessops/fen';
+import { makeSan } from 'chessops/san';
 import { SCHEMA_VERSION, migrate } from '../data/migrate';
 import { AuditLogRepo } from '../data/repositories/auditLogRepo';
 import type { Db, IdSource, SecretStore, TimeSource } from '../shared/platform';
+import { BOT_PRESETS } from '../domain/practice';
+import { analysisMatchesSource, readStudyEvaluationDetails } from '../domain/analysisLab';
+import { readStudyMarks } from '../domain/studyMarks';
 
 /** SecretStore key of the Lichess OAuth token (Android Keystore-backed in production). */
 export const LICHESS_TOKEN_KEY = 'lichess_token';
@@ -25,7 +29,8 @@ export interface BackupFile { bytes: Uint8Array; dbBytes: Uint8Array; manifest: 
 
 export type BackupErrorCode =
   | 'TOKEN_IN_DATABASE' | 'SCHEMA_VERSION_MISMATCH' | 'BACKUP_INVALID' | 'BACKUP_CHECKSUM_MISMATCH' | 'BACKUP_CHECKSUM_MISSING'
-  | 'ACTIVE_GAME_IN_PROGRESS' | 'ACTIVE_GAME_IN_BACKUP' | 'BACKUP_INCONSISTENT';
+  | 'ACTIVE_GAME_IN_PROGRESS' | 'ACTIVE_GAME_IN_BACKUP' | 'BACKUP_INCONSISTENT'
+  | 'BACKUP_ACCOUNT_MISMATCH' | 'LEGACY_BACKUP_CHOICE' | 'NATIVE_ACCOUNT_MISMATCH' | 'ACCOUNT_RESTORE_REQUIRED';
 export class BackupError extends Error {
   constructor(readonly code: BackupErrorCode, message: string) { super(message); this.name = 'BackupError'; }
 }
@@ -44,6 +49,14 @@ export interface BackupServiceDeps {
 
 /** `restoredActiveGameId` is always null: a backup holding an ACTIVE game is rejected (kept for API compatibility). */
 export interface RestoreResult { schemaVersion: number; tableCounts: Record<string, number>; restoredActiveGameId: string | null; }
+export interface RestoreOptions {
+  preserveCloudTables?: boolean;
+  bindPlayerId?: string;
+  assertTargetUnchanged?: (tx: Db) => Promise<void>;
+  manualAccount?: { playerId: string; adoptLegacyData?: boolean };
+  /** Credential cleanup runs only after all source/account checks, outside the DB write transaction. */
+  beforeApply?: () => Promise<void>;
+}
 
 export interface DeleteAllOptions {
   /**
@@ -93,7 +106,10 @@ function positionOf(fen: string): Chess | null {
 
 /** Replays one game's moves; returns a problem description or null. Exported for tests. */
 export function checkGameMoves(startingFen: string, currentFen: string, moves: MoveRow[]): string | null {
-  if (moves.length === 0) return null;
+  if (moves.length === 0) {
+    const start = positionOf(startingFen), current = positionOf(currentFen);
+    return !start || !current || makeFen(start.toSetup()) !== makeFen(current.toSetup()) ? 'empty game has inconsistent positions' : null;
+  }
   let prevAfter: string | null = null;
   for (let i = 0; i < moves.length; i++) {
     const m = moves[i]!;
@@ -124,6 +140,110 @@ async function firstInconsistentGame(src: Db): Promise<{ gameId: string; problem
       'SELECT game_id, ply, side, fen_before, fen_after, uci FROM game_moves WHERE game_id = ? ORDER BY ply', [g.id]);
     const problem = checkGameMoves(String(g.starting_fen), String(g.current_fen), moves);
     if (problem) return { gameId: g.id, problem };
+  }
+  return null;
+}
+
+/** Cloud/manual imports must prove the legality of user-owned study branches and exercise answers too. */
+async function inconsistentResearch(src: Db): Promise<string | null> {
+  for (const node of await src.all<{marks_json:string|null}>('SELECT marks_json FROM analysis_nodes')) {
+    try { readStudyMarks(node.marks_json); } catch { return 'Analysis study contains invalid board marks'; }
+  }
+  const lineIsLegal = (fen: string, raw: unknown): boolean => {
+    const pos = positionOf(fen);
+    if (!pos || !Array.isArray(raw)) return false;
+    for (const uci of raw) {
+      const parsed = typeof uci === 'string' ? parseUci(uci) : undefined;
+      if (!parsed || !isNormal(parsed)) return false;
+      const move = normalizeMove(pos, parsed); if (!pos.isLegal(move)) return false; pos.play(move);
+    }
+    return true;
+  };
+  for (const study of await src.all<{ id: string; root_fen: string }>('SELECT id,root_fen FROM analysis_studies')) {
+    const nodes = await src.all<{ id: string; study_id: string; parent_id: string | null; uci: string | null; san: string | null; fen: string }>('SELECT id,study_id,parent_id,uci,san,fen FROM analysis_nodes WHERE study_id=?', [study.id]);
+    const roots = nodes.filter((node) => node.parent_id === null), byId = new Map(nodes.map((node) => [node.id, node]));
+    if (roots.length !== 1 || roots[0]!.fen !== study.root_fen || !positionOf(study.root_fen)) return 'Analysis study has an invalid root';
+    for (const node of nodes) {
+      if (node.parent_id === null) continue;
+      const parent = byId.get(node.parent_id), pos = parent ? positionOf(parent.fen) : null;
+      const parsed = node.uci ? parseUci(node.uci) : undefined;
+      if (!pos || !parsed || !isNormal(parsed)) return 'Analysis study has an invalid branch';
+      const move = normalizeMove(pos, parsed);
+      if (!pos.isLegal(move) || makeSan(pos, move) !== node.san) return 'Analysis study has an illegal move';
+      pos.play(move);
+      if (makeFen(pos.toSetup()) !== node.fen) return 'Analysis study position differs from its move';
+      const seen = new Set([node.id]); let ancestor = parent;
+      while (ancestor?.parent_id) { if (seen.has(ancestor.id)) return 'Analysis study has a cyclic branch'; seen.add(ancestor.id); ancestor = byId.get(ancestor.parent_id); }
+      if (!ancestor || ancestor.id !== roots[0]!.id) return 'Analysis study branch does not reach its root';
+    }
+  }
+  for (const exercise of await src.all<{ fen: string; solution_uci: string; source_node_id: string | null; source_study_id: string | null }>('SELECT fen,solution_uci,source_node_id,source_study_id FROM custom_exercises')) {
+    let solution: unknown; try { solution = JSON.parse(exercise.solution_uci); } catch { return 'Custom exercise has an unreadable answer'; }
+    if (!Array.isArray(solution) || !solution.length || !lineIsLegal(exercise.fen, solution)) return 'Custom exercise has an illegal answer';
+    if (exercise.source_node_id) {
+      const source = await src.get<{ fen: string; study_id: string }>('SELECT fen,study_id FROM analysis_nodes WHERE id=?', [exercise.source_node_id]);
+      if (!source || source.fen !== exercise.fen || exercise.source_study_id && source.study_id !== exercise.source_study_id) return 'Custom exercise belongs to a different study position';
+    }
+  }
+  for (const evaluation of await src.all<{ fen: string; source: string; pv_uci: string; evaluation_details: string | null; cp: number | null; mate: number | null; depth: number }>(
+    'SELECT n.fen,e.source,e.pv_uci,e.evaluation_details,e.cp,e.mate,e.depth FROM study_evaluations e JOIN analysis_nodes n ON n.id=e.node_id')) {
+    let pv: unknown; try { pv = JSON.parse(evaluation.pv_uci); } catch { return 'Study evaluation has an unreadable line'; }
+    if (!lineIsLegal(evaluation.fen, pv)) return 'Study evaluation has an illegal line';
+    if (evaluation.evaluation_details !== null) {
+      try {
+        const details = readStudyEvaluationDetails(evaluation.evaluation_details, evaluation.fen), first = details.lines[0]!;
+        if (!analysisMatchesSource(details.engine, evaluation.source) || first.cp !== evaluation.cp || first.mate !== evaluation.mate
+          || first.depth !== evaluation.depth || JSON.stringify(first.pvUci) !== JSON.stringify(pv)) return 'Study evaluation details do not match its saved score or source';
+      } catch { return 'Study evaluation has an invalid candidate line'; }
+    }
+  }
+  return null;
+}
+
+/** Only historical imports may bypass the two live-registration INSERT checks, inside a caller-owned transaction. */
+export async function withRestoreInsertGuards<T>(db: Db, work: () => Promise<T>): Promise<T> {
+  const guards = await db.all<{ name: string; sql: string }>("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND name IN ('trg_casual_register','trg_casual_branch_plan','trg_completed_local_no_append','trg_local_register')");
+  const removed: typeof guards = [];
+  try {
+    for (const guard of guards) { await db.exec(`DROP TRIGGER ${q(guard.name)}`); removed.push(guard); }
+    return await work();
+  } finally { for (const guard of removed) await db.exec(guard.sql); }
+}
+
+/** Sealed casual branches remain history: verify their removed moves too, not just the surviving mainline. */
+async function firstInconsistentCasualArchive(src: Db): Promise<{ gameId: string; problem: string } | null> {
+  const plays = await src.all<Record<string, unknown>>('SELECT c.*,g.source,g.starting_fen,g.player_color,g.time_control_increment_sec FROM casual_play c JOIN games g ON g.id=c.game_id');
+  const bots = new Set(BOT_PRESETS.map((bot) => bot.id));
+  for (const play of plays) {
+    const gameId = String(play.game_id);
+    const bad = (problem: string) => ({ gameId, problem });
+    if (play.source !== 'IN_APP_COACHING' || !bots.has(String(play.bot_id)) || !Number.isInteger(play.hint_uses) || Number(play.hint_uses) < Number(play.free_hint_used)) return bad('invalid casual-game allowances');
+    const branches = await src.all<Record<string, unknown>>('SELECT * FROM casual_branches WHERE game_id=?', [gameId]);
+    if (branches.length > 3) return bad('more than three casual branches');
+    for (const branch of branches) {
+      if (branch.state !== 'DONE') return bad('unfinished casual branch');
+      let archive: { game?: Record<string, unknown>; moves?: Array<MoveRow & { id?: string }>; autopsies?: Record<string, unknown>[]; journals?: Record<string, unknown>[]; attempts?: Record<string, unknown>[]; linkedMoves?: Record<string, unknown>[] };
+      try { archive = JSON.parse(String(branch.branch_json)); } catch { return bad('unreadable casual archive'); }
+      const moves = archive?.moves;
+      const oldGame = archive?.game;
+      if (!Array.isArray(moves) || moves.length < 1 || moves.length > 2 || !oldGame || oldGame.id !== gameId || oldGame.source !== play.source || oldGame.player_color !== play.player_color || oldGame.starting_fen !== play.starting_fen || oldGame.current_fen !== branch.original_fen) return bad('casual archive identity differs');
+      const target = Number(branch.target_ply), from = Number(branch.from_ply);
+      if (!Number.isInteger(target) || target < 0 || !Number.isInteger(from) || from - target !== moves.length || moves[0]?.side !== play.player_color || moves.some((move, index) => move.game_id !== gameId || move.ply !== target + index + 1 || typeof move.id !== 'string')) return bad('casual archive plies differ');
+      const ids = new Set(moves.map((move) => move.id));
+      if (ids.size !== moves.length) return bad('duplicate archived move IDs');
+      const problem = checkGameMoves(String(branch.target_fen), String(branch.original_fen), moves.map((move, index) => ({ ...move, ply: index + 1 })));
+      if (problem) return bad(`casual archive: ${problem}`);
+      if (oldGame.white_clock_ms !== branch.original_white_ms || oldGame.black_clock_ms !== branch.original_black_ms) return bad('casual archive clocks differ');
+      for (const side of ['white', 'black']) {
+        const original = Number(branch[`original_${side}_ms`]), remaining = Number(branch[`target_${side}_ms`]);
+        const credits = moves.filter((move) => move.side === side.toUpperCase()).length * Number(play.time_control_increment_sec) * 1000;
+        if (!Number.isFinite(original) || !Number.isFinite(remaining) || remaining < 0 || remaining > original - credits) return bad('casual archive refunded clock time');
+      }
+      if (![archive.autopsies, archive.journals, archive.attempts, archive.linkedMoves].every(Array.isArray)) return bad('casual archive dependencies are missing');
+      if (archive.autopsies!.some((row) => !ids.has(String(row.game_move_id))) || archive.journals!.some((row) => !ids.has(String(row.source_game_move_id)))) return bad('casual archive refers to another move');
+      const journalIds = new Set(archive.journals!.map((row) => row.id));
+      if (archive.attempts!.some((row) => !journalIds.has(row.journal_id)) || archive.linkedMoves!.some((row) => !ids.has(String(row.linked_terminal_move_id)))) return bad('casual archive has broken progress links');
+    }
   }
   return null;
 }
@@ -222,34 +342,50 @@ export class BackupService {
     this.audit = new AuditLogRepo(deps.db);
   }
 
+  /** Called only after the platform's actual save/share hand-off returned ok===true. */
+  async confirmExported(manifest?: Pick<BackupManifest,'sha256' | 'createdAt'>): Promise<{ savedAt:string }> {
+    const savedAt=this.time.nowIso();
+    await this.audit.insert(this.ids.newId(),'BACKUP_EXPORTED',{ confirmed:true,...(manifest ? { sha256:manifest.sha256,sourceCreatedAt:manifest.createdAt } : {}) },savedAt);
+    return { savedAt };
+  }
+  async lastSuccessfulExport(): Promise<{ savedAt:string } | null> {
+    const row=await this.db.get<{ created_at:string }>("SELECT created_at FROM audit_log WHERE event='BACKUP_EXPORTED' AND json_extract(detail,'$.confirmed')=1 ORDER BY created_at DESC,id DESC LIMIT 1");
+    return row ? { savedAt:row.created_at } : null;
+  }
+
   /**
    * Whole-database backup. Throws TOKEN_IN_DATABASE if the Lichess token appears anywhere in the file, and
    * ACTIVE_GAME_IN_PROGRESS while a game is ACTIVE: a mid-game backup restored later would be a takeback
    * (Invariant 2), so the only way to get a backup is to finish or resign first.
    */
   async exportBackup(): Promise<BackupFile> {
-    const active = await this.db.get<{ id: string }>("SELECT id FROM games WHERE status = 'ACTIVE'");
+    return this.db.exclusive(async (db) => {
+    const audit = new AuditLogRepo(db);
+    const active = await db.get<{ id: string }>("SELECT id FROM games WHERE status = 'ACTIVE'");
     if (active) {
       try {
-        await this.audit.insert(this.ids.newId(), 'BACKUP_EXPORT_REJECTED', { reason: 'ACTIVE_GAME_IN_PROGRESS', gameId: active.id }, this.time.nowIso());
+        await audit.insert(this.ids.newId(), 'BACKUP_EXPORT_REJECTED', { reason: 'ACTIVE_GAME_IN_PROGRESS', gameId: active.id }, this.time.nowIso());
       } catch { /* never mask the real error */ }
       throw new BackupError('ACTIVE_GAME_IN_PROGRESS', 'Finish or resign the game first: backups are not allowed while a game is in progress');
     }
     const token = await this.secretStore.get(LICHESS_TOKEN_KEY);
     if (token) {
-      const hits = await tablesContaining(this.db, token);
+      const hits = await tablesContaining(db, token);
       if (hits.length) throw new BackupError('TOKEN_IN_DATABASE', `Refusing to back up: the Lichess token was found in ${hits.join(', ')}`);
     }
     const createdAt = this.time.nowIso();
-    await this.audit.insert(this.ids.newId(), 'BACKUP_EXPORTED', { createdAt }, createdAt);
-    const bytes = await this.db.exportBytes();
+    await audit.insert(this.ids.newId(), 'BACKUP_GENERATED', { createdAt }, createdAt);
+    const bytes = await db.exportBytes();
     // Also scan the raw file (covers free pages / leftovers that SQL cannot see).
     if (token && bytesContain(bytes, new TextEncoder().encode(token)))
       throw new BackupError('TOKEN_IN_DATABASE', 'Refusing to back up: the Lichess token was found in the database file');
     const manifest: BackupManifest = {
-      schemaVersion: await userVersion(this.db), createdAt, tableCounts: await tableCounts(this.db), sha256: await sha256Hex(bytes),
+      schemaVersion: await userVersion(db), createdAt, tableCounts: await tableCounts(db), sha256: await sha256Hex(bytes),
     };
-    return { bytes: packBackup(manifest, bytes), dbBytes: bytes, manifest };
+    const packed = packBackup(manifest, bytes);
+    // The bare DB is a view into the returned container, avoiding a second retained whole-file buffer.
+    return { bytes: packed, dbBytes: packed.subarray(packed.length - bytes.length), manifest };
+    });
   }
 
   /**
@@ -261,11 +397,11 @@ export class BackupService {
    * Note: the checksum catches damage, not a deliberately re-signed forgery; the consistency check and the
    * ACTIVE-game rule are what stop a doctored file from rewinding a game.
    */
-  async restoreBackup(fileBytes: Uint8Array, manifestArg?: BackupManifest): Promise<RestoreResult> {
+  async restoreBackup(fileBytes: Uint8Array, manifestArg?: BackupManifest, cloudOptions: RestoreOptions = {}): Promise<RestoreResult> {
     const packed = unpackBackup(fileBytes);
     if (!packed && !startsWith(fileBytes, SQLITE_MAGIC)) {
       await this.reject('BACKUP_INVALID', { reason: 'not a backup file' });
-      throw new BackupError('BACKUP_INVALID', 'Not a Chess Instinct backup file');
+      throw new BackupError('BACKUP_INVALID', 'Not a Chess Boy backup file');
     }
     const manifest = manifestArg ?? packed?.manifest;
     if (!manifest) {
@@ -281,15 +417,26 @@ export class BackupService {
     let src: Db;
     try { src = await this.openBytes(bytes); } catch (e) {
       await this.reject('BACKUP_INVALID', { error: e instanceof Error ? e.message : String(e) });
-      throw new BackupError('BACKUP_INVALID', 'Not a Chess Instinct backup file');
+      throw new BackupError('BACKUP_INVALID', 'Not a Chess Boy backup file');
     }
+    let closeAttempted = false;
     try {
       let found: number;
       try { found = await userVersion(src); } catch (e) {
         await this.reject('BACKUP_INVALID', { error: e instanceof Error ? e.message : String(e) });
-        throw new BackupError('BACKUP_INVALID', 'Not a Chess Instinct backup file');
+        throw new BackupError('BACKUP_INVALID', 'Not a Chess Boy backup file');
       }
       const live = await userVersion(this.db);
+      // The manifest describes the original file, not the temporary copy after migrations add/change tables.
+      if (manifest.schemaVersion !== found) {
+        await this.reject('BACKUP_INVALID', { reason: 'manifest schemaVersion differs', manifest: manifest.schemaVersion, found });
+        throw new BackupError('BACKUP_INVALID', 'Backup manifest does not match its content');
+      }
+      const originalCounts = await tableCounts(src);
+      if (JSON.stringify(Object.entries(originalCounts).sort()) !== JSON.stringify(Object.entries(manifest.tableCounts).sort())) {
+        await this.reject('BACKUP_INVALID', { reason: 'table counts differ from manifest' });
+        throw new BackupError('BACKUP_INVALID', 'Backup content does not match its manifest');
+      }
       // An older backup is not refused: it is upgraded in this temporary copy (never in the live database), so a file made
       // by an earlier version can still be restored and a bad file cannot touch the data already on the phone.
       if (found < SCHEMA_VERSION) {
@@ -312,15 +459,6 @@ export class BackupService {
         await this.reject('BACKUP_INVALID', { reason: 'integrity check failed', fkProblems: fkProblems.length });
         throw new BackupError('BACKUP_INVALID', 'Backup file failed the integrity check');
       }
-      if (manifest.schemaVersion !== found) {
-        await this.reject('BACKUP_INVALID', { reason: 'manifest schemaVersion differs', manifest: manifest.schemaVersion, found });
-        throw new BackupError('BACKUP_INVALID', 'Backup manifest does not match its content');
-      }
-      const counts = await tableCounts(src);
-      if (JSON.stringify(Object.entries(counts).sort()) !== JSON.stringify(Object.entries(manifest.tableCounts).sort())) {
-        await this.reject('BACKUP_INVALID', { reason: 'table counts differ from manifest' });
-        throw new BackupError('BACKUP_INVALID', 'Backup content does not match its manifest');
-      }
       const activeInBackup = await src.get<{ id: string }>("SELECT id FROM games WHERE status = 'ACTIVE'");
       if (activeInBackup) {
         await this.reject('ACTIVE_GAME_IN_BACKUP', { gameId: activeInBackup.id });
@@ -331,6 +469,28 @@ export class BackupService {
         await this.reject('BACKUP_INCONSISTENT', bad);
         throw new BackupError('BACKUP_INCONSISTENT', `Backup failed the game consistency check (game ${bad.gameId}: ${bad.problem})`);
       }
+      const badArchive = await firstInconsistentCasualArchive(src);
+      if (badArchive) {
+        await this.reject('BACKUP_INCONSISTENT', badArchive);
+        throw new BackupError('BACKUP_INCONSISTENT', `Backup failed the casual-game archive check (${badArchive.problem})`);
+      }
+      const invalidLocal = await src.get("SELECT l.game_id FROM local_play l JOIN games g ON g.id=l.game_id WHERE g.source<>'IN_APP_COACHING' OR EXISTS(SELECT 1 FROM casual_play c WHERE c.game_id=l.game_id) LIMIT 1");
+      const invalidWatch = await src.get('SELECT w.id FROM watch_sessions w JOIN analysis_nodes n ON n.id=w.node_id WHERE n.study_id<>w.study_id LIMIT 1');
+      if (invalidLocal || invalidWatch) throw new BackupError('BACKUP_INCONSISTENT', 'Backup contains inconsistent local play or watch-session ownership');
+      const researchProblem = await inconsistentResearch(src);
+      if (researchProblem) throw new BackupError('BACKUP_INCONSISTENT', researchProblem);
+      const checkAccount = async (target: Db): Promise<void> => {
+        // AccountService validates cloud snapshots separately; manual files must prove matching source ownership.
+        if(cloudOptions.preserveCloudTables && !cloudOptions.manualAccount) return;
+        type Owner = { player_id:string; google_subject:string };
+        const ownerSql='SELECT a.player_id,a.google_subject FROM cloud_session s JOIN cloud_accounts a ON a.player_id=s.player_id WHERE s.id=1';
+        const sourceOwner=await src.get<Owner>(ownerSql),targetOwner=await target.get<Owner>(ownerSql);
+        if(sourceOwner && (!targetOwner || sourceOwner.player_id!==targetOwner.player_id || sourceOwner.google_subject!==targetOwner.google_subject)) throw new BackupError('BACKUP_ACCOUNT_MISMATCH','This backup belongs to a different Google account. Sign in to the account that made it.');
+        if(targetOwner && !sourceOwner && !cloudOptions.manualAccount?.adoptLegacyData) throw new BackupError('LEGACY_BACKUP_CHOICE','This backup predates Google sign-in. Confirm that its saved progress should belong to the selected account.');
+        if(targetOwner && !cloudOptions.manualAccount) throw new BackupError('ACCOUNT_RESTORE_REQUIRED','Restore this file through the signed-in account so its Google identity stays safe.');
+        if(cloudOptions.manualAccount && targetOwner?.player_id!==cloudOptions.manualAccount.playerId) throw new BackupError('BACKUP_ACCOUNT_MISMATCH','The selected Google account changed before restoring this backup.');
+      };
+      await checkAccount(this.db);
       const token = await this.secretStore.get(LICHESS_TOKEN_KEY);
       if (token && (await tablesContaining(src, token)).length) {
         await this.reject('TOKEN_IN_DATABASE', {});
@@ -341,18 +501,40 @@ export class BackupService {
         await this.reject('ACTIVE_GAME_IN_PROGRESS', { gameId: active.id });
         throw new BackupError('ACTIVE_GAME_IN_PROGRESS', 'Finish or resign the active game before restoring a backup');
       }
+      await cloudOptions.beforeApply?.();
 
-      await this.db.transaction(async () => {
-        await wipeAllTables(this.db, liveTables);
-        await this.copyAll(src, liveTables);
+      return await this.db.transaction(async (tx) => {
+        // Recheck after acquiring the write lease: a game may have started during validation.
+        if (await tx.get("SELECT id FROM games WHERE status = 'ACTIVE'")) throw new BackupError('ACTIVE_GAME_IN_PROGRESS', 'Finish or resign the active game before restoring a backup');
+        await checkAccount(tx);
+        // Cloud validation is asynchronous: fence local content while holding the same write transaction as the replacement.
+        await cloudOptions.assertTargetUnchanged?.(tx);
+        const preserveCloudTables=cloudOptions.preserveCloudTables || !!cloudOptions.manualAccount;
+        const bindPlayerId=cloudOptions.manualAccount?.playerId ?? cloudOptions.bindPlayerId;
+        const copiedTables = preserveCloudTables ? liveTables.filter((table) => !table.startsWith('cloud_')) : liveTables;
+        await wipeAllTables(tx, copiedTables);
+        await withRestoreInsertGuards(tx, () => this.copyAll(src, copiedTables, tx));
+        if (bindPlayerId) {
+          if (!preserveCloudTables || !(await tx.get('SELECT player_id FROM cloud_accounts WHERE player_id = ?', [bindPlayerId]))) throw new BackupError('BACKUP_INVALID', 'The account for this cloud save is missing');
+          await tx.run('INSERT INTO cloud_session(id,player_id,signed_in) VALUES(1,?,1) ON CONFLICT(id) DO UPDATE SET player_id=excluded.player_id,signed_in=1', [bindPlayerId]);
+        }
         const now = this.time.nowIso();
-        await this.audit.insert(this.ids.newId(), 'BACKUP_RESTORED', {
+        if(cloudOptions.manualAccount) {
+          await tx.run('INSERT INTO cloud_sync_state(player_id,restore_pending) VALUES(?,1) ON CONFLICT(player_id) DO UPDATE SET restore_pending=1',[cloudOptions.manualAccount.playerId]);
+          await tx.run("INSERT INTO cloud_outbox(player_id,operation_key,revision,created_at) VALUES(?,'save',1,?) ON CONFLICT(player_id,operation_key) DO UPDATE SET revision=cloud_outbox.revision+1",[cloudOptions.manualAccount.playerId,now]);
+        }
+        await new AuditLogRepo(tx).insert(this.ids.newId(), 'BACKUP_RESTORED', {
           schemaVersion: found, sha256: sha, sourceCreatedAt: manifest.createdAt ?? null,
         }, now);
+        // Complete the receipt and dispose of the temporary database before committing.
+        // If either fails the transaction must leave the player's existing data untouched.
+        const counts = await tableCounts(tx);
+        closeAttempted = true;
+        await src.close();
+        return { schemaVersion: found, tableCounts: counts, restoredActiveGameId: null };
       });
-      return { schemaVersion: found, tableCounts: await tableCounts(this.db), restoredActiveGameId: null };
     } finally {
-      await src.close();
+      if (!closeAttempted) await src.close();
     }
   }
 
@@ -365,20 +547,20 @@ export class BackupService {
    */
   async deleteAllData(secretStore: SecretStore = this.secretStore, opts: DeleteAllOptions = {}): Promise<void> {
     const tables = await listTables(this.db);
-    await this.db.transaction(async () => {
-      const active = await this.db.get<{ id: string; player_color: string }>("SELECT id, player_color FROM games WHERE status = 'ACTIVE'");
+    await this.db.transaction(async (tx) => {
+      const active = await tx.get<{ id: string; player_color: string }>("SELECT id, player_color FROM games WHERE status = 'ACTIVE'");
       if (active) {
         if (!opts.resignActiveGame) {
           throw new BackupError('ACTIVE_GAME_IN_PROGRESS', 'Resign the game in progress first: delete-all is not allowed to end a live game silently');
         }
         const now = this.time.nowIso();
         const result = active.player_color === 'WHITE' ? '0-1' : '1-0';
-        await this.db.run(
+        await tx.run(
           `UPDATE games SET status = 'COMPLETED', result = ?, termination_reason = 'RESIGNATION', completed_at = ?, clock_running_since = NULL
            WHERE id = ? AND status = 'ACTIVE'`, [result, now, active.id]);
-        await this.audit.insert(this.ids.newId(), 'GAME_RESIGNED_FOR_DELETE_ALL', { gameId: active.id, result }, now);
+        await new AuditLogRepo(tx).insert(this.ids.newId(), 'GAME_RESIGNED_FOR_DELETE_ALL', { gameId: active.id, result }, now);
       }
-      await wipeAllTables(this.db, tables);
+      await wipeAllTables(tx, tables);
     });
     await this.db.exec('VACUUM'); // drop deleted pages from the file
     await secretStore.remove(LICHESS_TOKEN_KEY);
@@ -397,29 +579,36 @@ export class BackupService {
    * adding puzzles to one, so sets are inserted unlocked and their original locked_at is re-applied after
    * their puzzle lists are copied (before woodpecker_cycles, which require a locked set).
    */
-  private async copyAll(src: Db, tables: string[]): Promise<void> {
+  private async copyAll(src: Db, tables: string[], target: Db): Promise<void> {
     const pendingLocks: Array<{ id: unknown; lockedAt: unknown }> = [];
     for (const t of tables) {
       const cols = (await columnsOf(src, t)).map((c) => c.name);
       if (cols.length === 0) continue;
-      const rows = await src.all<Record<string, unknown>>(`SELECT * FROM ${q(t)}`);
-      if (t === 'woodpecker_sets') {
-        for (const r of rows) if (r.locked_at !== null && r.locked_at !== undefined) pendingLocks.push({ id: r.id, lockedAt: r.locked_at });
-      }
       const chunk = Math.max(1, Math.floor(900 / cols.length));
       const colList = cols.map(q).join(', ');
       const one = `(${cols.map(() => '?').join(', ')})`;
-      for (let i = 0; i < rows.length; i += chunk) {
-        const slice = rows.slice(i, i + chunk);
+      const schema = await src.get<{ sql: string }>("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", [t]);
+      const keyCols = /\bWITHOUT\s+ROWID\b/i.test(schema?.sql ?? '')
+        ? (await src.all<{ name: string; pk: number }>(`PRAGMA table_info(${q(t)})`)).filter((column) => column.pk > 0).sort((a, b) => a.pk - b.pk).map((column) => column.name)
+        : ['rowid'];
+      const keys = keyCols.map(q).join(',');
+      let last: unknown[] | null = null;
+      for (;;) {
+        const slice: Record<string, unknown>[] = await src.all(`SELECT ${keyCols.length === 1 && keyCols[0] === 'rowid' ? 'rowid AS __backup_rowid,' : ''}* FROM ${q(t)} ${last ? `WHERE (${keys}) > (${keyCols.map(() => '?').join(',')})` : ''} ORDER BY ${keys} LIMIT ?`, [...(last ?? []), chunk]);
+        if (!slice.length) break;
+        if (t === 'woodpecker_sets') for (const r of slice) if (r.locked_at != null) pendingLocks.push({ id: r.id, lockedAt: r.locked_at });
         const params: unknown[] = [];
         for (const r of slice) for (const c of cols) params.push(t === 'woodpecker_sets' && c === 'locked_at' ? null : (r[c] ?? null));
-        await this.db.run(`INSERT INTO ${q(t)} (${colList}) VALUES ${slice.map(() => one).join(', ')}`, params);
+        await target.run(`INSERT INTO ${q(t)} (${colList}) VALUES ${slice.map(() => one).join(', ')}`, params);
+        const tail = slice[slice.length - 1]!;
+        last = keyCols.map((column) => column === 'rowid' ? tail.__backup_rowid : tail[column]);
+        if (slice.length < chunk) break;
       }
       if (t === 'woodpecker_set_puzzles') {
-        for (const l of pendingLocks) await this.db.run('UPDATE woodpecker_sets SET locked_at = ? WHERE id = ?', [l.lockedAt, l.id]);
+        for (const l of pendingLocks) await target.run('UPDATE woodpecker_sets SET locked_at = ? WHERE id = ?', [l.lockedAt, l.id]);
         pendingLocks.length = 0;
       }
     }
-    for (const l of pendingLocks) await this.db.run('UPDATE woodpecker_sets SET locked_at = ? WHERE id = ?', [l.lockedAt, l.id]);
+    for (const l of pendingLocks) await target.run('UPDATE woodpecker_sets SET locked_at = ? WHERE id = ?', [l.lockedAt, l.id]);
   }
 }

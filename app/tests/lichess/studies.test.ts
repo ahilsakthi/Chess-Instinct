@@ -12,6 +12,7 @@ const S2b = 'rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2';
 /** In-memory fake of the study endpoints. */
 class FakeStudy {
   chapters: Array<{ id: string; name: string; pgn: string }> = [];
+  failDelete = false;
   private n = 0;
   handler = (req: HttpRequest) => {
     const url = new URL(req.url);
@@ -25,6 +26,7 @@ class FakeStudy {
       return json(200, { chapters: [{ id: c.id, name: c.name }] });
     }
     if (req.method === 'DELETE' && url.pathname.startsWith('/api/study/STUDY1/')) {
+      if (this.failDelete) return json(403, {});
       const id = url.pathname.split('/').pop();
       this.chapters = this.chapters.filter((c) => c.id !== id);
       return { status: 204, headers: {}, body: '' };
@@ -48,6 +50,49 @@ async function setup() {
 }
 
 describe('Studies sync (FR-LICH-08)', () => {
+  test('starting-position edits change the content hash even when the SAN text is identical', async () => {
+    const normal = await studyContentHash('1. e4 *');
+    const setup = await studyContentHash('[FEN "4k3/8/8/8/8/8/4P3/4K3 w - - 0 1"]\n[SetUp "1"]\n\n1. e4 *');
+    expect(setup.hash).not.toBe(normal.hash);
+  });
+  test('simultaneous pushes share one mutation lease and never create duplicate chapters', async () => {
+    const { study,studies } = await setup();
+    const results = await Promise.all([studies.pushRepertoire('rep1','STUDY1'),studies.pushRepertoire('rep1','STUDY1')]);
+    expect(study.chapters).toHaveLength(1);
+    expect(results.map((result) => result.pushed)).toEqual([true,false]);
+  });
+  test('a recorded conflict without a common base stays a conflict at local version zero', async () => {
+    const { db, study, studies } = await setup();
+    await db.run("UPDATE repertoires SET version=0 WHERE id='rep1'");
+    study.chapters.push({ id: 'external', name: 'Other', pgn: '1. d4 d5 *' });
+    expect((await studies.getSyncStatus('rep1', 'STUDY1')).state).toBe('CONFLICT');
+    expect((await studies.getSyncStatus('rep1', 'STUDY1')).state).toBe('CONFLICT');
+  });
+
+  test('restarts an interrupted replacement without importing another chapter', async () => {
+    const { db, study, studies, http, clock } = await setup();
+    await studies.pushRepertoire('rep1', 'STUDY1');
+    await db.run("UPDATE repertoires SET version=2 WHERE id='rep1'");
+    study.failDelete = true;
+    await expect(studies.pushRepertoire('rep1', 'STUDY1')).rejects.toThrow();
+    expect(study.chapters).toHaveLength(2);
+    study.failDelete = false;
+    const restarted = new LichessStudies({ queue: new LichessQueue({ http, time: clock, scheduler: clock }), db, getToken: async () => 'tok', time: clock });
+    expect(await restarted.pushRepertoire('rep1', 'STUDY1')).toMatchObject({ pushed: true, state: 'IN_SYNC' });
+    expect(http.calls.filter((c) => c.method === 'POST')).toHaveLength(2);
+    expect(study.chapters.map((c) => c.id)).toEqual(['ch2']);
+  });
+
+  test('annotated game export does not create a false repertoire conflict or hide a real edit', async () => {
+    const { studies, study } = await setup();
+    await studies.pushRepertoire('rep1', 'STUDY1');
+    await studies.pushGamePgn('STUDY1', '1. d4 d5 *', 'My game');
+    expect((await studies.getSyncStatus('rep1', 'STUDY1')).state).toBe('IN_SYNC');
+    study.chapters[0]!.pgn += ' { genuine external edit }';
+    await studies.pushGamePgn('STUDY1', '1. c4 e5 *', 'Another game');
+    expect((await studies.getSyncStatus('rep1', 'STUDY1')).state).toBe('REMOTE_AHEAD');
+  });
+
   test('computeSyncState covers all four states', () => {
     const base = { localVersion: 2, localEmpty: false, remoteHash: 'h1', remoteEmpty: false };
     expect(computeSyncState({ ...base, record: { repertoireVersion: 2, remoteHash: 'h1' } })).toBe('IN_SYNC');

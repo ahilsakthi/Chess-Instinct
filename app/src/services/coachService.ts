@@ -12,7 +12,9 @@ import type { Db, IdSource } from '../shared/platform';
 import { cryptoIds } from '../shared/platform';
 import { detectPhase, extractFeatures, positionFromFen, uciLineToSan, uciToMove } from '../domain/featureExtractor';
 import { persistTemplateEvents, renderAutopsy, type TemplateLibrary } from '../domain/coachTemplates';
-import { CP_CLAMP, lineCp, tierForDeltaW, winProb } from '../domain/complexityIndex';
+import { CP_CLAMP, classifyMove, lineCp, tierForDeltaW, winProb } from '../domain/complexityIndex';
+import { evaluateDrawState, legalUcis } from '../domain/drawRules';
+import { uciPosition } from '../engine/uciPosition';
 
 // ---------------------------------------------------------------- maths (BRD §3.1) — single source: domain/complexityIndex.ts
 const CLAMP = CP_CLAMP;
@@ -39,6 +41,58 @@ export interface FactSheetBuild {
   fenAfter: string;
   cpBest: number;
   cpPlayed: number;
+}
+
+const firstScoredSan = (pos: Chess, line: PvLine | undefined): string | undefined => {
+  if (!line?.moves[0]) return undefined;
+  const move = uciToMove(pos, line.moves[0]);
+  if (!move) return undefined;
+  const hasScore = line.mate === null ? Number.isFinite(line.cp) : Number.isInteger(line.mate) && line.mate !== 0;
+  if (!hasScore) return undefined;
+  const san = makeSan(pos, move);
+  return line.mate === 1 && !san.endsWith('#') ? undefined : san;
+};
+
+/** One grade for live coaching and completed-game persistence, based on the same lawful evidence. */
+export function gradeCoachingMove(input: {
+  beforePos: Chess;
+  afterPos: Chess;
+  playedSan: string;
+  lines: readonly PvLine[];
+  afterLine?: PvLine;
+  terminal: 'CHECKMATE' | 'DRAWN' | null;
+  minimumDepth: number;
+  tablebaseLoss: boolean;
+}) {
+  const { beforePos, afterPos, playedSan, lines, afterLine, terminal, minimumDepth, tablebaseLoss } = input;
+  const pv1 = lines[0];
+  const bestSan = firstScoredSan(beforePos, pv1);
+  const cpBest = bestSan && pv1 ? lineCp(pv1) : 0;
+  const matched = lines.find((line) => firstScoredSan(beforePos, line) === playedSan);
+  const reply = !terminal && firstScoredSan(afterPos, afterLine) ? afterLine : undefined;
+  // A mate in the committed position overrides a centipawn estimate from the earlier MultiPV.
+  const useReply = !!reply && (reply.mate !== null || !matched);
+  const playedEvidence = terminal ? undefined : useReply ? reply : matched;
+  const cpPlayed = terminal === 'CHECKMATE' ? CLAMP : terminal === 'DRAWN' ? 0
+    : useReply ? -lineCp(reply) : matched ? lineCp(matched) : cpBest;
+  const mateLost = !!bestSan && pv1?.mate != null && pv1.mate > 0
+    && cpPlayed < MATE_LOST_NON_WINNING_CP && terminal !== 'CHECKMATE';
+  const { deltaW, tier } = classifyMove({ cpBestBefore: cpBest, cpPlayedAfter: cpPlayed, mateLost, tablebaseWinToLoss: tablebaseLoss });
+  const flagged = tier !== 'BEST' && tier !== 'GOOD';
+
+  const comparable = (line: PvLine | undefined): line is PvLine => !!line && !!bestSan && !!pv1 && pv1.depth >= minimumDepth
+    && line.depth === pv1.depth && pv1.mate === null && line.mate === null && Number.isFinite(line.cp);
+  const wBest = winProb(cpBest);
+  const withinBand = (cp: number) => Math.abs(wBest - winProb(cp)) < NEAR_EQUAL_PCT;
+  const pv2 = lines[1];
+  const secondSan = firstScoredSan(beforePos, pv2);
+  const isNearEqual = !flagged && comparable(pv2) && withinBand(lineCp(pv2)) && !!secondSan && secondSan !== bestSan
+    && comparable(playedEvidence) && withinBand(cpPlayed);
+  const alternatives = mateLost || tablebaseLoss ? [] : lines.slice(1)
+    .filter((line) => comparable(line) && withinBand(lineCp(line)))
+    .map((line) => firstScoredSan(beforePos, line)).filter((san): san is string => !!san && san !== bestSan
+      && (san !== playedSan || (!flagged && comparable(playedEvidence))));
+  return { bestSan, reply, cpBest, cpPlayed, tier, deltaW, flagged, isNearEqual, alternatives };
 }
 
 export class CoachService implements CoachPort {
@@ -76,48 +130,34 @@ export class CoachService implements CoachPort {
     const afterPos = pos.clone();
     afterPos.play(played);
     const fenAfter = makeFen(afterPos.toSetup());
+    const position = uciPosition(input.fenBefore, input.history);
+    const afterHistory = input.history ? { startingFen: input.history.startingFen,moves: [...input.history.moves,input.playedUci] } : undefined;
+    const afterPosition = uciPosition(fenAfter, afterHistory);
+    const reusable = (result: AnalysisResult | undefined, fen: string, key: string | undefined, minimumPvs: number): result is AnalysisResult =>
+      !!result && result.fen === fen && result.depth >= this.depth && result.lines.length >= minimumPvs
+      && result.lines.slice(0,minimumPvs).every((line) => line.depth >= this.depth) && (!key || result.historyKey === key);
 
     // Step 1 — engine diff.
-    const before = input.analysisBefore ?? await this.analysis.analyse(input.fenBefore, { depth: this.depth, multiPv: 3 });
+    const before = reusable(input.analysisBefore,input.fenBefore,position.key,Math.min(2,legalUcis(pos).length)) ? input.analysisBefore
+      : await this.analysis.analyse(input.fenBefore, { depth: this.depth, multiPv: 3, ...(input.history ? { history: input.history } : {}) });
     const pv1 = before.lines[0];
-    if (!pv1 || !pv1.moves.length) throw new Error('analysis of fen_before returned no PV');
-    const firstSan = (l: PvLine) => (l.moves[0] ? uciLineToSan(input.fenBefore, [l.moves[0]])[0] : undefined);
-    const cpBest = lineCp(pv1);
+    const automatic = evaluateDrawState(afterPosition.fens).automatic;
+    const terminal = automatic === 'CHECKMATE' ? 'CHECKMATE' : automatic ? 'DRAWN' : null;
+    const after = terminal ? null : reusable(input.analysisAfter,fenAfter,afterPosition.key,1) ? input.analysisAfter
+      : await this.analysis.analyse(fenAfter, { depth: this.depth, multiPv: 1, ...(afterHistory ? { history: afterHistory } : {}) });
+    const tablebaseLoss = !terminal && await tablebaseWinToLoss(this.tablebase, input.fenBefore, fenAfter);
+    const { bestSan, reply, cpBest, cpPlayed, tier, deltaW, flagged, isNearEqual, alternatives } = gradeCoachingMove({
+      beforePos: pos, afterPos, playedSan, lines: before.lines, afterLine: after?.lines[0], terminal,
+      minimumDepth: this.depth, tablebaseLoss,
+    });
+    if (!pv1 || !bestSan) throw new Error('analysis of fen_before returned no legal scored PV');
 
-    let after: AnalysisResult | null = null;
-    let cpPlayed: number;
-    let refutationUci: string[] = [];
-    let refutationMate: number | null = null;
-    const matched = before.lines.find((l) => firstSan(l) === playedSan);
-    if (afterPos.isCheckmate()) cpPlayed = CLAMP;
-    else if (afterPos.isStalemate() || afterPos.isInsufficientMaterial()) cpPlayed = 0;
-    else {
-      after = input.analysisAfter ?? await this.analysis.analyse(fenAfter, { depth: this.depth, multiPv: 1 });
-      const r = after.lines[0];
-      if (r) { refutationUci = r.moves; refutationMate = r.mate; }
-      cpPlayed = matched ? lineCp(matched) : (r ? -lineCp(r) : cpBest);
-    }
-
-    const wBest = winProb(cpBest);
-    const deltaW = Math.max(0, wBest - winProb(cpPlayed));
-    let tier = tierOf(deltaW);
-    if (pv1.mate !== null && pv1.mate > 0 && cpPlayed < MATE_LOST_NON_WINNING_CP && !afterPos.isCheckmate()) tier = 'BLUNDER';
-    if (!afterPos.isEnd() && await tablebaseWinToLoss(this.tablebase, input.fenBefore, fenAfter)) tier = 'BLUNDER'; // BRD §3.1
-
-    // Near-equal rule (BRD §3.1, FR-COACH-06).
-    const pv2 = before.lines[1];
-    const band = pv2 ? wBest - winProb(lineCp(pv2)) < NEAR_EQUAL_PCT : false;
-    const playedTop2 = matched !== undefined && matched.multipv <= 2;
-    const isNearEqual = band && (playedTop2 || deltaW < NEAR_EQUAL_PCT);
-    const alternatives = before.lines.slice(1)
-      .filter((l) => wBest - winProb(lineCp(l)) < NEAR_EQUAL_PCT)
-      .map(firstSan).filter((s): s is string => !!s);
-
-    const threat = await this.opponentThreat(input.fenBefore, cpBest);
+    const threat = flagged ? await this.opponentThreat(input.fenBefore, cpBest) : null;
 
     // Step 2 — deterministic features.
+    const refutationUci = reply?.moves ?? [];
+    const refutationMate = reply?.mate ?? null;
     const features = extractFeatures({ fenBefore: input.fenBefore, playedUci: input.playedUci, refutationUci, refutationMate });
-    const flagged = tier !== 'BEST' && tier !== 'GOOD';
     const bestLine = uciLineToSan(input.fenBefore, pv1.moves, 6);
     const refLine = uciLineToSan(fenAfter, refutationUci, 6);
 
@@ -125,7 +165,7 @@ export class CoachService implements CoachPort {
     const arrow = (uci: string | undefined, brush: BoardArrow['brush']) => {
       if (uci && uci.length >= 4) arrows.push({ orig: uci.slice(0, 2), dest: uci.slice(2, 4), brush });
     };
-    if (refLine.length) arrow(refutationUci[0], 'red');
+    if (flagged && refLine.length) arrow(refutationUci[0], 'red');
     arrow(pv1.moves[0], 'green');
     if (threat) arrow(threat.uci, 'yellow');
 
@@ -134,11 +174,11 @@ export class CoachService implements CoachPort {
       error_tier: tier,
       win_prob_drop: Math.round(deltaW * 10) / 10,
       played_move_san: playedSan,
-      best_move_san: bestLine[0] ?? playedSan,
+      best_move_san: bestSan,
       is_near_equal: isNearEqual,
       alternative_moves_san: alternatives,
       tactical_motifs_allowed: flagged ? features.tacticalMotifs : [],
-      positional_laws_broken: features.positionalLaws,
+      positional_laws_broken: flagged ? features.positionalLaws : [],
       opponent_threat_before_move: threat,
       refutation_line_san: refLine,
       best_line_san: bestLine,

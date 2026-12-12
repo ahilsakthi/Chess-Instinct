@@ -16,6 +16,12 @@ export interface PickedFile { name: string | null; bytes: Uint8Array }
 
 const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 export const BACKUP_MIME = 'application/octet-stream';
+const CHUNK_BYTES = 256 * 1024;
+const MAX_FILE_BYTES = 200 * 1024 * 1024;
+const chunkTransfersAvailable = () => !!(BackupFile.beginTransfer && BackupFile.appendTransfer && BackupFile.readTransfer && BackupFile.releaseTransfer);
+
+/** Confirmed delete-all/startup recovery may purge only app-owned cache copies, never SAF destination files. */
+export async function purgeBackupCache(): Promise<void> { if (nativeFileExportAvailable()) await BackupFile.purgeCache?.(); }
 
 /** e.g. chessboom-backup-2026-11-21.gmfbackup */
 export function backupFileName(now: Date = new Date(), ext = 'gmfbackup'): string {
@@ -38,6 +44,24 @@ export async function exportFile(
   const mimeType = opts.mimeType ?? BACKUP_MIME;
   try {
     if (nativeFileExportAvailable()) {
+      if (bytes.length > MAX_FILE_BYTES) throw new Error('File exceeds the200 MB backup limit');
+      if (chunkTransfersAvailable()) {
+        const { id } = await BackupFile.beginTransfer!({ size: bytes.length });
+        if (!id || typeof id !== 'string') throw new Error('Invalid native file transfer');
+        try {
+          for (let offset=0;offset<bytes.length;offset+=CHUNK_BYTES) {
+            const chunk = bytes.subarray(offset,Math.min(bytes.length,offset+CHUNK_BYTES));
+            const result = await BackupFile.appendTransfer!({ id,offset,data: bytesToBase64(chunk) });
+            if (result.nextOffset !== offset+chunk.length) throw new Error('Invalid native chunk offset');
+          }
+          if (via === 'share') {
+            const r = await BackupFile.share({ fileName,mimeType,transferId: id });
+            return r.shared === true ? { ok: true,via } : { ok: false,via,cancelled: true };
+          }
+          const r = await BackupFile.saveAs({ fileName,mimeType,transferId: id });
+          return r.saved === true ? { ok: true,via,...(r.uri ? { uri: r.uri } : {}) } : { ok: false,via,cancelled: true };
+        } finally { await BackupFile.releaseTransfer!({ id }); }
+      }
       const data = bytesToBase64(bytes);
       if (via === 'share') {
         const r = await BackupFile.share({ fileName, mimeType, data });
@@ -73,9 +97,24 @@ export function exportTextFile(text: string, fileName: string, opts: { via?: Exp
 /** Lets the player choose a backup file. Returns null if they cancel. */
 export async function pickFile(mimeTypes: string[] = []): Promise<PickedFile | null> {
   if (nativeFileExportAvailable()) {
-    const r = await BackupFile.pick({ mimeTypes });
+    const r = await BackupFile.pick({ mimeTypes,...(chunkTransfersAvailable() ? { staged: true } : {}) });
     if (r.cancelled) return null;
-    return { name: r.name, bytes: base64ToBytes(r.data) };
+    if (r.transferId) {
+      try {
+        if (!Number.isSafeInteger(r.size) || r.size<0 || r.size>MAX_FILE_BYTES) throw new Error('Invalid backup file size');
+        const bytes = new Uint8Array(r.size); let offset=0;
+        while (offset<r.size) {
+          const page = await BackupFile.readTransfer!({ id: r.transferId,offset,maxBytes: CHUNK_BYTES });
+          if (typeof page.data !== 'string' || page.data.length>Math.ceil(CHUNK_BYTES/3)*4) throw new Error('Invalid native backup chunk');
+          const chunk = base64ToBytes(page.data);
+          if (!chunk.length || chunk.length>CHUNK_BYTES || page.nextOffset!==offset+chunk.length || page.nextOffset>r.size || page.done!==(page.nextOffset===r.size)) throw new Error('Invalid native backup chunk offset');
+          bytes.set(chunk,offset); offset=page.nextOffset;
+        }
+        return { name: r.name,bytes };
+      } finally { await BackupFile.releaseTransfer!({ id: r.transferId }); }
+    }
+    if (typeof r.data !== 'string') throw new Error('No backup file data returned');
+    return { name: r.name,bytes: base64ToBytes(r.data) };
   }
   if (typeof document === 'undefined') throw new Error('no file picker available in this environment');
   return new Promise<PickedFile | null>((resolve, reject) => {

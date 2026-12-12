@@ -3,10 +3,14 @@ import { createNodeEngine } from '../../src/engine/nodeEngine';
 import { CoachService } from '../../src/services/coachService';
 import { TrainingServices } from '../../src/services/trainingServices';
 import { AnalysisPipeline, timeFlagKind, type CloudEvalPort } from '../../src/services/analysisPipeline';
+import { PracticeService } from '../../src/domain/practice';
+import { uciLineToSan } from '../../src/domain/featureExtractor';
 import { importPgn } from '../../src/lichess/gamesSync';
 import { exportGamePgn } from '../../src/lichess/pgnExport';
 import { GamesRepo } from '../../src/data/repositories/gamesRepo';
+import { firstLegal } from '../data/helpers';
 import type { AnalysisResult, UciEngine } from '../../src/shared/types';
+import type { AnalysisProvider } from '../../src/shared/ports';
 import type { Db } from '../../src/shared/platform';
 import { freshDb } from '../shared/testDb';
 import { FakeTime, seqIds } from '../data/helpers';
@@ -21,6 +25,74 @@ const SCHOLAR = `[Event "Club"]
 1. e4 { [%clk 0:15:00] } e5 { [%clk 0:14:55] } 2. Qh5 { [%clk 0:14:50] } Nc6 { [%clk 0:14:40] } 3. Bc4 { [%clk 0:14:45] } Nf6 { [%clk 0:14:38] } 4. Qxf7# 1-0`;
 
 const START = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+
+async function scriptedJournal(pv: string[], saveExisting = false) {
+  const db = await freshDb(), time = new FakeTime(), ids = seqIds('journal-pipeline');
+  const imported = await importPgn(db, '[White "Me"]\n[Black "Opp"]\n[Result "0-1"]\n\n1. g4 0-1', { playerName: 'Me' });
+  const gameId = imported.gameIds[0]!;
+  const training = new TrainingServices({ db, time, ids });
+  const move = await db.get<{ id: string; fen_before: string }>('SELECT id, fen_before FROM game_moves WHERE game_id = ?', [gameId]);
+  if (saveExisting) {
+    await training.journal.createFromMove({ sourceGameMoveId: move!.id, fen: move!.fen_before,
+      playerColor: 'WHITE', tier: 'BLUNDER', bestLineUci: ['d2d4'] });
+  }
+  const analysis: AnalysisProvider = { async analyse(fen, limits) {
+    const depth = limits.depth ?? 8;
+    return { fen, depth, engine: 'STOCKFISH_WASM', lines: [
+      { moves: fen === START ? pv : [firstLegal(fen)], cp: fen === START ? 150 : 600, mate: null, depth, multipv: 1 },
+    ] };
+  } };
+  const coach = new CoachService({ analysis, depth: 8, db, ids });
+  const pipeline = new AnalysisPipeline({ db, analysis, coach, journal: training.journal, budget: () => ({ depth: 8 }), time, ids });
+  const report = await pipeline.onGameCompleted(gameId);
+  const rows = await db.all<{ best_line_uci: string }>('SELECT best_line_uci FROM mistake_journal');
+  await db.close();
+  return { report, lines: rows.map((row) => JSON.parse(row.best_line_uci) as string[]) };
+}
+
+it.each([
+  { description: 'stops before an invalid continuation', pv: ['e2e4', 'e7e5', 'e2e3'], expected: [['e2e4']], outcome: 'DONE' },
+  { description: 'stops before a reply with no second player decision', pv: ['e2e4', 'e7e5'], expected: [['e2e4']], outcome: 'DONE' },
+  { description: 'fails without saving when the PV has no legal first move', pv: ['e2e5'], expected: [], outcome: 'FAILED' },
+])('$description when capturing a journal line', async ({ pv, expected, outcome }) => {
+  const { report, lines } = await scriptedJournal(pv);
+  expect(report.outcome, report.error).toBe(outcome);
+  expect(lines).toEqual(expected);
+});
+
+it('preserves an existing journal solution for the same recorded move', async () => {
+  const { report, lines } = await scriptedJournal(['e2e4', 'e7e5', 'g1f3'], true);
+  expect(report.outcome, report.error).toBe('DONE');
+  expect(lines).toEqual([['d2d4']]);
+});
+
+it('retains repetition history and grades an automatic fivefold draw at zero', async () => {
+  const db = await freshDb();
+  const startingFen = '7k/8/8/8/8/8/3Q4/K7 b - - 0 1';
+  const game = `[SetUp "1"]\n[FEN "${startingFen}"]\n[White "Me"]\n[Black "Opponent"]\n[Result "1/2-1/2"]\n\n1... Kg8 2. Kb1 Kh8 3. Ka1 Kg8 4. Kb1 Kh8 5. Ka1 Kg8 6. Kb1 Kh8 7. Ka1 Kg8 8. Kb1 Kh8 9. Ka1 1/2-1/2`;
+  const imported = await importPgn(db, game, { playerColor: 'WHITE' });
+  expect(imported.gameIds).toHaveLength(1);
+  const gameId = imported.gameIds[0]!;
+  const searched: string[] = [];
+  const analysis: import('../../src/shared/ports').AnalysisProvider = { async analyse(fen, limits) {
+    if (limits.history) expect(limits.history.startingFen).toBe(startingFen);
+    searched.push(fen);
+    const white = fen.split(' ')[1] === 'w';
+    const cp = white ? 300 : -300;
+    const depth = limits.depth ?? 8;
+    return { fen, depth, engine: 'STOCKFISH_WASM', lines: [{ moves: [white ? 'd2d4' : firstLegal(fen)], cp, mate: null, depth, multipv: 1 }] };
+  } };
+  const coach = new CoachService({ analysis, db, ids: seqIds('history-coach') });
+  const autopsy = vi.spyOn(coach, 'autopsy');
+  const pipeline = new AnalysisPipeline({ db, analysis, coach, journal: { createFromMove: async () => null } });
+  const report = await pipeline.onGameCompleted(gameId);
+  expect(report, report.error).toMatchObject({ outcome: 'DONE', autopsies: 1 });
+  const final = await db.get<{ fen_after: string; eval_after_cp: number; mistake_tier: string }>('SELECT fen_after,eval_after_cp,mistake_tier FROM game_moves WHERE game_id=? ORDER BY ply DESC LIMIT 1', [gameId]);
+  expect(final).toMatchObject({ eval_after_cp: 0, mistake_tier: 'BLUNDER' });
+  expect(searched).not.toContain(final?.fen_after);
+  expect(autopsy).toHaveBeenLastCalledWith(expect.objectContaining({ history: { startingFen, moves: Array.from({ length: 15 }, (_, i) => ['h8g8', 'a1b1', 'g8h8', 'b1a1'][i % 4]) } }));
+  await db.close();
+});
 
 function build(db: Db, eng: UciEngine, cloud?: CloudEvalPort | null) {
   const time = new FakeTime();
@@ -69,11 +141,21 @@ describe('AnalysisPipeline (Node engine, depth 8)', () => {
 
     const aut = await db.all<{ game_move_id: string; generation_source: string }>('SELECT a.game_move_id, a.generation_source FROM coaching_autopsies a');
     expect(aut).toHaveLength(1);
-    const journal = await db.all<{ mistake_tier: string; player_color: string; autopsy_id: string | null; best_line_uci: string }>('SELECT * FROM mistake_journal');
+    const journal = await db.all<{ mistake_tier: string; player_color: string; autopsy_id: string | null; best_line_uci: string; fen: string; srs_next_review_at: string }>('SELECT * FROM mistake_journal');
     expect(journal).toHaveLength(1);
     expect(journal[0]).toMatchObject({ mistake_tier: 'BLUNDER', player_color: 'BLACK' });
     expect(journal[0]!.autopsy_id).not.toBeNull();
-    expect(JSON.parse(journal[0]!.best_line_uci)).toEqual([nf6.best_move_uci]);
+    const saved = journal[0]!, line = JSON.parse(saved.best_line_uci) as string[];
+    expect(line).toHaveLength(3);
+    expect(line[0]).toBe(nf6.best_move_uci);
+    expect(uciLineToSan(saved.fen, line)).toHaveLength(3);
+    const practice = new PracticeService({ db, time: new FakeTime(Date.parse(saved.srs_next_review_at) + 1), ids: seqIds('journal-practice') });
+    const puzzle = await practice.next({ sourceGameId: gameId, mistakesOnly: true, dueOnly: true });
+    expect(puzzle?.moveCount).toBe(2);
+    expect(await practice.reply(puzzle!.id, [line[0]!])).toEqual({ replyUci: line[1], done: false });
+    expect(await practice.reply(puzzle!.id, line)).toEqual({ replyUci: null, done: true });
+    expect(await practice.submit(puzzle!.id, line)).toMatchObject({ correct: true });
+    expect(await db.get('SELECT consecutive_clean_solves FROM mistake_journal')).toEqual({ consecutive_clean_solves: 1 });
 
     // Opening debrief ran (no repertoire → NONE / null exit).
     const deb = await db.get<{ repertoire_exit_by: string | null }>('SELECT repertoire_exit_by FROM games WHERE id = ?', [gameId]);

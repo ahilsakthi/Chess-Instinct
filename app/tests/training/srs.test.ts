@@ -4,9 +4,9 @@ import { freshDb } from '../shared/testDb';
 import { FakeTime, insertGame, seqIds } from './helpers';
 import { updateSettings, DEFAULT_ARSENAL_WEIGHTS, type ArsenalType } from '../../src/domain/calibration';
 import {
-  addShockToRepertoire, buildSession, buildSessionItems, createRepertoire, debriefGame, explorerBands, firstDeviation, getNode,
-  getRepertoireNodes, importRepertoirePgn, interleaveByWeights, lineRetention, mainlinePlies, openingDebrief, parsePgnGames,
-  reviewNode, scheduleReview, submitShockReply, winProb, type SrsFields, type SrsShockItem, type TreeNode,
+  addShockToRepertoire, buildSession, buildSessionItems, createRepertoire, debriefGame, explorerBands, fenOf, findShockSideline, firstDeviation, getNode, playUci, positionFromFen,
+  getRepertoireNodes, importRepertoirePgn as importRawPgn, interleaveByWeights, lineRetention, mainlinePlies, openingDebrief, parsePgnGames,
+  reviewNode, scheduleReview, submitShockReply, recheckPendingShocks, winProb, type SrsFields, type SrsShockItem, type TreeNode,
 } from '../../src/domain/srsScheduler';
 import type { AnalysisProvider, ExplorerPort, ExplorerResult } from '../../src/shared/ports';
 import type { AnalysisResult } from '../../src/shared/types';
@@ -14,6 +14,12 @@ import type { AnalysisResult } from '../../src/shared/types';
 const ITALIAN = '1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. c3 Nf6 5. d3 d6 6. O-O O-O 7. Re1 a6 8. a4 *';
 const WHITE_FIRST = ['e4', 'd4', 'c4', 'Nf3', 'g3', 'b3', 'f4', 'Nc3', 'e3', 'd3', 'c3', 'b4', 'a3', 'h3', 'g4', 'a4', 'h4', 'f3', 'Na3', 'Nh3'];
 
+// Scheduling and recall fixtures represent already-taught lines; unseen instruction is covered separately.
+async function importRepertoirePgn(...args: Parameters<typeof importRawPgn>) {
+ const result = await importRawPgn(...args);
+ await args[0].run('UPDATE repertoire_nodes SET last_reviewed_at = ? WHERE repertoire_id = ? AND last_reviewed_at IS NULL', [args[2].nowIso(), args[3]]);
+ return result;
+}
 async function setup() {
   const db = await freshDb();
   const time = new FakeTime();
@@ -44,10 +50,10 @@ describe('weighted interleave', () => {
     const types: ArsenalType[] = ['CLASSICAL_PRIMARY', 'BULLETPROOF_SOLID', 'SHARP_MUST_WIN', 'SURPRISE_SIDELINE'];
     for (const t of types) {
       const rep = await createRepertoire(db, ids, time, { name: t, color: 'WHITE', coverage: 'WHITE_ALL', arsenalType: t });
-      const first = WHITE_FIRST.slice(0, 10);
-      const pgn = `1. ${first[0]} ${first.slice(1).map((m) => `(1. ${m})`).join(' ')} *`;
+      // Ten different board positions, rather than ten alternative answers to the same starting board.
+      const pgn = ITALIAN.replace(' *', ' h6 9. Bb3 Be6 10. Bxe6 fxe6 *');
       const r = await importRepertoirePgn(db, ids, time, rep, pgn);
-      expect(r.nodesAdded).toBe(10);
+      expect(r.nodesAdded).toBe(20);
     }
     // an inactive arsenal is ignored
     const off = await createRepertoire(db, ids, time, { name: 'off', color: 'BLACK', coverage: 'BLACK_VS_E4', arsenalType: 'CLASSICAL_PRIMARY' });
@@ -192,10 +198,37 @@ async function shockSetup() {
 }
 
 describe('shock injection (moves 6-14)', () => {
+  it('requires a finite, balanced local evaluation of the exact sideline even when it is popular', async () => {
+    const { db, rep, shockFen } = await shockSetup();
+    const explorer = new FakeExplorer(EXPLORER_MOVES);
+    const pos = positionFromFen(shockFen);
+    expect(playUci(pos, 'a7a6')).not.toBeNull();
+    const exactFen = fenOf(pos);
+    expect(await findShockSideline(db, rep, shockFen, { explorer })).toBeNull();
+    expect(await findShockSideline(db, rep, shockFen, { explorer, analysis: { async analyse() { throw new Error('Engine unavailable'); } } })).toBeNull();
+    expect(await findShockSideline(db, rep, shockFen, { explorer, analysis: fakeAnalysis(() => NaN) })).toBeNull();
+    for (const cp of [-80, 80]) {
+      expect(await findShockSideline(db, rep, shockFen, { explorer, analysis: fakeAnalysis((fen) => fen === exactFen ? cp : 200) }))
+        .toMatchObject({ injectedUci: 'a7a6', fenAfterShock: exactFen, evalCp: cp });
+    }
+    expect(await findShockSideline(db, rep, shockFen, { explorer, analysis: fakeAnalysis(() => 81) })).toBeNull();
+  });
+
+  it('keeps unverified replies pending across restarts and rechecks only when guarded analysis becomes available',async()=>{
+    const {db,time,ids,re1}=await shockSetup();
+    const shock=(await buildSessionItems(db,time,{explorer:new FakeExplorer(EXPLORER_MOVES),analysis:fakeAnalysis(()=>0),rng:()=>0})).find((x):x is SrsShockItem=>x.kind==='SHOCK'&&x.anchorNodeId===re1.id)!;
+    const reply=await submitShockReply(db,ids,time,shock,'f1e1',null);expect(reply.winProbDrop).toBeNull();
+    const blocked:AnalysisProvider={analyse:async()=>{throw new Error('Finish the live game first.');}};
+    expect(await recheckPendingShocks(db,ids,time,blocked)).toMatchObject({checked:0,pending:1,unavailable:true});
+    expect(await db.get('SELECT win_prob_drop FROM shock_drills WHERE id=?',[reply.shockDrillId])).toMatchObject({win_prob_drop:null});
+    expect(await recheckPendingShocks(db,ids,time,fakeAnalysis(()=>0))).toMatchObject({checked:1,pending:0,unavailable:false});
+    expect(await db.get('SELECT win_prob_drop FROM shock_drills WHERE id=?',[reply.shockDrillId])).toMatchObject({win_prob_drop:0});
+    expect(await recheckPendingShocks(db,ids,time,fakeAnalysis(()=>999))).toMatchObject({checked:0,pending:0});
+  });
   it('LIVE_EXPLORER: injects a frequent non-repertoire sideline (>=3%) and logs the drill with ΔW', async () => {
     const { db, time, ids, re1, shockFen, rep } = await shockSetup();
     const explorer = new FakeExplorer(EXPLORER_MOVES);
-    const items = await buildSessionItems(db, time, { explorer, rng: () => 0 });
+    const items = await buildSessionItems(db, time, { explorer, analysis: fakeAnalysis(() => 30), rng: () => 0 });
     const shock = items.find((i): i is SrsShockItem => i.kind === 'SHOCK' && i.anchorNodeId === re1.id)!;
     expect(shock).toBeDefined();
     expect(shock.source).toBe('LIVE_EXPLORER');
@@ -236,7 +269,7 @@ describe('shock injection (moves 6-14)', () => {
     const { db, time, re1, shockFen } = await shockSetup();
     await db.run("INSERT INTO explorer_cache (cache_key, db, response_json, fetched_at, expires_at) VALUES (?, 'lichess', ?, ?, ?)",
       [`lichess|${shockFen}|1600,1800|rapid,classical`, JSON.stringify({ ...EXPLORER_MOVES, fromCache: undefined }), time.nowIso(), '2020-01-01T00:00:00Z']);
-    const items = await buildSessionItems(db, time, { explorer: new FakeExplorer(null), rng: () => 0 });
+    const items = await buildSessionItems(db, time, { explorer: new FakeExplorer(null), analysis: fakeAnalysis(() => -80), rng: () => 0 });
     const shock = items.find((i): i is SrsShockItem => i.kind === 'SHOCK' && i.anchorNodeId === re1.id)!;
     expect(shock.source).toBe('CACHED_EXPLORER');
     expect(shock.injectedUci).toBe('a7a6');
@@ -246,7 +279,7 @@ describe('shock injection (moves 6-14)', () => {
     const { db, time } = await shockSetup();
     const throwing: ExplorerPort = { lookup: async () => { throw new Error('offline'); } };
     for (const explorer of [new FakeExplorer(null), throwing, null]) {
-      const items = await buildSessionItems(db, time, { explorer, rng: () => 0 });
+      const items = await buildSessionItems(db, time, { explorer, analysis: fakeAnalysis(() => 0), rng: () => 0 });
       expect(items.some((i) => i.kind === 'SHOCK')).toBe(false);
       expect(items.filter((i) => i.kind === 'CARD')).toHaveLength(8);
     }
@@ -279,12 +312,14 @@ describe('opening debrief', () => {
     expect(d(games.oppLate)).toMatchObject({ by: 'OPPONENT', ply: 8, bookMove: 'Nf6' });
 
     // DB path writes repertoire_exit_ply / _by
-    await insertGame(db, { id: 'g1', completedAt: time.nowIso() });
+    await insertGame(db, { id: 'g1', completedAt: time.nowIso(),active:true });
     let i = 0;
     for (const p of plies(games.oppLate)) {
       await db.run('INSERT INTO game_moves (id, game_id, ply, side, fen_before, fen_after, uci, san) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
         [`m${i++}`, 'g1', p.ply, p.color, p.fenBefore, p.fenAfter, p.uci, p.san]);
+      await db.run("UPDATE games SET current_fen=? WHERE id='g1'",[p.fenAfter]);
     }
+    await db.run("UPDATE games SET status='COMPLETED' WHERE id='g1'");
     const res = await debriefGame(db, 'g1');
     expect(res.repertoireId).toBe(rep);
     expect(res.briefing).not.toBeNull();

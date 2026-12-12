@@ -32,6 +32,9 @@ class LichessSyncConfig private constructor(private val prefs: SharedPreferences
     var tokenKey: String?
         get() = prefs.getString("tokenKey", null)
         set(v) { prefs.edit().putString("tokenKey", v).apply() }
+    var boundaryCount: Int
+        get() = prefs.getInt("boundaryCount", 0)
+        set(v) { prefs.edit().putInt("boundaryCount", v.coerceIn(0, 1000)).apply() }
     var requireUnmetered: Boolean
         get() = prefs.getBoolean("requireUnmetered", true)
         set(v) { prefs.edit().putBoolean("requireUnmetered", v).apply() }

@@ -5,7 +5,7 @@ name: qa-android
 
 on:
   push:
-    branches: [qa-android]
+    branches: [main, qa-android]
   workflow_dispatch:
 
 permissions:
@@ -23,7 +23,7 @@ env:
   # Every image in the matrix runs the tap crawl (tools/qa/crawl.mjs) and the crawl is a failing gate: a screen whose
   # control swallows a tap fails the job by name. A cancelled or timed-out job fails too, so a run that never started
   # can never be mistaken for a pass.
-  QA_RELEASE_TAG: v1.0.15
+  QA_RELEASE_TAG: v1.0.17
   NODE_VERSION: '22.20.0'
   JAVA_VERSION: '21'
   ANDROID_PLATFORM: 'platforms;android-36'
@@ -93,36 +93,17 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Cache Lichess puzzle dump
-        uses: actions/cache@v4.2.3
-        with:
-          path: ${{ runner.temp }}/puzzles
-          key: lichess-puzzle-dump-${{ hashFiles('tools/puzzle_pack.pin.json') }}
-
-      - name: Build bundled puzzle pack (same command as the release build)
-        run: |
-          set -euo pipefail
-          sudo apt-get install -y zstd >/dev/null 2>&1 || true
-          mkdir -p "$RUNNER_TEMP/puzzles"
-          DUMP="$RUNNER_TEMP/puzzles/lichess_db_puzzle.csv.zst"
-          [ -s "$DUMP" ] || curl -fL --retry 3 -o "$DUMP" "$(jq -r .source_url tools/puzzle_pack.pin.json)"
-          node --experimental-strip-types tools/build_puzzle_pack.ts --input "$DUMP" \
-            --min-rating 1000 --max-rating 2400 --max-count 60000 --bucket 100 \
-            --min-plays 300 --min-popularity 80 --max-rd 100 --require-count 50000 \
-            --bundle-dir app/public/packs --no-sqlite
-          ls -l app/public/packs
-
       - name: Set the app version to the release under test
         # Without this the debug build reports 0.1.0-dev, the in-app update gate sees the published v1.0.14 as newer and
-        # covers the whole screen with a blocking "Update available" dialog, which broke every check after it.
+        # covers the whole screen with a blocking update dialog, which broke every check after it.
         run: |
           tag="$QA_RELEASE_TAG"
           [[ "$tag" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || { echo "::error::QA_RELEASE_TAG is not vMAJOR.MINOR.PATCH: $tag"; exit 1; }
           echo "GMF_VERSION_NAME=$tag" >> "$GITHUB_ENV"
           echo "GMF_VERSION_CODE=$((10#${BASH_REMATCH[1]}*1000000 + 10#${BASH_REMATCH[2]}*1000 + 10#${BASH_REMATCH[3]}))" >> "$GITHUB_ENV"
 
-      - name: Web build (Vite)
-        run: npx vite build
+      - name: Web build with emulator-only account fixture
+        run: npx vite build --config tools/qa/vite.config.ts
 
       - name: Setup JDK
         uses: actions/setup-java@v5.0.0
@@ -150,6 +131,7 @@ jobs:
         run: npx cap sync android
 
       - name: Build x86_64 Stockfish for the emulator
+        if: vars.CHESS_BOY_NATIVE_ENGINE == '1'
         env:
           GH_TOKEN: ${{ github.token }}
           ABIS: x86_64
@@ -158,7 +140,7 @@ jobs:
 
       - name: Pre-build test APKs (outside the emulator time budget)
         working-directory: android
-        run: ./gradlew --no-daemon assembleDebug
+        run: ./gradlew --no-daemon -PchessBoyQaFixture=true assembleDebug
 
       - name: Enable KVM
         run: |

@@ -2,6 +2,7 @@
 // rating himself; time control and colour live behind a collapsed "Options" row. Specialist modes are under Train > Special games.
 import { useEffect, useState } from 'react';
 import { useServices } from '../../ui/ServicesContext';
+import { APP_NAME } from '../../shared/branding';
 import { useStartGame } from '../../ui/useStartGame';
 import type { BotGameView, LiveGameView } from '../../ui/services';
 import { BotGame } from './BotGame';
@@ -9,18 +10,23 @@ import { ErrorNote, Loading, Screen } from '../../components/common/ui';
 import { LiveGame } from './LiveGame';
 import { GameOptions, resolveColor, timeControlOf, useAdaptiveOpponent, useGameOptions } from './gameOptions';
 import { MIN_OFFSET, OFFSET_DELTA, START_OFFSET } from '../../domain/adaptiveOpponent';
+import { BOT_PRESETS } from '../../domain/practice';
+import { errorText, useAsync } from '../../ui/hooks';
+import { WatchGame } from './WatchGame';
 
 export function PlayScreen() {
   const s = useServices();
   const [active, setActive] = useState<LiveGameView | null | undefined>(undefined);
   const [bot, setBot] = useState<BotGameView | null>(null);
-  const load = () => s.gameService.getActiveGame().then(setActive, () => setActive(null));
+  const [loadError,setLoadError] = useState<string | null>(null);
+  const load = () => { setLoadError(null); return s.gameService.getActiveGame().then(setActive, (e: unknown) => setLoadError(errorText(e))); };
   // On mount (and on every return to this tab) lock the player into an active game (§6.1.1).
   useEffect(() => {
     void load();
     void s.lichess.bot.current().then((b) => setBot(b && b.ongoing ? b : null), () => setBot(null));
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
+  if (loadError) return <Screen title="Play"><ErrorNote error={loadError} /><button type="button" className="btn btn-primary" onClick={() => void load()}>Try again</button></Screen>;
   if (active === undefined) return <Screen title="Play"><Loading /></Screen>;
   if (active) return <LiveGame key={active.id} initial={active} onExit={() => setActive(null)} />;
   if (bot) return <BotGame key={bot.lichessGameId} initial={bot} onExit={() => setBot(null)} />;
@@ -33,22 +39,42 @@ const MIN_OPPONENT_ELO = 600;
 const MAX_OPPONENT_ELO = 3000;
 
 function GameSetup({ onStarted }: { onStarted(): void }) {
+  const s = useServices();
   const { start, busy, error } = useStartGame();
   const [manualElo, setManualElo] = useState<number | null>(null);
-  const { opponent, rating, auto } = useAdaptiveOpponent(manualElo);
+  const { opponent, rating, auto, error: opponentError, reload } = useAdaptiveOpponent(manualElo);
   const o = useGameOptions();
+  const level = useAsync(async () => s.learning ? (await s.learning.status()).currentLevel : null, [s.learning]);
+  const [botId, setBotId] = useState<string | null>(s.learning ? 'pip' : null);
+  const selectedBot = BOT_PRESETS.find((b) => b.id === botId);
+  const [watching,setWatching] = useState(false);
   const onStart = async () => {
+    if (selectedBot) {
+      await start({ mode: 'COACHING', casualBotId: selectedBot.id, engineProfile: 'LADDER_SPARRING_HUMANLIKE', engineStrengthCap: selectedBot.rating,
+        playerColor: resolveColor(o.color), timeControl: timeControlOf(o), touchMoveStrict: o.touch });
+      onStarted(); return;
+    }
     if (!opponent) return;
     await start({ mode: 'SPARRING', engineProfile: opponent.profile, engineStrengthCap: opponent.strengthCap, playerColor: resolveColor(o.color), timeControl: timeControlOf(o), touchMoveStrict: o.touch });
     onStarted();
   };
+  if (watching && s.watch) return <WatchGame watch={s.watch} onBack={() => setWatching(false)} />;
   return (
-    <Screen title="Chess Instinct">
+    <Screen title={APP_NAME}>
       <div className="hero">
-        <button type="button" className="btn btn-primary btn-hero" disabled={busy || !opponent} onClick={() => void onStart()}>Play</button>
-        <p className="hero-note muted">{opponent ? `Opponent strength: about ${opponent.approxElo}` : ' '}</p>
+        <button type="button" className="btn btn-primary btn-hero" disabled={busy || (!selectedBot && !opponent) || (!!s.learning && level.loading)} onClick={() => void onStart()}>Play</button>
+        <p className="hero-note muted">{selectedBot ? `${selectedBot.name} · about ${selectedBot.rating}` : opponent ? opponent.strengthCap === undefined ? 'Opponent strength: full engine strength' : `Opponent strength: about ${Math.round(opponent.approxElo / 50) * 50}` : ' '}</p>
       </div>
-      <section className="card" aria-label="Opponent strength">
+      {s.learning && <section className="card" aria-label="Practice bots"><h2>Choose a bot</h2>
+        <div className="bot-choices" role="radiogroup" aria-label="Choose a bot">{BOT_PRESETS.map((bot) => <button type="button" role="radio" aria-checked={botId === bot.id} key={bot.id}
+          disabled={bot.unlockLevel > (level.data ?? 1)} className={`choice${botId === bot.id ? ' selected' : ''}`} onClick={() => setBotId(bot.id)}>
+          <strong>{bot.name} · {bot.rating}</strong><span className="small muted">{bot.unlockLevel > (level.data ?? 1) ? `Level ${bot.unlockLevel}` : botId === bot.id ? 'Selected' : 'Choose'}</span>
+        </button>)}</div>
+        {selectedBot && <p className="small muted">{selectedBot.personality} 3 take-backs · First hint free</p>}
+        <ErrorNote error={level.error} />{level.error && <button type="button" className="btn" onClick={level.reload}>Retry bots</button>}
+        <button type="button" className="link-btn" onClick={() => setBotId(botId ? null : 'pip')}>{botId ? 'Other computer settings' : 'Back to practice bots'}</button>
+      </section>}
+      {!selectedBot && <section className="card" aria-label="Opponent strength">
         <h3>Opponent</h3>
         <div className="chip-row" role="radiogroup" aria-label="Opponent strength">
           <button type="button" role="radio" aria-checked={manualElo === null} className={`chip${manualElo === null ? ' selected' : ''}`}
@@ -59,7 +85,7 @@ function GameSetup({ onStarted }: { onStarted(): void }) {
         {/* The rule in numbers, built from the ladder's own constants so the sentence cannot drift from the behaviour. */}
         {manualElo === null ? (
           <p className="small muted">
-            {`Automatic plays about ${START_OFFSET} rating points above your own, never closer than ${MIN_OFFSET}: a win raises it ${OFFSET_DELTA.WIN}, a draw ${OFFSET_DELTA.DRAW}, a loss lowers it ${Math.abs(OFFSET_DELTA.LOSS)}${auto ? `, and right now it is about ${auto.approxElo}` : ''}.`}
+            {`Starts ${START_OFFSET} above you · Minimum +${MIN_OFFSET}. Win +${OFFSET_DELTA.WIN} · Draw +${OFFSET_DELTA.DRAW} · Loss −${Math.abs(OFFSET_DELTA.LOSS)}${auto ? auto.strengthCap === undefined ? '. Full strength' : `. Now ≈ ${Math.round(auto.approxElo / 50) * 50}` : ''}.`}
           </p>
         ) : (
           <>
@@ -67,11 +93,17 @@ function GameSetup({ onStarted }: { onStarted(): void }) {
               <input id="opponent-elo" type="range" min={MIN_OPPONENT_ELO} max={MAX_OPPONENT_ELO} step={25} value={manualElo}
                 onChange={(e) => setManualElo(Number(e.target.value))} />
             </label>
-            <p className="small muted">The opponent plays at this strength, whatever your own rating is. 600 is a beginner, 3000 is a very strong engine.</p>
+            <p className="small muted">600 beginner · 3000 expert</p>
           </>
         )}
-      </section>
-      <GameOptions o={o} startOpen />
+      </section>}
+      <GameOptions o={o} />
+      {(s.gameService.commitLocalMove || s.watch) && <details className="options"><summary>More ways to play</summary><div className="options-body">
+        {s.gameService.commitLocalMove && <button type="button" className="btn" disabled={busy} onClick={() => void start({ localPlayerGame: true,mode: 'COACHING',engineProfile: 'LADDER_SPARRING_HUMANLIKE',playerColor: 'WHITE',timeControl: timeControlOf(o),touchMoveStrict: o.touch }).then(onStarted)}>Two players on this phone</button>}
+        {s.watch && <button type="button" className="btn" onClick={() => setWatching(true)}>Watch two computers</button>}
+      </div></details>}
+      <ErrorNote error={opponentError} />
+      {opponentError && <button type="button" className="btn" onClick={reload}>Retry opponent</button>}
       <ErrorNote error={error} />
     </Screen>
   );

@@ -2,12 +2,11 @@ import { StrictMode, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Capacitor } from '@capacitor/core';
 import '@lichess-org/chessground/assets/chessground.base.css';
-import '@lichess-org/chessground/assets/chessground.brown.css';
-import '@lichess-org/chessground/assets/chessground.cburnett.css';
 import './styles.css';
 import './styles/v15.css';
+import './styles/board-brand.css';
 import { App } from './App';
-import { createDemoServices } from './ui/demoServices';
+import { APP_NAME } from './shared/branding';
 import type { AppServices } from './ui/services';
 import { resolveServices } from './integration/resolveServices';
 
@@ -16,7 +15,7 @@ const getServices = (): Promise<AppServices> => resolveServices({
   native: Capacitor.isNativePlatform(),
   injected: (globalThis as { __GF_SERVICES__?: AppServices }).__GF_SERVICES__,
   createNative: async () => (await (await import('./integration/nativeBootstrap')).createNativeServices()).services,
-  createDemo: () => createDemoServices(),
+  createDemo: async () => (await import('./ui/demoServices')).createDemoServices(),
 });
 
 const root = createRoot(document.getElementById('root')!);
@@ -31,7 +30,7 @@ function StartFailure({ message, attempts, onRetry }: { message: string; attempt
   const [details, setDetails] = useState(false);
   return (
     <div role="alert" className="start-failure">
-      <h1>Chess Instinct could not open your saved data</h1>
+      <h1>{APP_NAME} could not open your saved data</h1>
       <p>Your games, opening sets and progress are still on this phone. Nothing has been deleted.</p>
       <p>This usually clears on its own. Tap Try again. If it does not work, close the app completely and open it again.</p>
       <button type="button" className="btn btn-primary btn-big" onClick={onRetry}>Try again</button>

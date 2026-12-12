@@ -15,20 +15,23 @@ export function OtbImportCard({ onImported }: { onImported(): void }) {
   const shared = useUi((u) => u.sharedPgn);
   const setShared = useUi((u) => u.setSharedPgn);
   const [text, setText] = useState('');
+  const [url,setUrl] = useState('');
   const [name, setName] = useState('');
   const [side, setSide] = useState<Color | 'AUTO'>('AUTO');
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<PgnImportSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
   // A PGN shared from another app lands in the box (and the card is shown open).
-  useEffect(() => { if (shared) { setText(shared); setResult(null); setError(null); setShared(null); } }, [shared, setShared]);
+  useEffect(() => { if (shared) { setText(shared); setResult(null); setError(null); } }, [shared]);
 
-  const run = async () => {
+  const run = async (source: 'PGN' | 'URL' = 'PGN') => {
     setBusy(true); setError(null); setResult(null);
     try {
-      const r = await s.lichess.importPgn(text, { ...(name.trim() ? { playerName: name.trim() } : {}), ...(side !== 'AUTO' ? { playerColor: side } : {}) });
+      const options = { ...(name.trim() ? { playerName: name.trim() } : {}), ...(side !== 'AUTO' ? { playerColor: side } : {}) };
+      if (source === 'URL' && !s.lichess.importGameUrl) throw new Error('Game link import could not open. Try importing the PGN file.');
+      const r = source === 'URL' ? await s.lichess.importGameUrl!(url.trim(),options) : await s.lichess.importPgn(text,options);
       setResult(r);
-      if (r.imported > 0) { setText(''); onImported(); }
+      if (r.imported > 0) { if (source === 'PGN') { setText(''); setShared(null); } else setUrl(''); onImported(); }
     } catch (e) { setError(errorText(e)); } finally { setBusy(false); }
   };
   const choose = async () => {
@@ -38,7 +41,7 @@ export function OtbImportCard({ onImported }: { onImported(): void }) {
 
   return (
     <Card title="Import a game played away from the app">
-      <p className="small muted">Paste the moves of the game. Most chess apps and sites copy them as text in this shape.</p>
+      <p className="small muted">Paste the game's PGN or choose a file.</p>
       <label className="field">Game moves
         <textarea aria-label="Game moves" rows={5} value={text} onChange={(e) => setText(e.target.value)} placeholder={'[Event "Club night"]\n[White "…"]\n[Black "…"]\n[Result "1-0"]\n\n1. e4 e5 …'} />
       </label>
@@ -54,6 +57,11 @@ export function OtbImportCard({ onImported }: { onImported(): void }) {
         <button type="button" className="btn btn-primary" disabled={busy || !text.trim()} onClick={() => void run()}>Import game</button>
         <button type="button" className="btn" onClick={() => void choose()}>Choose .pgn file</button>
       </div>
+      {s.lichess.importGameUrl && <details className="options"><summary>Import a Lichess link</summary>
+        <p className="small muted">Only finished games can be imported.</p>
+        <label className="field">Finished game link<input type="url" inputMode="url" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://lichess.org/…" /></label>
+        <button type="button" className="btn" disabled={busy || !url.trim()} onClick={() => void run('URL')}>{busy ? 'Importing…' : 'Import link'}</button>
+      </details>}
       <ErrorNote error={error} />
       {result && (
         <div role="status" aria-label="Import result">

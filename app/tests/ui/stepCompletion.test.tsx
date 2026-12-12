@@ -157,6 +157,33 @@ describe('finishing the work ticks the right step', () => {
     expect(complete).toHaveBeenCalledTimes(1); // opening the next step ticked nothing
   });
 
+  it('a plan-assigned Repeat rounds warm-up credits WARMUP at its target count, never FOCUS', async () => {
+    const s = await calibrated();
+    useNav.getState().go('tactics', { tab: 'woodpecker', step: 'WARMUP', targetCount: '2', from: 'plan' });
+    vi.spyOn(s.plans, 'today').mockResolvedValue({ date: '2026-12-12', restDay: false, focus: 'Tactics', steps: [
+      { kind: 'WARMUP', title: 'Round practice', minutes: 6, done: false, target: 'tactics', targetTab: 'woodpecker', targetCount: 2 },
+      { kind: 'FOCUS', title: 'Tactics practice', minutes: 9, done: false, target: 'tactics' },
+    ] });
+    vi.spyOn(s.training.woodpecker, 'state').mockResolvedValue({ setId: 'set', size: 300, cycle: 1, cycleDays: 28,
+      solved: 0, cooldownUntil: null, locked: true, overrideAllowed: false, status: 'ACTIVE' });
+    let n = 0;
+    const next = vi.spyOn(s.training.tactics, 'nextPuzzle').mockImplementation(async () => puzzle(`round-${++n}`));
+    vi.spyOn(s.training.tactics, 'reply').mockResolvedValue({ replyUci: null, done: true });
+    const submit = vi.spyOn(s.training.tactics, 'submit').mockResolvedValue({ correct: true, solutionSan: ['Rd8+'] });
+    const complete = vi.spyOn(s.plans, 'completeStep');
+    const rec = recorder();
+    renderUi(<TacticsScreen />, { services: s, adapter: rec.factory });
+    for (let i = 1; i <= 3; i++) {
+      await waitFor(() => expect(next).toHaveBeenCalledTimes(i));
+      await waitFor(() => expect(rec.last().movable?.events?.after).toBeTruthy());
+      await act(async () => { rec.last().movable!.events!.after!('d2' as never, 'd8' as never, {} as never); });
+      await waitFor(() => expect(submit).toHaveBeenCalledTimes(i));
+      if (i === 1) expect(complete).not.toHaveBeenCalled();
+      if (i < 3) fireEvent.click(await screen.findByRole('button', { name: 'Next puzzle' }));
+    }
+    expect(complete.mock.calls).toEqual([['WARMUP']]);
+  });
+
   it('Sparring: an early resignation ticks nothing; a finished game ticks SPARRING once', async () => {
     const s = await calibrated();
     const complete = vi.spyOn(s.plans, 'completeStep');

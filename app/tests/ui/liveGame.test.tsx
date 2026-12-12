@@ -38,14 +38,11 @@ test('a game restored with frozen clocks (app restart) shows the pause overlay',
   expect(screen.getByRole('button', { name: /paused — tap to resume/i })).toBeTruthy();
 });
 
-test('a casual live game has a Hint but no take-back or eval control, and locks navigation', () => {
+test('standard sparring has no hint, take-back or eval control, and locks navigation', () => {
   const { s, g } = servicesWithGame({ claimable: [] });
   renderUi(<LiveGame initial={g} onExit={() => undefined} />, { services: s });
-  const hint = screen.getByRole('button', { name: 'Hint' });
-  expect(hint).toBeTruthy();
-  // The Hint is the one control the casual game is allowed to add; everything else stays forbidden.
+  expect(screen.queryByRole('button', { name: 'Hint' })).toBeNull();
   for (const b of screen.queryAllByRole('button')) {
-    if (b === hint) continue;
     expect(`${b.textContent} ${b.getAttribute('aria-label') ?? ''}`).not.toMatch(FORBIDDEN_LIVE_CONTROL);
   }
   expect(screen.queryByRole('button', { name: /claim draw/i })).toBeNull();
@@ -75,6 +72,12 @@ test('engine fallback banner is shown when the WASM engine took over', () => {
   const { s, g } = servicesWithGame({ engineFallback: true });
   renderUi(<LiveGame initial={g} onExit={() => undefined} />, { services: s });
   expect(screen.getByText(/backup engine took over/i)).toBeTruthy();
+});
+
+test('an initially selected WASM engine is not reported as a crash or fallback', () => {
+  const { s,g } = servicesWithGame({ engineImpl: 'STOCKFISH_WASM',engineFallback: false });
+  renderUi(<LiveGame initial={g} onExit={() => undefined} />, { services: s });
+  expect(screen.queryByText(/backup engine took over/i)).toBeNull();
 });
 
 test('COACHING: the autopsy overlay replaces the pause overlay; "Resume live game" calls resume() to restart the clock', async () => {

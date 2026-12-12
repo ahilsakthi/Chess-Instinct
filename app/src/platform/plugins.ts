@@ -2,6 +2,9 @@
 // and for optional official plugins that are used only when present (feature detection).
 // Only modules under app/src/platform may import @capacitor/core (AGENTS.md: domain code never imports Capacitor).
 import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
+import { App } from '@capacitor/app';
+import type { HttpResponse } from '../shared/platform';
+import type { GoogleAccount, GoogleAuthorizedRequest } from '../shared/types';
 
 export type { PluginListenerHandle };
 
@@ -34,13 +37,13 @@ export type NotificationPermission = 'granted' | 'denied' | 'prompt' | 'prompt-w
 
 /** AnalysisServicePlugin.kt — foreground service with progress notification. */
 export interface AnalysisServicePlugin {
-  start(opts: { title?: string; text?: string; progress?: number; total?: number }): Promise<void>;
-  update(opts: { title?: string; text?: string; progress?: number; total?: number }): Promise<void>;
+  start(opts: { title?: string; text?: string; progress?: number; total?: number; jobId?: string }): Promise<void>;
+  update(opts: { title?: string; text?: string; progress?: number; total?: number; jobId?: string }): Promise<void>;
   stop(): Promise<void>;
   isRunning(): Promise<{ running: boolean }>;
   checkNotificationPermission(): Promise<{ notifications: NotificationPermission }>;
   requestNotificationPermission(): Promise<{ notifications: NotificationPermission }>;
-  addListener(event: 'cancelRequested' | 'timeout', fn: () => void): Promise<PluginListenerHandle>;
+  addListener(event: 'cancelRequested' | 'timeout', fn: (payload: {jobId?: string}) => void): Promise<PluginListenerHandle>;
 }
 
 export interface LichessSyncStatus {
@@ -63,6 +66,7 @@ export interface LichessSyncPlugin {
   /** Paged: pass the previous page's nextOffset until done (a page always ends on a line boundary). */
   readStaged(opts: { name: string; offset?: number; maxBytes?: number }): Promise<{ ndjson: string; nextOffset: number; done: boolean }>;
   deleteStaged(opts: { name: string }): Promise<void>;
+  quarantineStaged(opts: { name: string }): Promise<void>;
   reset(): Promise<void>;
 }
 
@@ -89,9 +93,14 @@ export interface KeepAwakePlugin {
 
 /** BackupFilePlugin.kt — SAF save/open + share sheet. `data` is Base64. */
 export interface BackupFilePlugin {
-  saveAs(opts: { fileName: string; mimeType?: string; data: string }): Promise<{ saved: boolean; uri?: string }>;
-  share(opts: { fileName: string; mimeType?: string; data: string }): Promise<{ shared: boolean }>;
-  pick(opts?: { mimeTypes?: string[] }): Promise<{ cancelled: true } | { cancelled: false; name: string | null; size: number; data: string }>;
+  saveAs(opts: { fileName: string; mimeType?: string; data?: string; transferId?: string }): Promise<{ saved: boolean; uri?: string }>;
+  share(opts: { fileName: string; mimeType?: string; data?: string; transferId?: string }): Promise<{ shared: boolean }>;
+  pick(opts?: { mimeTypes?: string[]; staged?: boolean }): Promise<{ cancelled: true } | { cancelled: false; name: string | null; size: number; data?: string; transferId?: string }>;
+  beginTransfer?(opts: { size: number }): Promise<{ id: string }>;
+  appendTransfer?(opts: { id: string; offset: number; data: string }): Promise<{ nextOffset: number }>;
+  readTransfer?(opts: { id: string; offset: number; maxBytes: number }): Promise<{ data: string; nextOffset: number; done: boolean }>;
+  releaseTransfer?(opts: { id: string }): Promise<void>;
+  purgeCache?(): Promise<void>;
 }
 
 export interface AppUpdateInstalledVersion { versionCode: number; versionName: string }
@@ -139,5 +148,13 @@ export const LichessStream = registerPlugin<LichessStreamPlugin>('LichessStream'
 export const KeepAwake = registerPlugin<KeepAwakePlugin>('KeepAwake');
 export const BackupFile = registerPlugin<BackupFilePlugin>('BackupFile');
 export const AppUpdate = registerPlugin<AppUpdatePlugin>('AppUpdate');
-export const AppPlugin = registerPlugin<AppPluginLike>('App');
+export const AppPlugin: AppPluginLike = App;
 export const NetworkPlugin = registerPlugin<NetworkPluginLike>('Network');
+export interface GoogleAuthNativePlugin {
+  signIn(): Promise<GoogleAccount>;
+  restore(): Promise<{ account: GoogleAccount | null }>;
+  signOut(): Promise<void>;
+  request(request: GoogleAuthorizedRequest): Promise<HttpResponse>;
+  consumeCrash?(): Promise<{ crash: { id: string; time: string; build: string; message: string } | null }>;
+}
+export const GoogleAuthNative = registerPlugin<GoogleAuthNativePlugin>('GoogleAuth');

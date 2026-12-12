@@ -1,5 +1,5 @@
 // TRAINING workstream — player profile, settings, audit helpers and calibration (BRD §3.8, FR-PLAY-03,
-// §5.1 calibration.*). This module imports no other training module so the rest can depend on it.
+// §5.1 calibration.*).
 //
 // LIGHTER START (D-29). The rating is provisional from day one and refined in three layers:
 //   1. Day one: the player's self-reported Lichess Rapid rating (the seed) is the working rating, marked provisional.
@@ -15,6 +15,7 @@
 //     the seed rating (see estimateRatingFromGames).
 //   - puzzle test: Elo staircase starting at the seed rating, K = max(16, 64 / 2^floor(i/10)).
 import type { Db, IdSource, TimeSource } from '../shared/platform';
+import { recordFailedPackPuzzle } from './failedReplay';
 
 // ------------------------------------------------------------------ shared training helpers
 export type ArsenalType = 'CLASSICAL_PRIMARY' | 'BULLETPROOF_SOLID' | 'SHARP_MUST_WIN' | 'SURPRISE_SIDELINE';
@@ -62,7 +63,28 @@ export const DAY_MS = 86_400_000;
 export const HOUR_MS = 3_600_000;
 export function addMs(iso: string, ms: number): string { return new Date(Date.parse(iso) + ms).toISOString(); }
 export function addDays(iso: string, days: number): string { return addMs(iso, days * DAY_MS); }
+/** A calendar date in the phone's timezone; timestamps stay in UTC in storage. */
+export function localDate(iso: string | number = Date.now()): string {
+  if (typeof iso === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso;
+  const d = new Date(iso);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+export function endOfLocalDay(iso: string): string {
+  const d = new Date(iso); d.setHours(23, 59, 59, 999); return d.toISOString();
+}
+export function nextLocalDay(iso: string, days = 1): string {
+  const d = new Date(iso); d.setDate(d.getDate() + days); d.setHours(0, 0, 0, 0); return d.toISOString();
+}
 export function clamp(v: number, lo: number, hi: number): number { return Math.min(hi, Math.max(lo, v)); }
+
+export function isWoodpeckerCooldownHours(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 48 && value <= 72;
+}
+
+export function normalizeWoodpeckerCooldownHours(value: unknown): number {
+  const number = typeof value === 'number' || typeof value === 'string' ? Number(value) : NaN;
+  return Number.isFinite(number) ? clamp(number, 48, 72) : DEFAULT_SETTINGS.woodpecker_cooldown_hours;
+}
 
 export function parseJson<T>(text: unknown, fallback: T): T {
   if (typeof text !== 'string') return fallback;
@@ -114,17 +136,18 @@ export async function readSettings(db: Db): Promise<TrainingSettings> {
     arsenal_weights: { ...DEFAULT_ARSENAL_WEIGHTS, ...(raw.arsenal_weights ?? {}) },
   };
   s.shock_injection_rate = clamp(Number(s.shock_injection_rate), 0, 0.5);
-  s.woodpecker_cooldown_hours = clamp(Number(s.woodpecker_cooldown_hours), 48, 72);
+  s.woodpecker_cooldown_hours = normalizeWoodpeckerCooldownHours(s.woodpecker_cooldown_hours);
   return s;
 }
 
 export async function updateSettings(db: Db, time: TimeSource, patch: Partial<TrainingSettings>): Promise<TrainingSettings> {
-  await ensureProfile(db, time);
-  const p = (await getProfile(db))!;
-  const raw = parseJson<Record<string, unknown>>(p.settings, {});
-  const next = { ...raw, ...patch };
-  await db.run('UPDATE player_profile SET settings = ?, updated_at = ? WHERE id = 1', [JSON.stringify(next), time.nowIso()]);
-  return readSettings(db);
+  return db.transaction(async (tx) => {
+    const profile = await ensureProfile(tx, time);
+    const raw = parseJson<Record<string, unknown>>(profile.settings, {});
+    const next = { ...raw, ...patch };
+    await tx.run('UPDATE player_profile SET settings = ?, updated_at = ? WHERE id = 1', [JSON.stringify(next), time.nowIso()]);
+    return readSettings(tx);
+  });
 }
 
 /** Best current playing-strength estimate: calibrated rating, else reported seed, else 1608. */
@@ -264,10 +287,10 @@ export async function dedupeOpenRuns(db: Db): Promise<CalibrationRunRow | undefi
     for (const g of parseJson<string[]>(extra.assessment_game_ids, [])) if (!games.includes(g)) games.push(g);
     score ??= extra.puzzle_test_score; pr ??= extra.result_puzzle_rating; recall ??= extra.opening_recall_pct;
   }
-  await db.transaction(async () => {
-    await db.run('UPDATE calibration_runs SET assessment_game_ids = ?, puzzle_test_score = ?, result_puzzle_rating = ?, opening_recall_pct = ? WHERE id = ?',
+  await db.transaction(async (tx) => {
+    await tx.run('UPDATE calibration_runs SET assessment_game_ids = ?, puzzle_test_score = ?, result_puzzle_rating = ?, opening_recall_pct = ? WHERE id = ?',
       [JSON.stringify(games), score, pr, recall, keep.id]);
-    for (const extra of open.slice(1)) await db.run('DELETE FROM calibration_runs WHERE id = ?', [extra.id]);
+    for (const extra of open.slice(1)) await tx.run('DELETE FROM calibration_runs WHERE id = ?', [extra.id]);
   });
   return (await db.get<CalibrationRunRow>('SELECT * FROM calibration_runs WHERE id = ?', [keep.id]))!;
 }
@@ -317,26 +340,27 @@ export async function recordAssessmentGame(db: Db, runId: string, gameId: string
 
 /** Stores the adaptive puzzle-test outcome; also logs puzzle_attempts (mode CALIBRATION) for puzzles present in the DB. */
 export async function submitPuzzleTest(db: Db, ids: IdSource, time: TimeSource, runId: string, answers: PuzzleTestAnswer[]): Promise<{ rating: number; score: number }> {
-  await getRun(db, runId);
-  const seed = await currentRating(db);
-  const est = estimatePuzzleRating(answers, seed);
-  await db.transaction(async () => {
+  return db.transaction(async (tx) => {
+    const run = await getRun(tx, runId);
+    if (run.puzzle_test_score !== null && run.result_puzzle_rating !== null) return { rating: run.result_puzzle_rating, score: run.puzzle_test_score };
+    const seed = await currentRating(tx), est = estimatePuzzleRating(answers, seed);
     let before = seed;
     for (let i = 0; i < answers.length; i++) {
       const a = answers[i]!;
       const after = est.trajectory[i]!;
-      if (a.puzzleId && (await db.get('SELECT 1 FROM puzzles WHERE puzzle_id = ?', [a.puzzleId]))) {
-        await db.run(
+      if (a.puzzleId && (await tx.get('SELECT 1 FROM puzzles WHERE puzzle_id = ?', [a.puzzleId]))) {
+        await tx.run(
           `INSERT INTO puzzle_attempts (id, puzzle_id, mode, submitted_moves, is_correct, rating_before, rating_after, time_spent_ms, attempted_at)
            VALUES (?, ?, 'CALIBRATION', ?, ?, ?, ?, ?, ?)`,
           [ids.newId(), a.puzzleId, JSON.stringify(a.submittedMoves ?? []), a.correct ? 1 : 0, before, after, a.timeSpentMs ?? 0, time.nowIso()],
         );
+        if (!a.correct) await recordFailedPackPuzzle(tx, time, a.puzzleId);
       }
       before = after;
     }
-    await db.run('UPDATE calibration_runs SET puzzle_test_score = ?, result_puzzle_rating = ? WHERE id = ?', [est.score, est.rating, runId]);
+    await tx.run('UPDATE calibration_runs SET puzzle_test_score = ?, result_puzzle_rating = ? WHERE id = ?', [est.score, est.rating, runId]);
+    return { rating: est.rating, score: est.score };
   });
-  return { rating: est.rating, score: est.score };
 }
 
 export async function submitOpeningRecall(db: Db, runId: string, result: { correct: number; total: number }): Promise<number | null> {
@@ -414,10 +438,10 @@ export async function refineRatingFromSparring(db: Db, ids: IdSource, time: Time
   const rating = provisionalRating(seed, await levelCheckPuzzleRating(db), a.results);
   if (rating === profile.calibrated_rating) return null;
   const now = time.nowIso();
-  await db.transaction(async () => {
-    await db.run('UPDATE player_profile SET calibrated_rating = ?, updated_at = ? WHERE id = 1', [rating, now]);
-    await db.run("INSERT INTO rating_history (id, source, rating, recorded_at) VALUES (?, 'APP_CALIBRATED', ?, ?)", [ids.newId(), rating, now]);
-    await audit(db, ids, time, 'RATING_REFINED', { rating, games: a.counted });
+  await db.transaction(async (tx) => {
+    await tx.run('UPDATE player_profile SET calibrated_rating = ?, updated_at = ? WHERE id = 1', [rating, now]);
+    await tx.run("INSERT INTO rating_history (id, source, rating, recorded_at) VALUES (?, 'APP_CALIBRATED', ?, ?)", [ids.newId(), rating, now]);
+    await audit(tx, ids, time, 'RATING_REFINED', { rating, games: a.counted });
   });
   return rating;
 }
@@ -469,24 +493,24 @@ export async function completeCalibration(db: Db, ids: IdSource, time: TimeSourc
   const levels = moduleLevelsFor(rating, puzzleRating, run.opening_recall_pct);
   const now = time.nowIso();
   let baselineStarted = false;
-  await db.transaction(async () => {
-    await db.run('UPDATE calibration_runs SET result_rating = ?, result_puzzle_rating = ?, module_levels = ?, completed_at = ? WHERE id = ?',
+  await db.transaction(async (tx) => {
+    await tx.run('UPDATE calibration_runs SET result_rating = ?, result_puzzle_rating = ?, module_levels = ?, completed_at = ? WHERE id = ?',
       [rating, puzzleRating, JSON.stringify(levels), now, runId]);
     baselineStarted = run.run_type === 'INITIAL' && profile.baseline_started_at == null;
-    await db.run(
+    await tx.run(
       `UPDATE player_profile SET calibrated_rating = ?, calibrated_puzzle_rating = ?, calibration_status = 'COMPLETE',
          baseline_started_at = COALESCE(baseline_started_at, ?), updated_at = ? WHERE id = 1`,
       [rating, puzzleRating, baselineStarted ? now : null, now],
     );
-    if (!redo || rating !== profile.calibrated_rating) await db.run("INSERT INTO rating_history (id, source, rating, recorded_at) VALUES (?, 'APP_CALIBRATED', ?, ?)", [ids.newId(), rating, now]);
-    await db.run("INSERT INTO rating_history (id, source, rating, recorded_at) VALUES (?, 'APP_PUZZLE', ?, ?)", [ids.newId(), puzzleRating, now]);
-    await audit(db, ids, time, 'CALIBRATION_COMPLETED', { runId, runType: run.run_type, rating, puzzleRating, games: games!.length, baselineStarted });
+    if (!redo || rating !== profile.calibrated_rating) await tx.run("INSERT INTO rating_history (id, source, rating, recorded_at) VALUES (?, 'APP_CALIBRATED', ?, ?)", [ids.newId(), rating, now]);
+    await tx.run("INSERT INTO rating_history (id, source, rating, recorded_at) VALUES (?, 'APP_PUZZLE', ?, ?)", [ids.newId(), puzzleRating, now]);
+    await audit(tx, ids, time, 'CALIBRATION_COMPLETED', { runId, runType: run.run_type, rating, puzzleRating, games: games!.length, baselineStarted });
   });
   return { runId, rating, puzzleRating, moduleLevels: levels, baselineStarted };
 }
 
 export const MONTHLY_PRIOR_GAMES = 4;
-export const MIN_MONTHLY_GAMES = 3;
+export const MIN_MONTHLY_GAMES = 4;
 
 /**
  * True when no calibration completed in the last 30 days. A player who never did the Level check has no completed run:
@@ -509,9 +533,14 @@ export async function monthlyRecalibration(db: Db, ids: IdSource, time: TimeSour
   const profile = await ensureProfile(db, time);
   const current = profile.calibrated_rating ?? profile.reported_lichess_rapid ?? SEED_LICHESS_RAPID;
   const since = addDays(time.nowIso(), -30);
-  const rows = await db.all<GameResultRow & { id: string }>(
-    `SELECT id, player_color, result, engine_strength_cap, opponent_rating FROM games
-     WHERE status = 'COMPLETED' AND COALESCE(completed_at, started_at) >= ?`, [since]);
+  const candidates = await db.all<GameResultRow & { id: string; termination_reason: string | null; player_moves: number }>(
+    `SELECT g.id, g.player_color, g.result, g.engine_strength_cap, g.opponent_rating, g.termination_reason,
+       (SELECT COUNT(*) FROM game_moves m WHERE m.game_id = g.id AND m.side = g.player_color) AS player_moves FROM games g
+     WHERE g.status = 'COMPLETED' AND COALESCE(g.completed_at, g.started_at) >= ?
+       AND g.source = 'IN_APP_SPARRING' AND g.engine_profile LIKE 'LADDER!_%' ESCAPE '!'
+       AND g.starting_fen LIKE 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w %'
+       AND g.time_control_initial_sec >= 600`, [since]);
+  const rows = candidates.filter((g) => gameCountsAsReal({ terminationReason: g.termination_reason, playerMoves: g.player_moves }));
   const games = toAssessment(rows);
   const used = games.length >= MIN_MONTHLY_GAMES ? games : [];
   const runId = await openRunIfNone(db, ids, 'MONTHLY', { gameIds: rows.map((r) => r.id), puzzleRating: profile.calibrated_puzzle_rating, nowMs: time.nowMs() });

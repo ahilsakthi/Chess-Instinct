@@ -8,7 +8,7 @@ import type { DeviceBudgets, UciEngine } from '../../src/shared/types';
 import type { Db, NdjsonStreamClient, HttpRequest, LineStream } from '../../src/shared/platform';
 import { freshDb } from '../shared/testDb';
 import { MemorySecretStore, seqIds } from '../data/helpers';
-import { FakeClock, MockHttp, json } from '../lichess/helpers';
+import { FakeClock, MockHttp, deferred, json } from '../lichess/helpers';
 
 const START = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 const SMALL: DeviceBudgets['perMode'] = { SPARRING: { depth: 4, movetimeMs: 100 }, ANALYSIS: { depth: 6 }, COACH_LIVE: { depth: 6 }, COACHING: { depth: 4, movetimeMs: 100 }, ENDGAME: { depth: 4, movetimeMs: 100 }, LINE_TEST: { depth: 4, movetimeMs: 100 } };
@@ -36,7 +36,7 @@ describe('live-game lock (Invariant 5, audit round 3)', () => {
       ['Me', JSON.stringify({ perMode: SMALL, threads: 1, hashMb: 16, lc0Enabled: false, measuredAt: '2026-11-21T00:00:00Z' })]);
     return db;
   }
-  async function boot(db: Db, o: { signedIn?: boolean; online?: () => boolean; http?: MockHttp; clock?: FakeClock; stream?: NdjsonStreamClient } = {}) {
+  async function boot(db: Db, o: { signedIn?: boolean; online?: () => boolean; http?: MockHttp; clock?: FakeClock; stream?: NdjsonStreamClient; beginnerFeatures?: boolean } = {}) {
     const secrets = new MemorySecretStore();
     if (o.signedIn) {
       await secrets.set('lichess_token', 'tok');
@@ -50,6 +50,7 @@ describe('live-game lock (Invariant 5, audit round 3)', () => {
       db, engine: new EngineBridge({ wasm: async () => eng }), secrets, time: clock, scheduler: clock, ids: seqIds(`l${Math.random().toString(36).slice(2, 6)}`),
       http, connectivity: { isOnline: async () => (o.online ? o.online() : true) }, openBytes: (b) => openSqlJsDb(b),
       timers: { setInterval: () => 1, clearInterval: () => undefined }, analyseOnStart: false, maintenanceOnStart: false,
+      ...(o.beginnerFeatures ? { beginnerFeatures: true } : {}),
       ...(o.stream ? { stream: o.stream } : {}),
     };
     const H = await createRealServices(deps);
@@ -61,6 +62,80 @@ describe('live-game lock (Invariant 5, audit round 3)', () => {
 
   // ----------------------------------------------------------------------------------------------------- H2
   describe('H2: a game on the Lichess account locks engine output', () => {
+    it('limits opponent threats to saved positions and withholds both routes during live play', async () => {
+      let playing = false;
+      const http = new MockHttp().on('https://lichess.org/api/account/playing', () => json(200, playing ? PLAYING : { nowPlaying: [] }));
+      const a = await boot(await newDb(), { signedIn: true, http, beginnerFeatures: true });
+      const gameOptions = { mode: 'SPARRING' as const, engineProfile: 'LADDER_SPARRING_HUMANLIKE' as const, playerColor: 'WHITE' as const,
+        timeControl: { initialSec: 600, incrementSec: 0 } };
+      try {
+        const game = await a.s.gameService.createGame(gameOptions);
+        await a.s.gameService.resign(game.id);
+        const study = a.s.study!;
+        const saved = await study.createStudy({ title: 'Threat checks', fen: '5k2/8/8/8/1b6/2R5/8/4K3 w - - 0 1' });
+        const node = (await study.tree(saved.id)).nodes[0]!;
+        const reviewed = { kind: 'REVIEW' as const, fen: START, context: { gameId: game.id, fromPly: 0 } };
+        const studied = { kind: 'STUDY' as const, studyId: saved.id, nodeId: node.id };
+        const threats = a.s.positionThreats!;
+        await expect(threats(reviewed)).resolves.toMatchObject({ basis: 'IF_PASS', moves: [] });
+        await expect(threats(studied)).resolves.toMatchObject({ basis: 'IF_PASS', moves: expect.arrayContaining([expect.objectContaining({ uci: 'b4c3' })]) });
+        await expect(threats({ ...reviewed, fen: node.fen })).rejects.toThrow(/position from a finished game or saved analysis/i);
+        await expect(threats({ ...studied, studyId: 'a-different-study' })).rejects.toThrow(/position from a finished game or saved analysis/i);
+
+        const active = await a.s.gameService.createGame(gameOptions);
+        await expect(threats(reviewed)).rejects.toThrow(/locked while a game/i);
+        await expect(threats(studied)).rejects.toThrow(/locked while a game/i);
+        await a.s.gameService.resign(active.id);
+
+        playing = true;
+        await a.clock.advance(11_000);
+        await expect(threats(reviewed)).rejects.toThrow(/playing a game on Lichess/i);
+        await expect(threats(studied)).rejects.toThrow(/playing a game on Lichess/i);
+      } finally {
+        await a.H.idle();
+        a.H.dispose();
+        await a.db.close();
+      }
+    });
+
+    it('withholds a Lab result if local play begins during the final remote check', async () => {
+      const checkStarted = deferred<void>(), checkResult = deferred<ReturnType<typeof json>>();
+      let waitForFinalCheck = false;
+      const clear = json(200, { nowPlaying: [] });
+      const http = new MockHttp().on('https://lichess.org/api/account/playing', async () => {
+        if (!waitForFinalCheck) return clear;
+        checkStarted.resolve();
+        return checkResult.promise;
+      });
+      const a = await boot(await newDb(), { signedIn: true, http, beginnerFeatures: true });
+      const study = a.s.study!;
+      const saved = await study.createStudy({ title: 'Fair play during Lab review' });
+      const root = (await study.tree(saved.id)).nodes[0]!;
+      const run = a.db.run.bind(a.db);
+      const afterInsert = vi.spyOn(a.db, 'run').mockImplementation(async (sql, params) => {
+        const result = await run(sql, params);
+        if (sql.startsWith('INSERT INTO study_evaluations')) {
+          a.clock.now += 11_000; // expire the cleared remote probe only after the engine result has been saved
+          waitForFinalCheck = true;
+        }
+        return result;
+      });
+      try {
+        const evaluated = study.evaluate(saved.id, root.id, { depth: 6, movetimeMs: 500 });
+        const checked = expect(evaluated).rejects.toThrow(/locked while a game/i);
+        await checkStarted.promise;
+        await a.s.gameService.createGame({ mode: 'SPARRING', engineProfile: 'LADDER_SPARRING_HUMANLIKE',
+          playerColor: 'WHITE', timeControl: { initialSec: 600, incrementSec: 0 } });
+        checkResult.resolve(clear);
+        await checked;
+      } finally {
+        checkResult.resolve(clear);
+        afterInsert.mockRestore();
+        a.H.dispose();
+        await a.db.close();
+      }
+    });
+
     it('signed in + online + a game in progress: analysis is refused; Lichess says clear: the normal review-only rule applies', async () => {
       let answer: 'playing' | 'clear' | 'down' = 'playing';
       const http = new MockHttp().on('https://lichess.org/api/account/playing', () =>

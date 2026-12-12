@@ -44,13 +44,15 @@ export function DrillBoard({ fen, answerFen, playerColor, blind, fading, onAnswe
   onNext?(): void; nextLabel?: string; header?: ReactNode; /** One plain line under the board: the rule of this drill, or what to do next. */ guidance?: ReactNode;
 }) {
   const start = answerFen ?? fen;
-  const hiddenTree = blind && answerFen !== undefined && answerFen !== fen;
+  const hiddenTree = blind && (!!onStep || (answerFen !== undefined && answerFen !== fen));
   const [line, setLine] = useState<string[]>([]);
   const [shownFen, setShownFen] = useState(fen);
   const [feedback, setFeedback] = useState<DrillFeedback | null>(null);
+  const [pendingLine, setPendingLine] = useState<string[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  useEffect(() => { setShownFen(fen); setLine([]); setFeedback(null); setError(null); }, [fen, answerFen]);
+  const inFlight = useRef(false);
+  useEffect(() => { setShownFen(fen); setLine([]); setFeedback(null); setPendingLine(null); setError(null); }, [fen, answerFen]);
   // On a phone the board fills the screen: bring the verdict and the Next button into view as soon as they exist (PM-02).
   const verdict = useRef<HTMLDivElement>(null);
   useEffect(() => { if (feedback) verdict.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' }); }, [feedback]);
@@ -58,40 +60,67 @@ export function DrillBoard({ fen, answerFen, playerColor, blind, fading, onAnswe
   const logicFen = playAll(start, line);
   const multi = !!onStep;
 
-  const answer = async (uci: string) => {
-    setBusy(true); setError(null);
-    const after = applyUci(logicFen, uci);
-    if (!after && multi) { setBusy(false); setError('That move is not legal here.'); return; }
-    if (after && !hiddenTree) setShownFen(after.fen);
+  const gradeBuffered = async (answerLine: string[]) => {
     try {
+      setFeedback(onComplete ? await onComplete(answerLine) : { correct: null, text: 'Saved.' });
+      setPendingLine(null);
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+
+  const retry = async () => {
+    if (!pendingLine || inFlight.current) return;
+    inFlight.current = true;
+    setBusy(true); setError(null);
+    try { await gradeBuffered(pendingLine); }
+    finally { inFlight.current = false; setBusy(false); }
+  };
+
+  const answer = async (uci: string) => {
+    if (inFlight.current || pendingLine || feedback) return;
+    inFlight.current = true;
+    setBusy(true); setError(null);
+    try {
+      const after = applyUci(logicFen, uci);
+      if (after && !hiddenTree) setShownFen(after.fen);
       if (!multi) {
         if (!onAnswer) throw new Error('No answer handler');
         setFeedback(await onAnswer(uci));
         return;
       }
+      if (!after) throw new Error('That move is not legal here.');
       let next = [...line, uci];
       const r = await onStep!(next);
-      if (!r.done && r.replyUci) {
+      let endFen = after.fen;
+      if (r.replyUci) {
+        const afterReply = applyUci(endFen, r.replyUci);
+        if (!afterReply) throw new Error('The next move could not be prepared. Try again.');
         next = [...next, r.replyUci];
-        if (!hiddenTree) setShownFen(playAll(start, next));
+        endFen = afterReply.fen;
+        if (!hiddenTree) setShownFen(endFen);
       }
       setLine(next);
-      if (r.done || isGameOver(playAll(start, next))) setFeedback(onComplete ? await onComplete(next) : { correct: null, text: 'Saved.' });
+      if (r.done || isGameOver(endFen)) {
+        setPendingLine(next);
+        await gradeBuffered(next);
+      }
     } catch (e) {
       setError(errorText(e));
       if (!hiddenTree) setShownFen(multi ? playAll(start, line) : fen);
-    } finally { setBusy(false); }
+    } finally { inFlight.current = false; setBusy(false); }
   };
 
   const sans = line.length ? uciLineToSan(start, line) : [];
   return (
     <div className="drill">
       {header}
-      <IronChessboard mode={blind ? 'BLIND' : 'LIVE'} fen={hiddenTree ? fen : shownFen} playerColor={playerColor} interactive={!feedback && !busy}
+      <IronChessboard mode={blind ? 'BLIND' : 'LIVE'} fen={hiddenTree ? fen : shownFen} playerColor={playerColor} interactive={!feedback && !pendingLine && !busy}
         onMove={(u) => void answer(u)} fading={fading} {...(hiddenTree ? { inputFen: logicFen } : {})} />
       {guidance && <div className="guidance">{guidance}</div>}
       {multi && sans.length > 0 && <p className="small" aria-label="Your line">Your line: {scoreLine(start, sans)}</p>}
       {error && <p className="error" role="alert">{error}</p>}
+      {pendingLine && !feedback && <button type="button" className="btn" disabled={busy} onClick={() => void retry()}>{busy ? 'Saving answer…' : 'Retry answer'}</button>}
       {feedback && (
         <div ref={verdict} className={`feedback ${feedback.correct === null ? '' : feedback.correct ? 'ok' : 'bad'}`} role="status">
           <strong>{feedback.correct === null ? 'Saved.' : feedback.correct ? '✓ Correct' : '✗ Not this time'}</strong> <span>{feedback.text}</span>

@@ -28,6 +28,26 @@ const base = (o: Partial<CreateGameInput> = {}): CreateGameInput => ({
 });
 const n = async (db: Db, sql: string, p: unknown[] = []) => Number((await db.get<{ c: number }>(sql, p))!.c);
 
+describe('approved abort before the first player move', () => {
+  it.each(['WHITE', 'BLACK'] as const)('ends an accidental %s start without a rated result and preserves all recorded moves', async (playerColor) => {
+    const { svc, db, completed } = await make();
+    const { game } = await svc.createGame(base({ playerColor }));
+    const before = await db.all('SELECT * FROM game_moves WHERE game_id=? ORDER BY ply', [game.gameId]);
+    const ended = await svc.abortBeforeFirstMove(game.gameId);
+    expect(ended).toMatchObject({ status: 'COMPLETED', result: '*', terminationReason: 'ABORT_BEFORE_FIRST_MOVE', clock: { runningSince: null } });
+    expect(await db.all('SELECT * FROM game_moves WHERE game_id=? ORDER BY ply', [game.gameId])).toEqual(before);
+    expect(completed).toEqual([]);
+    expect(await svc.getActiveGame()).toBeNull();
+  });
+  it('refuses after the player has made a move', async () => {
+    const { svc } = await make();
+    const { game } = await svc.createGame(base());
+    await svc.commitMove({ gameId: game.gameId, uci: 'e2e4', clientMoveId: 'first' });
+    await expect(svc.abortBeforeFirstMove(game.gameId)).rejects.toMatchObject({ code: 'ABORT_NOT_ALLOWED' });
+    expect((await svc.getActiveGame())?.gameId).toBe(game.gameId);
+  });
+});
+
 describe('GameService: creation and restore', () => {
   it('createGame writes an ACTIVE game with running clocks; engine moves first when player is Black', async () => {
     const { svc, engine } = await make();
@@ -303,7 +323,8 @@ describe('GameService: feedback contexts (FR-RULE-04)', () => {
     expect(r.coachingHold).toBe(true);
     expect(r.clock.runningSince).toBeNull();
     expect(coach.inputs[0]).toMatchObject({ playedUci: 'f2f3', moverColor: 'WHITE', fenBefore: START });
-    expect(coach.inputs[0]!.analysisAfter?.fen).toBe(r.move!.fenAfter);
+    // Coaching must run its own full-strength analysis, rather than reuse the deliberately weakened opponent search.
+    expect(coach.inputs[0]!.analysisAfter).toBeUndefined();
     expect(await n(db, 'SELECT COUNT(*) c FROM coaching_autopsies')).toBe(1);
     expect(await db.get('SELECT mistake_tier, win_prob_drop FROM game_moves WHERE ply = 1')).toEqual({ mistake_tier: 'MISTAKE', win_prob_drop: 15 });
     // The overlay never rolls anything back: play continues from the committed FEN.
