@@ -44,8 +44,12 @@ export function WarRoomScreen() {
               <tbody>
                 {d.data.kpis.map((k) => {
                   const met = k.current !== null && k.target !== null && (k.better === 'HIGHER' ? k.current >= k.target : k.current <= k.target);
-                  const show = (v: number | null) => v === null ? '—' : `${v}${k.unit === '%' ? '%' : k.unit ? ` ${k.unit}` : ''}`;
-                  return <tr key={k.id} className={k.target === null ? '' : met ? 'kpi-met' : 'kpi-miss'}><td>{k.label}</td><td>{show(k.current)}</td><td>{show(k.target)}</td></tr>;
+                  const show = (v: number | null) => v === null ? '—' : `${Number(v.toFixed(2))}${k.unit === '%' ? '%' : ''}`;
+                  const unit = k.unit && k.unit !== '%' && !/per (?:.* )?(game|week)$/i.test(k.label) ? ` (${k.unit})` : '';
+                  // Keep the comparison honest when distinct values round to the same text.
+                  const direction = k.current !== null && k.target !== null && k.current !== k.target && show(k.current) === show(k.target)
+                    ? (k.current > k.target ? 'Above ' : 'Below ') : '';
+                  return <tr key={k.id} className={k.target === null ? '' : met ? 'kpi-met' : 'kpi-miss'}><td>{k.label}{unit}</td><td>{direction}{show(k.current)}</td><td>{show(k.target)}</td></tr>;
                 })}
               </tbody>
             </table>
