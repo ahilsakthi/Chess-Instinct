@@ -136,11 +136,14 @@ jobs:
 
       - name: Check signing secrets are configured
         env:
+          EXPECTED_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
           KS: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KSP: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KA: ${{ secrets.ANDROID_KEY_ALIAS }}
           KP: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          set -euo pipefail
+          node tools/check_signing_cert.mjs --preflight
           for v in KS KSP KA KP; do
             if [ -z "${!v}" ]; then echo "::error::Missing signing secret ($v). See docs/VERSIONS.md 'Release signing'."; exit 1; fi
           done
@@ -252,12 +255,7 @@ jobs:
             fp="$(echo "$out" | sed -En 's/^(Signer #1|V[0-9.]+ Signer): certificate SHA-256 digest: //p' | head -n1 | tr 'A-F' 'a-f')"
             [ -n "$fp" ] || { echo "::error::could not read signing certificate fingerprint from $apk"; exit 1; }
             echo "Signing certificate SHA-256: $fp" >> "$GITHUB_STEP_SUMMARY"
-            if [ -n "${EXPECTED_CERT_SHA256:-}" ]; then
-              exp="$(echo "$EXPECTED_CERT_SHA256" | tr -d ':' | tr 'A-F' 'a-f')"
-              [ "$fp" = "$exp" ] || { echo "::error::signing certificate $fp does not match repository variable ANDROID_CERT_SHA256 ($exp). Wrong or replaced keystore?"; exit 1; }
-            else
-              echo "::warning::Repository variable ANDROID_CERT_SHA256 is not set, so the signing key was not checked. Save $fp as that variable (Settings > Secrets and variables > Actions > Variables) after the first release."
-            fi
+            node tools/check_signing_cert.mjs "$fp"
             abi="$(basename "$apk" | sed -E 's/^app-(.*)-release\.apk$/\1/')"
             cp "$apk" "release-assets/chessboom-${GITHUB_REF_NAME}-${abi}.apk"
           done

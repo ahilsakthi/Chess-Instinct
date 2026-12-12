@@ -17,7 +17,7 @@ async function fixture() {
   const policy = new MemorySecretStore();
   const server = new GoogleServer();
   const time = new FakeTime();
-  const state = { latestStatus: 200, installed: 1_000_000 };
+  const state = { latestTag: "v1.1.0", latestStatus: 200, installed: 1_000_000 };
   const account = { subject: 'update-test-account', name: 'Player' };
   let identity: typeof account | null = null;
   let sessions = 0;
@@ -39,7 +39,7 @@ async function fixture() {
     engine: new EngineBridge({ wasm: async () => engine }),
     http: { async request(request) {
       if (request.url.endsWith('/releases/latest')) return {
-        status: state.latestStatus, headers: {}, body: JSON.stringify({ tag_name: tag, assets: [
+        status: state.latestStatus, headers: {}, body: JSON.stringify({ tag_name: state.latestTag, assets: [
           { name: apk, size: 1200, browser_download_url: `${releaseRoot}/${apk}` },
           { name: 'SHA256SUMS.txt', size: 100, browser_download_url: `${releaseRoot}/SHA256SUMS.txt` },
         ] }),
@@ -98,4 +98,16 @@ it('uses the highest persisted mandatory version when Preferences and secure sto
   } finally {
     await handle?.idle(); handle?.dispose(); await f.db.close();
   }
+});
+
+it.each(['v1.0.0', 'invalid'])('rechecks a saved gate on restart against %s', async (latestTag) => {
+  const f = await fixture();
+  await f.policy.set(VERSION_KEY, '1001000');
+  f.state.latestTag = latestTag;
+  const handle = await f.boot();
+  try {
+    const status = await handle.services.appUpdate!.check();
+    expect(status.gate).toBe(latestTag === 'invalid' ? 'BLOCK' : 'NONE');
+    expect(await f.policy.get(VERSION_KEY)).toBe(latestTag === 'invalid' ? '1001000' : null);
+  } finally { await handle.idle(); handle.dispose(); await f.db.close(); }
 });

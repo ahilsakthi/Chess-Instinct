@@ -67,14 +67,17 @@ stored only as encrypted GitHub Actions secrets — never in the repository:
 | `ANDROID_KEY_ALIAS` | key alias |
 | `ANDROID_KEY_PASSWORD` | key password |
 
-One-time generation (any computer with a JDK):
-`keytool -genkeypair -v -keystore release.jks -alias gmf -keyalg RSA -keysize 4096 -validity 36500`.
-Losing this key means future updates cannot be installed over the old app (uninstall = data loss unless backed up).
+Keep the original v1.0.16 keystore. A replacement key prevents installation over the existing app.
+Before tagging, verify a trusted copy of the original APK using
+`apksigner verify --verbose --print-certs chessboom-v1.0.16-arm64-v8a.apk`.
+Set the repository variable `ANDROID_CERT_SHA256` to the signing **certificate** SHA-256 digest
+(64 hexadecimal digits, optionally separated into byte pairs with colons). The 31-byte checklist value is incomplete.
+Do not use the APK file hash or take the value from the new build. Missing or malformed pins block signing,
+and any mismatched signer stops publication.
 
-Optional but recommended: after the first signed release, copy the line "Signing certificate SHA-256: ..." from
-that release run's job summary into a GitHub repository **variable** (not a secret) named `ANDROID_CERT_SHA256`
-(Settings > Secrets and variables > Actions > Variables). From then on `release.yml` fails if an APK is signed
-with any other key.
+If automatic dispatch fails after creating a tag, rerun the failed automatic workflow while that commit
+is still the tip of main. It reuses the matching tag, skips any existing release or active signing run,
+and stops on lookup errors. Check a changed tag or multiple tags manually before proceeding.
 
 ## Promotion is a gate decision, not an archiving side effect
 
@@ -115,7 +118,7 @@ the established signing secrets. Optional packs publish independently under the 
    `tools/puzzle_pack.pin.json` and prints its SHA-256 and row count in the job summary. Copy the 64-hex SHA-256 into `input_sha256` in that
    file and check the row count against `expected_rows` (if Lichess published a newer dump, update `dump_date`, `expected_rows` and
    `input_sha256` together). `Optional puzzle packs` publishes the smaller hashed rating shards and their catalog. Players choose them in Tactics.
-3. **Signing secrets** (section above) and, after the first release, the `ANDROID_CERT_SHA256` repository variable.
+3. **Signing secrets** (section above) and the required `ANDROID_CERT_SHA256` repository variable.
 4. **A protected release environment (to be created by the sponsor in the repository settings).** Settings > Environments > New
    environment, name it `release`, tick "Required reviewers" and add yourself. Until it exists `release.yml` does not reference it (a
    reference to a missing environment would create an unprotected one silently); once it exists, add `environment: release` to the `build`

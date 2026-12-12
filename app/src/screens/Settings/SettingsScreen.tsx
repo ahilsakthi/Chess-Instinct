@@ -25,6 +25,7 @@ export function SettingsScreen() {
   const reports = useAsync(() => s.coach.pendingReports(), []);
   const activeGame = useAsync(() => s.gameService.getActiveGame(), []);
   const gameLock = useAsync(() => s.lichess.liveGameLock(), []);
+  const olderGames = useAsync(() => s.backup.hasLegacyGames?.() ?? Promise.resolve(false), []);
   const savedBackup = useAsync(() => s.backup.lastSuccessfulExport ? s.backup.lastSuccessfulExport() : Promise.resolve(null), []);
   const [msg, setMsg] = useState<ExportNotice | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -80,6 +81,12 @@ export function SettingsScreen() {
             setRestoreFile(file); setAdoptLegacy(false);
           }, 'restore-pick')}>{busy === 'restore-pick' ? 'Choosing…' : 'Restore from file'}</button>
         </div>
+        {olderGames.data && s.backup.legacyBackup && !restoreFile && <button type="button" className="btn" disabled={busy !== null} onClick={() => void act(async () => {
+          const bytes = await s.backup.legacyBackup!();
+          setRestoreFile({ name: 'Games from before Google sign-in', bytes });
+          setAdoptLegacy(false);
+        }, 'older-games')}>{busy === 'older-games' ? 'Loading…' : 'Recover games from before sign-in'}</button>}
+        {olderGames.error && <><ErrorNote error={olderGames.error} /><button type="button" className="btn btn-small" onClick={olderGames.reload}>Retry older games</button></>}
         {restoreFile && <div className="card card-warn" role="region" aria-label="Confirm backup replacement">
           <h3>Restore this backup?</h3><p>{restoreFile.name ?? 'Selected backup file'}</p>
           <p>This will replace the games, training progress and settings on this phone. Changes made since this backup may be lost.</p>
@@ -93,7 +100,7 @@ export function SettingsScreen() {
             const result = adoptLegacy ? await s.backup.restore(restoreFile.bytes,{ adoptLegacyData: true }) : await s.backup.restore(restoreFile.bytes);
             if (!result.ok) throw new Error(result.message);
             setRestoreFile(null); setAdoptLegacy(false);
-            prefs.reload(); engine.reload(); lichess.reload(); reports.reload(); activeGame.reload();
+            prefs.reload(); engine.reload(); lichess.reload(); reports.reload(); activeGame.reload(); olderGames.reload();
             return result.message;
           },'restore')}>{busy === 'restore' ? 'Restoring…' : 'Replace with this backup'}</button>
           <button type="button" className="btn" disabled={busy !== null} onClick={() => { setRestoreFile(null); setAdoptLegacy(false); setError(null); }}>Cancel restore</button></div>

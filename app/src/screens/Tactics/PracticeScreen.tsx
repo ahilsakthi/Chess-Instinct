@@ -121,8 +121,9 @@ function PuzzleSession({ practice, choice, session, survival, onBack }: { practi
     <p>Rating change: {timed.ratingChange > 0 ? '+' : ''}{timed.ratingChange}</p>
     <button type="button" className="btn btn-primary" onClick={onBack}>Done</button>
   </Card></Screen>;
+  const secondsLeft = Math.ceil((timed?.remainingMs ?? 0) / 1000);
   return <Screen title={choice.daily ? 'Daily puzzle' : choice.dueOnly ? 'Review puzzles' : 'Solve a puzzle'} actions={back}>
-    {timed && <p role="timer">{Math.floor(timed.remainingMs / 60000)}:{String(Math.ceil((timed.remainingMs % 60000) / 1000) % 60).padStart(2, '0')} left · {timed.score} points · {timed.solved} solved</p>}
+    {timed && <p role="timer">{Math.floor(secondsLeft / 60)}:{String(secondsLeft % 60).padStart(2, '0')} left · {timed.score} points · {timed.solved} solved</p>}
     {run?.active && <p className="small muted">{run.solved} solved · {run.score} points · next puzzle about {run.targetRating}</p>}
     <ErrorNote error={timerError} />
     {puzzle.loading && <Loading />}
@@ -156,6 +157,11 @@ function Puzzle({ puzzle: p, practice, onNext, daily, allowRetry }: { allowRetry
         return { correct, text: correct ? null : retryAction(target.solutionUci) };
       }} onNext={onNext} nextLabel={daily ? 'Done' : 'Next puzzle'} />;
   }
+  if (daily && p.dailyResult) return <Card>
+    <p>{p.dailyResult.correct ? 'Solved today' : 'Tried today'} · {p.dailyResult.points} points</p>
+    <p>Answer: {scoreLine(p.fen, p.dailyResult.solutionSan)}</p>
+    <p className="small muted">New puzzle tomorrow.</p>
+  </Card>;
   return <DrillBoard fen={p.fen} playerColor={p.playerColor}
     header={<><p className="puzzle-task">{p.playerColor === 'WHITE' ? 'You are White.' : 'You are Black.'} Find {p.moveCount === 1 ? 'the best move' : `${p.moveCount} moves`}.</p>
       <p className="small muted">Puzzle rating {p.rating}</p>

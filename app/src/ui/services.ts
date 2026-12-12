@@ -536,6 +536,8 @@ export interface BackupService {
   export(): Promise<{ fileName: string; bytes: Uint8Array }>;
   restore(file: Uint8Array, options?: { adoptLegacyData?: boolean }): Promise<{ ok: boolean; message: string }>;
   /** Only a confirmed file save counts; generating backup bytes does not. */
+  hasLegacyGames?(): Promise<boolean>;
+  legacyBackup?(): Promise<Uint8Array>;
   lastSuccessfulExport?(): Promise<{ savedAt: string } | null>;
   /**
    * FR-DATA-03: wipes DB, signs out of Lichess and erases Keystore token. While a game is in progress it rejects

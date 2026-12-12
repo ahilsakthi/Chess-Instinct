@@ -151,7 +151,8 @@ export class AccountService {
   }
   private serial<T>(work: () => Promise<T>): Promise<T> { const run = this.queue.then(work, work); this.queue = run.catch(() => undefined); return run; }
   subscribe(listener: (account: GooglePlayer | null) => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
-  private async notify(): Promise<void> { const current = await this.current(); for (const listener of this.listeners) { try { listener(current); } catch { /* one view cannot break account state */ } } }
+  // A view refresh must never make a committed switch look like an authentication failure.
+  private notify(current: GooglePlayer | null): void { for (const listener of this.listeners) { try { listener(current); } catch { /* one view cannot break account state */ } } }
   private async owner(): Promise<(GooglePlayer & { signedIn: boolean }) | null> {
     const row = await this.deps.db.get<CloudRow>('SELECT a.*, s.signed_in FROM cloud_session s JOIN cloud_accounts a ON a.player_id = s.player_id WHERE s.id = 1');
     return row ? { playerId: String(row.player_id), subject: String(row.google_subject), name: String(row.name), ...(row.email ? { email: String(row.email) } : {}), ...(row.photo_url ? { photoUrl: String(row.photo_url) } : {}), signedIn: Number(row.signed_in) === 1 } : null;
@@ -182,26 +183,28 @@ export class AccountService {
       // A signed-out owner must be able to sign back into the same account to resume its saved live game.
       if ((await this.owner())?.signedIn) await this.noActiveGame();
       const identity = await this.deps.auth.signIn();
-      try { const account = await this.bind(identity, options); await this.notify(); return account; }
+      try { const account = await this.bind(identity, options); this.notify(account); return account; }
       catch (error) {
         // Never leave account A's local state usable with account B's newly selected native credential.
         await this.deps.auth.signOut().catch(() => undefined);
         await this.deps.db.run('UPDATE cloud_session SET signed_in = 0 WHERE id = 1');
-        await this.notify(); throw error;
+        this.notify(null); throw error;
       }
     });
   }
   async restore(): Promise<GooglePlayer | null> {
     return this.serial(async () => {
       const identity = await this.deps.auth.restore();
-      if (!identity) { await this.deps.db.run('UPDATE cloud_session SET signed_in = 0 WHERE id = 1'); await this.notify(); return null; }
+      if (!identity) { await this.deps.db.run('UPDATE cloud_session SET signed_in = 0 WHERE id = 1'); this.notify(null); return null; }
       const owner = await this.owner();
       if (!owner || owner.subject !== identity.subject) {
         // Cold-start recovery may finish a known switch, but never silently adopt pre-account data.
-        const account = await this.bind(identity, {}); await this.notify(); return account;
+        const account = await this.bind(identity, {}); this.notify(account); return account;
       }
       await this.saveIdentity(identity, owner.playerId);
-      await this.deps.db.run('UPDATE cloud_session SET signed_in = 1 WHERE id = 1'); await this.notify(); return this.current();
+      await this.deps.db.run('UPDATE cloud_session SET signed_in = 1 WHERE id = 1');
+      const account = { ...identity, playerId: owner.playerId };
+      this.notify(account); return account;
     });
   }
   async signOut(): Promise<void> {
@@ -211,7 +214,7 @@ export class AccountService {
       if (owner) await this.stash(await this.captureFor(owner.playerId));
       await this.deps.beforeAccountChange?.();
       await this.deps.auth.signOut();
-      await this.deps.db.run('UPDATE cloud_session SET signed_in = 0 WHERE id = 1'); await this.notify();
+      await this.deps.db.run('UPDATE cloud_session SET signed_in = 0 WHERE id = 1'); this.notify(null);
     });
   }
   private async saveIdentity(identity: GoogleAccount, playerId: string): Promise<void> {
@@ -219,8 +222,8 @@ export class AccountService {
       ON CONFLICT(player_id) DO UPDATE SET name=excluded.name, email=excluded.email, photo_url=excluded.photo_url, last_seen_at=excluded.last_seen_at`,
     [playerId, identity.subject, identity.name || 'Player', identity.email ?? null, identity.photoUrl ?? null, this.time.nowIso()]);
   }
-  private async stash(snapshot: CloudSnapshot): Promise<void> {
-    await this.deps.db.run('INSERT INTO cloud_snapshots(player_id,payload) VALUES(?,?) ON CONFLICT(player_id) DO UPDATE SET payload=excluded.payload', [snapshot.playerId, JSON.stringify(snapshot)]);
+  private async stash(snapshot: CloudSnapshot, db = this.deps.db): Promise<void> {
+    await db.run('INSERT INTO cloud_snapshots(player_id,payload) VALUES(?,?) ON CONFLICT(player_id) DO UPDATE SET payload=excluded.payload', [snapshot.playerId, JSON.stringify(snapshot)]);
   }
   private async bind(identity: GoogleAccount, options: { adoptLocalData?: boolean }): Promise<GooglePlayer> {
     const playerId = await stablePlayerId(identity.subject);
@@ -228,7 +231,7 @@ export class AccountService {
     const legacyProgress = !owner && await this.hasProgress();
     if (legacyProgress && options.adoptLocalData === undefined) throw new LegacyAccountChoiceError();
     if (owner && owner.playerId !== playerId || !owner && !options.adoptLocalData) await this.noActiveGame();
-    let switchingFence: { ownerId: string | null; snapshotPlayerId: string; hash: string } | undefined;
+    let switchingFence: { ownerId: string | null; snapshotPlayerId: string; hash: string; legacy?: CloudSnapshot } | undefined;
     if (owner && owner.playerId !== playerId) {
       // Quiesce the linked account first: intentional auth cleanup is not a competing player result,
       // and any result saved while cleanup waits must be included in the departing account snapshot.
@@ -240,11 +243,8 @@ export class AccountService {
     const separateLegacy = legacyProgress && options.adoptLocalData === false;
     if (separateLegacy) {
       const legacy = await this.captureFor('legacy-unassigned');
-      switchingFence = { ownerId: null,snapshotPlayerId: legacy.playerId,hash: await snapshotHash(legacy) };
-      const legacyId = `legacy-${await snapshotHash(legacy)}`;
-      legacy.playerId = legacyId;
-      await this.saveIdentity({ subject: `local:${legacyId}`, name: 'Games kept from before Google sign-in' }, legacyId);
-      await this.stash(legacy);
+      switchingFence = { ownerId: null, snapshotPlayerId: legacy.playerId, hash: await snapshotHash(legacy),
+        legacy: { ...legacy, playerId: 'legacy-' + playerId } };
     }
     await this.saveIdentity(identity, playerId);
     if (owner && owner.playerId !== playerId || separateLegacy) {
@@ -317,7 +317,7 @@ export class AccountService {
     return current;
   }
   async apply(snapshot: CloudSnapshot): Promise<void> {
-    return this.serial(async () => { const player = await this.current(); if (!player) throw new Error('Sign in to restore your games'); await this.applyFor(snapshot, player.playerId); await this.notify(); });
+    return this.serial(async () => { const player = await this.current(); if (!player) throw new Error('Sign in to restore your games'); await this.applyFor(snapshot, player.playerId); this.notify(player); });
   }
   /** Manual file restore keeps native identity/control state and records an explicit local restore intent. */
   async restoreManualBackup(bytes: Uint8Array,options: { adoptLegacyData?: boolean } = {}): Promise<RestoreResult> {
@@ -340,11 +340,28 @@ export class AccountService {
           [this.ids.newId(), JSON.stringify({ step }), this.time.nowIso()]).catch(() => undefined);
       };
       await this.saveIdentity(identity,account.playerId).catch(() => refreshFailed('account-metadata'));
-      await this.notify().catch(() => refreshFailed('account-view'));
+      await this.current().then(player => this.notify(player)).catch(() => refreshFailed('account-view'));
       return result;
     });
   }
-  private async applyFor(snapshot: CloudSnapshot, playerId: string, validateOnly = false, expectedLocalHash?: string, switchingFence?: { ownerId: string | null; snapshotPlayerId: string; hash: string }): Promise<void> {
+  async hasLegacyGames(): Promise<boolean> {
+    const account = await this.current();
+    return !!account && !!await this.deps.db.get('SELECT 1 FROM cloud_snapshots WHERE player_id=?',['legacy-' + account.playerId]);
+  }
+
+  /** Prepare an owner-bound backup for the normal confirmation, validation and restore flow. */
+  async legacyBackup(): Promise<Uint8Array> {
+    return this.withAccount(async ({account}) => {
+      if ((await this.deps.auth.restore())?.subject !== account.subject || account.playerId !== await stablePlayerId(account.subject))
+        throw new BackupError('NATIVE_ACCOUNT_MISMATCH','Sign in again to restore your older games.');
+      const legacyId = 'legacy-' + account.playerId;
+      const row = await this.deps.db.get<{payload:string}>('SELECT payload FROM cloud_snapshots WHERE player_id=?',[legacyId]);
+      if (!row) throw new Error('No older games were found for this account.');
+      return this.prepareSnapshot(JSON.parse(row.payload) as CloudSnapshot,legacyId,false,account);
+    });
+  }
+
+  private async prepareSnapshot(snapshot: CloudSnapshot, playerId: string, validateOnly: boolean, legacyOwner?: GooglePlayer): Promise<Uint8Array> {
     await this.noActiveGame();
     snapshot=compatibleCloudSnapshot(snapshot);
     if (snapshot?.format !== 'chess-instinct-state/1' || snapshot.playerId !== playerId) throw new Error('The cloud save belongs to a different account');
@@ -381,27 +398,47 @@ export class AccountService {
         await temp.run('UPDATE player_profile SET device_budgets=? WHERE id=1', [localDevice?.device_budgets ?? '{}']);
         await this.deps.seedLocalCatalog?.(temp);
       }
+      if (legacyOwner) {
+        await temp.run('INSERT INTO cloud_accounts(player_id,google_subject,name,last_seen_at) VALUES(?,?,?,?)',
+          [legacyOwner.playerId,legacyOwner.subject,legacyOwner.name,this.time.nowIso()]);
+        await temp.run('INSERT INTO cloud_session(id,player_id,signed_in) VALUES(1,?,1)',[legacyOwner.playerId]);
+      }
       const bytes = await temp.exportBytes();
       const manifest = { schemaVersion: SCHEMA_VERSION, createdAt: snapshot.savedAt, tableCounts: await tableCounts(temp), sha256: await sha256Hex(bytes) };
-      if (validateOnly) {
-        // Reuse the full legal-move, active-game, checksum and FK verifier against a disposable target.
-        const target = await this.deps.createTempDb();
-        try {
-          await migrate(target);
-          await new BackupService({ db: target, secretStore: this.deps.secrets, time: this.time, ids: this.ids, openBytes: this.deps.createTempDb }).restoreBackup(packBackup(manifest, bytes));
-        } finally { await target.close(); }
-        return;
-      }
-      await this.backup.restoreBackup(packBackup(manifest, bytes), undefined, {
-        preserveCloudTables: true, bindPlayerId: playerId,
-        ...(expectedLocalHash || switchingFence ? { assertTargetUnchanged: async (tx: Db) => {
-          const owner = await tx.get<{ player_id: string; signed_in: number }>('SELECT player_id,signed_in FROM cloud_session WHERE id=1');
-          if (switchingFence) {
-            if ((owner?.player_id ?? null) !== switchingFence.ownerId || await snapshotHash(await this.captureFor(switchingFence.snapshotPlayerId,tx)) !== switchingFence.hash) throw new LocalProgressChangedError();
-          } else if (owner?.player_id !== playerId || owner.signed_in !== 1 || await snapshotHash(await this.captureFor(playerId, tx)) !== expectedLocalHash) throw new LocalProgressChangedError();
-        } } : {}),
-      });
-      await this.stash(snapshot);
+      return packBackup(manifest, bytes);
     } finally { await temp.close(); }
+  }
+
+  private async applyFor(snapshot: CloudSnapshot, playerId: string, validateOnly = false, expectedLocalHash?: string, switchingFence?: { ownerId: string | null; snapshotPlayerId: string; hash: string; legacy?: CloudSnapshot }): Promise<void> {
+    // Dispose of the staging database before the live transaction. A failed close
+    // cannot turn an already committed replacement into a reported failure.
+    const file = await this.prepareSnapshot(snapshot, playerId, validateOnly);
+    if (validateOnly) {
+      // Reuse the full legal-move, active-game, checksum and FK verifier against a disposable target.
+      const target = await this.deps.createTempDb();
+      try {
+        await migrate(target);
+        await new BackupService({ db: target, secretStore: this.deps.secrets, time: this.time, ids: this.ids, openBytes: this.deps.createTempDb }).restoreBackup(file);
+      } finally { await target.close(); }
+      return;
+    }
+    await this.backup.restoreBackup(file, undefined, {
+      preserveCloudTables: true, bindPlayerId: playerId,
+      saveSnapshot: async (tx) => {
+        if (switchingFence?.legacy) {
+          const legacy = switchingFence.legacy;
+          await tx.run('INSERT INTO cloud_accounts(player_id,google_subject,name,last_seen_at) VALUES(?,?,?,?)',
+            [legacy.playerId,'local:' + legacy.playerId,'Games before Google sign-in',this.time.nowIso()]);
+          await this.stash(legacy,tx);
+        }
+        await this.stash(compatibleCloudSnapshot(snapshot),tx);
+      },
+      ...(expectedLocalHash || switchingFence ? { assertTargetUnchanged: async (tx: Db) => {
+        const owner = await tx.get<{ player_id: string; signed_in: number }>('SELECT player_id,signed_in FROM cloud_session WHERE id=1');
+        if (switchingFence) {
+          if ((owner?.player_id ?? null) !== switchingFence.ownerId || await snapshotHash(await this.captureFor(switchingFence.snapshotPlayerId,tx)) !== switchingFence.hash) throw new LocalProgressChangedError();
+        } else if (owner?.player_id !== playerId || owner.signed_in !== 1 || await snapshotHash(await this.captureFor(playerId, tx)) !== expectedLocalHash) throw new LocalProgressChangedError();
+      } } : {}),
+    });
   }
 }

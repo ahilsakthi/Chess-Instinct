@@ -317,3 +317,21 @@ describe('plainNotes: the update screen shows the bullets and nothing else', () 
     expect(plainNotes('- android-floor: 36\n- real change')).toEqual(['real change']);
   });
 });
+
+it.each([200,404,503])('rechecks the required tag when latest needs newer Android (%i)', async (status) => {
+  const http = fakeHttp(req => {
+    if (req.url === LATEST_RELEASE_URL) return ok(release('v1.2.4', { body: 'android-floor: 36' }));
+    if (req.url.endsWith('/releases/tags/v1.2.3')) return { ...ok(release('v1.2.3')), status };
+    return ok(sums());
+  });
+  const result = await checkForUpdate(http, { versionCode: 1000000 }, { sdk: 34 }, 1002003);
+  expect(result.status).toBe(status === 200 ? 'available' : status === 404 ? 'needs-newer-android' : 'unknown');
+});
+
+it.each(['draft', 'prerelease', 'mismatch'])('handles a %s response for an earlier mandatory tag', async (kind) => {
+  const http = fakeHttp(req => req.url === LATEST_RELEASE_URL
+    ? ok(release('v1.2.4', { body: 'android-floor: 36' }))
+    : ok(release(kind === 'mismatch' ? 'v1.2.2' : 'v1.2.3', { [kind]: true })));
+  const result = await checkForUpdate(http, { versionCode: 1000000 }, { sdk: 34 }, 1002003);
+  expect(result.status).toBe(kind === 'mismatch' ? 'unknown' : 'needs-newer-android');
+});

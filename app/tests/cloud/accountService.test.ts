@@ -14,10 +14,10 @@ export class FakeGoogleAuth implements GoogleAuth {
   async signOut(): Promise<void> { this.identity = null; }
   async request(): Promise<never> { throw new Error('offline'); }
 }
-export async function accountFixture() {
+export async function accountFixture(idPrefix = 'account') {
   const db = await freshDb();
   const auth = new FakeGoogleAuth();
-  const service = new AccountService({ db, auth, secrets: new MemorySecretStore(), createTempDb: (bytes) => openSqlJsDb(bytes), time: new FakeTime(), ids: seqIds('account') });
+  const service = new AccountService({ db, auth, secrets: new MemorySecretStore(), createTempDb: (bytes) => openSqlJsDb(bytes), time: new FakeTime(), ids: seqIds(idPrefix) });
   return { db, auth, service };
 }
 
@@ -175,5 +175,102 @@ it('lets the same account recover its live game after a lost native sign-in sess
     auth.identity = { subject: 'subject-A', name: 'Player A' };
     expect((await service.signIn()).playerId).toBe(first.playerId);
     expect(await db.get("SELECT COUNT(*) count FROM games WHERE status='ACTIVE'")).toEqual({ count: 1 });
+  } finally { await db.close(); }
+});
+
+it('isolates all exported pages, keeps a deferred archive with its owner and recovers it on a fresh phone', async () => {
+  const { db, auth, service } = await accountFixture();
+  const other = await accountFixture('fresh-phone');
+  const backup = new BackupService({db,secretStore:new MemorySecretStore(),openBytes:openSqlJsDb,time:new FakeTime(),ids:seqIds('files')});
+  try {
+    await db.run("INSERT INTO player_profile(id,display_name,calibrated_rating) VALUES(1,'Private legacy name',1800)");
+    await db.run("INSERT INTO rating_history(id,source,rating) VALUES('r','APP_CALIBRATED',1800)");
+    const a = await service.signIn({adoptLocalData:false});
+    await db.run('UPDATE player_profile SET calibrated_rating=1725');
+    await db.run("INSERT INTO cloud_outbox(player_id,operation_key,created_at) VALUES(?,'private-work','2026-12-12')",[a.playerId]);
+    const aFile = await backup.exportBackup();
+    await service.signOut();
+    await expect(backup.exportBackup()).rejects.toMatchObject({ code:'NATIVE_ACCOUNT_MISMATCH' });
+    auth.identity = {subject:'subject-B',name:'Player B'};
+    const b = await service.signIn();
+    await expect(service.hasLegacyGames()).resolves.toBe(false);
+    await expect(service.legacyBackup()).rejects.toThrow(/no older games/i);
+    const bFile = await backup.exportBackup();
+    const raw = new TextDecoder().decode(bFile.bytes);
+    for (const marker of [a.playerId,'subject-A','old@example.test','Private legacy name','private-work','"calibrated_rating":1725']) expect(raw).not.toContain(marker);
+    const copy = await openSqlJsDb(bFile.dbBytes);
+    try {
+      expect(await copy.all('SELECT player_id FROM cloud_accounts')).toEqual([{player_id:b.playerId}]);
+      expect(await copy.all('SELECT player_id FROM cloud_snapshots')).toEqual([{player_id:b.playerId}]);
+      expect(await copy.all('PRAGMA foreign_key_check')).toEqual([]);
+    } finally { await copy.close(); }
+    expect(await db.get('SELECT operation_key FROM cloud_outbox WHERE player_id=?',[a.playerId])).toEqual({operation_key:'private-work'});
+    await other.service.signIn();
+    await other.service.restoreManualBackup(aFile.bytes);
+    expect(await other.db.get('SELECT calibrated_rating FROM player_profile')).toEqual({calibrated_rating:1725});
+    await expect(other.service.hasLegacyGames()).resolves.toBe(true);
+    const legacy = await other.service.legacyBackup();
+    await expect(service.restoreManualBackup(legacy,{adoptLegacyData:true})).rejects.toMatchObject({code:'BACKUP_ACCOUNT_MISMATCH'});
+    await other.service.restoreManualBackup(legacy);
+    expect(await other.db.get('SELECT rating FROM rating_history')).toEqual({rating:1800});
+    expect((await other.service.current())?.playerId).toBe(a.playerId);
+  } finally { await db.close(); await other.db.close(); }
+});
+
+it('rolls back a cloud replacement when writing the matching snapshot fails', async () => {
+  const {db,service} = await accountFixture();
+  try {
+    await service.signIn();
+    const initial = await service.capture();
+    await db.run('UPDATE player_profile SET calibrated_rating=1950');
+    await db.exec("CREATE TRIGGER refuse_stash BEFORE INSERT ON cloud_snapshots BEGIN SELECT RAISE(ABORT,'stash failure'); END;");
+    await expect(service.apply(initial)).rejects.toThrow('stash failure');
+    expect(await db.get('SELECT calibrated_rating FROM player_profile')).toEqual({calibrated_rating:1950});
+    expect((await service.current())?.subject).toBe('subject-A');
+  } finally { await db.close(); }
+});
+
+it('closes the staging database before committing a cloud restore', async () => {
+  const {db,auth,service} = await accountFixture();
+  try {
+    await service.signIn();
+    const initial = await service.capture();
+    await db.run('UPDATE player_profile SET calibrated_rating=1980');
+    const faulty = new AccountService({db,auth,secrets:new MemorySecretStore(),time:new FakeTime(),ids:seqIds('fault'),
+      createTempDb:async bytes => {
+        const temp = await openSqlJsDb(bytes);
+        if (bytes) return temp;
+        return {...temp,close:async () => { await temp.close(); throw new Error('staging close failed'); }};
+      }});
+    await expect(faulty.apply(initial)).rejects.toThrow('staging close failed');
+    expect(await db.get('SELECT calibrated_rating FROM player_profile')).toEqual({calibrated_rating:1980});
+    expect((await faulty.current())?.subject).toBe('subject-A');
+  } finally { await db.close(); }
+});
+
+it('does not reread the account after a committed switch or cloud replacement', async () => {
+  const {db,auth,service} = await accountFixture();
+  try {
+    await service.signIn();
+    auth.identity = {subject:'subject-B',name:'Player B'};
+    const notified: Array<string | null> = [];
+    service.subscribe(player => notified.push(player?.subject ?? null));
+    const current = service.current.bind(service);
+    service.current = async () => { throw new Error('Account view read failed after commit'); };
+    await expect(service.signIn()).resolves.toMatchObject({subject:'subject-B'});
+    expect(auth.identity?.subject).toBe('subject-B');
+    expect(await current()).toMatchObject({subject:'subject-B'});
+    service.current = current;
+    const state = await service.capture();
+    await db.run('UPDATE player_profile SET calibrated_rating=1701');
+    let reads = 0;
+    service.current = async () => {
+      if (++reads > 1) throw new Error('Account view read failed after commit');
+      return current();
+    };
+    await expect(service.apply(state)).resolves.toBeUndefined();
+    expect(await db.get('SELECT calibrated_rating FROM player_profile')).toEqual({calibrated_rating:null});
+    expect(notified).toEqual(['subject-B','subject-B']);
+    expect(reads).toBe(1);
   } finally { await db.close(); }
 });

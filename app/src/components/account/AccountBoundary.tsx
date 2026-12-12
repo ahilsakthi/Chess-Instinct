@@ -41,7 +41,7 @@ export function AccountBoundary({ children }: { children: ReactNode }) {
       {!connected && <p className="small muted">Connect to the internet to sign in.</p>}
       <ErrorNote error={error ?? data.error} />
       {legacyChoice ? <Card title="Keep the games on this phone?">
-        <p>There are games here from before sign-in. Choose whether they belong to this account.</p>
+        <p>There are games here from before sign-in. Use them now or keep a copy for this account in Settings → Backup.</p>
         <div className="choice-list"><button type="button" className="btn" disabled={busy || !online} onClick={() => void act(() => account.signIn({ adoptLocalData: true }))}>Keep this phone’s games</button>
           <button type="button" className="btn" disabled={busy || !online} onClick={() => void act(() => account.signIn({ adoptLocalData: false }))}>Use this account’s saved games</button></div>
       </Card> : <button type="button" className="btn btn-primary" disabled={busy || !online} onClick={() => void act(() => account.signIn())}>{busy ? 'Signing in…' : 'Sign in with Google'}</button>}

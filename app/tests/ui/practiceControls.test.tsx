@@ -3,8 +3,8 @@ import { vi } from 'vitest';
 import { PracticeScreen } from '../../src/screens/Tactics/PracticeScreen';
 import { SettingsScreen } from '../../src/screens/Settings/SettingsScreen';
 import { createDemoServices } from '../../src/ui/demoServices';
-import { renderUi } from './helpers';
-import { resetUiStores } from '../../src/ui/stores';
+import { recorder, renderUi } from './helpers';
+import { resetUiStores, useNav } from '../../src/ui/stores';
 
 beforeEach(() => resetUiStores());
 function practiceFixture() {
@@ -12,6 +12,32 @@ function practiceFixture() {
   s.practice = { themes: async () => [{ theme: 'fork',name: 'Forks',total: 100,done: 0 }],due: async () => [],mistakes: async () => [],customs: async () => [],checkmates: async () => [],next } as unknown as NonNullable<typeof s.practice>;
   return { s,next };
 }
+test('completed Daily shows the saved result without opening a live puzzle', async () => {
+  const { s } = practiceFixture(), board = recorder();
+  useNav.setState({ params: { tab: 'daily' } });
+  s.practice!.daily = async () => ({
+    id: 'daily', theme: 'mateIn1', fen: '7k/5Q2/6K1/8/8/8/8/8 w - - 0 1', playerColor: 'WHITE', moveCount: 1, rating: 800,
+    dailyResult: { correct: true, points: 70, ratingBefore: 800, ratingAfter: 805, dueAt: null, graduated: false, solutionSan: ['Qf8#'] },
+  });
+  renderUi(<PracticeScreen />, { services: s, adapter: board.factory });
+  expect(await screen.findByText(/Solved today.*70 points/)).toBeTruthy();
+  expect(board.configs).toHaveLength(0);
+  expect(screen.queryByRole('button', { name: /hint/i })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'All puzzles' }));
+  expect(await screen.findByText('Choose puzzle filters')).toBeTruthy();
+});
+
+test.each([[60001, '1:01'], [60000, '1:00'], [59500, '1:00'], [59000, '0:59'], [1, '0:01']] as const)(
+  'timed practice rounds %i ms to %s', async (remainingMs, display) => {
+    const { s } = practiceFixture();
+    const timer = { id: 'clock', minutes: 5 as const, endsAt: new Date().toISOString(), remainingMs, ended: false, attempted: 0, solved: 0, score: 0, ratingChange: 0 };
+    s.practice!.startTimed = s.practice!.timed = async () => timer;
+    renderUi(<PracticeScreen />, { services: s });
+    fireEvent.click(await screen.findByRole('button', { name: '5 minutes' }));
+    expect((await screen.findByRole('timer')).textContent).toContain(display + ' left');
+  },
+);
+
 test('F040 filters pass inclusive rating and player-move bounds to actual selection',async () => {
   const { s,next } = practiceFixture(); renderUi(<PracticeScreen />, { services: s });
   fireEvent.click(await screen.findByText('Choose puzzle filters'));

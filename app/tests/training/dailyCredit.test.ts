@@ -10,6 +10,22 @@ async function setup(bank = [base]) {
   return { db, time, boot: () => new PracticeService({ db, time, ids, puzzles: bank }) };
 }
 
+it.each(['survival', 'timed'] as const)('keeps hints but leaves %s scoring behind when opening Daily', async mode => {
+  const { db, time, boot } = await setup();
+  try {
+    const s = boot();
+    const run = mode === 'timed' ? await s.startTimed(5) : await s.startSurvival();
+    expect((await s.next(mode === 'timed' ? { sessionId: run.id } : { survivalId: run.id }))?.id).toBe(base.id);
+    await s.hint(base.id);
+    time.advanceHours(1);
+    const today = await boot().daily();
+    expect(today.id).toBe(base.id);
+    expect(await s.reply(today.id, base.solutionUci)).toMatchObject({ done: true });
+    expect(await s.submit(today.id, base.solutionUci)).toMatchObject({ correct: true, points: 70 });
+    expect(mode === 'timed' ? await s.timed(run.id) : await s.survival(run.id)).toMatchObject({ attempted: 0, score: 0 });
+  } finally { await db.close(); }
+});
+
 it('credits a new daily attempt after yesterday ordinary solve and a service restart', async () => {
   const { db, time, boot } = await setup();
   try {
@@ -24,6 +40,7 @@ it('keeps same-day retries idempotent across route changes and service restarts'
   const { db, boot } = await setup();
   try {
     const s = boot(); await s.next(); const first = await s.submit(base.id, base.solutionUci);
+    expect(await boot().daily()).toMatchObject({ dailyResult: first });
     await boot().daily(); expect(await boot().submit(base.id, base.solutionUci)).toEqual(first);
     await boot().daily(); expect(await boot().submit(base.id, base.solutionUci)).toEqual(first);
     expect((await db.get<{ n: number }>('SELECT COUNT(*) n FROM rating_history'))?.n).toBe(1);

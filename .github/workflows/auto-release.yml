@@ -25,44 +25,63 @@ jobs:
       actions: write
     env:
       GH_TOKEN: ${{ github.token }}
-      KS: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-      KSP: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-      KA: ${{ secrets.ANDROID_KEY_ALIAS }}
-      KP: ${{ secrets.ANDROID_KEY_PASSWORD }}
       SHA: ${{ github.event.workflow_run.head_sha }}
     steps:
       - name: Only when signing is configured
         id: gate
+        env:
+          KS: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KSP: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KA: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KP: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          PIN: ${{ vars.ANDROID_CERT_SHA256 }}
         run: |
           for v in KS KSP KA KP; do
             if [ -z "${!v}" ]; then echo "::notice::Signing secrets are not set yet: no automatic release."; echo "go=false" >> "$GITHUB_OUTPUT"; exit 0; fi
           done
+          if ! [[ "$PIN" =~ ^([[:xdigit:]]{64}|([[:xdigit:]]{2}:){31}[[:xdigit:]]{2})$ ]]; then
+            echo "::error::Set ANDROID_CERT_SHA256 from the original signed v1.0.16 APK before tagging."
+            exit 1
+          fi
           echo "go=true" >> "$GITHUB_OUTPUT"
 
-      - name: Only the newest commit on main, and only once per commit
-        id: fresh
+      - name: Dispatch the newest commit and resume a stranded release tag
         if: steps.gate.outputs.go == 'true'
         run: |
           set -euo pipefail
-          tip="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
-          if [ "$tip" != "$SHA" ]; then echo "::notice::A newer commit exists on main; its own build will release."; echo "go=false" >> "$GITHUB_OUTPUT"; exit 0; fi
-          if gh api "repos/$GITHUB_REPOSITORY/tags" --paginate --jq '.[]|select(.commit.sha=="'"$SHA"'")|.name' | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "::notice::This commit already has a release tag."; echo "go=false" >> "$GITHUB_OUTPUT"; exit 0
-          fi
-          echo "go=true" >> "$GITHUB_OUTPUT"
-
-      - name: Create the next tag and start the signed release build
-        if: steps.gate.outputs.go == 'true' && steps.fresh.outputs.go == 'true'
-        run: |
-          set -euo pipefail
-          latest="$(gh api "repos/$GITHUB_REPOSITORY/tags" --paginate --jq '.[].name' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1 || true)"
-          if [ -z "$latest" ]; then next="v1.0.0"; else
-            IFS=. read -r ma mi pa <<< "${latest#v}"
-            pa=$((10#$pa + 1)); mi=$((10#$mi)); ma=$((10#$ma))
-            if [ "$pa" -ge 1000 ]; then pa=0; mi=$((mi + 1)); fi
-            if [ "$mi" -ge 1000 ]; then echo "::error::MINOR would reach 1000"; exit 1; fi
-            next="v$ma.$mi.$pa"
-          fi
-          echo "Next version: $next (after ${latest:-none})"
-          gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$next" -f sha="$SHA" > /dev/null
-          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$next"
+          # Keep this inline. A job with write permissions must never check out the triggering commit.
+          node <<'NODE'
+          const { execFileSync } = require('node:child_process');
+          const { SHA, GITHUB_REPOSITORY: repo } = process.env;
+          const gh = (...args) => execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }).trim();
+          const api = (path, ...args) => gh('api', 'repos/' + repo + '/' + path, ...args);
+          const pages = path => JSON.parse(api(path, '--paginate', '--slurp'));
+          const tip = () => api('git/ref/heads/main', '--jq', '.object.sha');
+          const version = /^v(\d{1,4})\.(\d{1,3})\.(\d{1,3})$/;
+          function dispatch() {
+            if (tip() !== SHA) return console.log('A newer commit is on main.');
+            const tags = pages('tags').flat().filter(tag => version.test(tag.name));
+            const existing = tags.filter(tag => tag.commit.sha === SHA);
+            if (existing.length > 1) throw new Error('Multiple release tags on the same commit. Review before dispatch.');
+            let tag = existing[0]?.name;
+            if (!tag) {
+              const latest = tags.map(t => t.name).sort((a, b) => a.localeCompare(b, 'en', { numeric: true })).pop();
+              let [major, minor, patch] = latest ? latest.slice(1).split('.').map(Number) : [1, 0, -1];
+              if (++patch === 1000) { patch = 0; minor++; }
+              if (minor >= 1000 || major > 2100) throw new Error('Version exceeds supported Android range.');
+              tag = 'v' + [major, minor, patch].join('.');
+              api('git/refs', '-X', 'POST', '-f', 'ref=refs/tags/' + tag, '-f', 'sha=' + SHA);
+            } else {
+              console.log('Checking existing tag ' + tag);
+            }
+            // A successful tag creation does not prove that dispatch or publication succeeded.
+            // Any failed lookup throws, so it can never be mistaken for an empty result.
+            if (pages('releases').flat().some(r => r.tag_name === tag)) return console.log('Release already exists.');
+            const runs = pages('actions/workflows/release.yml/runs?head_sha=' + SHA).flatMap(page => page.workflow_runs);
+            if (runs.some(run => run.status !== 'completed')) return console.log('Release is already running.');
+            if (api('git/ref/tags/' + tag, '--jq', '.object.sha') !== SHA) throw new Error('Release tag no longer points to the approved commit.');
+            if (tip() !== SHA) return console.log('A newer commit is on main.');
+            gh('workflow', 'run', 'release.yml', '--repo', repo, '--ref', tag);
+          }
+          dispatch();
+          NODE

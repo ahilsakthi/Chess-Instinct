@@ -9,7 +9,7 @@ import { recordFailedExercise } from './failedReplay';
 
 export type PracticeTheme = 'fork' | 'pin' | 'skewer' | 'mateIn1' | 'mateIn2' | 'backRankMate' | 'discoveredAttack';
 export interface PracticeDefinition { id: string; theme: PracticeTheme | 'mistake' | 'custom'; fen: string; rating: number; solutionUci: string[]; hints: [string, string, string]; source: string; verification: unknown; journal?: JournalRow; sourceGameId?: string; reflection?: string; playedSan?: string }
-export interface PracticePuzzle { id: string; fen: string; playerColor: 'WHITE' | 'BLACK'; rating: number; theme: PracticeTheme | 'mistake' | 'custom'; moveCount: number; sourceGameId?: string; reflection?: string; playedSan?: string }
+export interface PracticePuzzle { id: string; fen: string; playerColor: 'WHITE' | 'BLACK'; rating: number; theme: PracticeTheme | 'mistake' | 'custom'; moveCount: number; sourceGameId?: string; reflection?: string; playedSan?: string; dailyResult?: PracticeResult }
 export interface ThemeProgress { theme: PracticeTheme; name: string; total: number; done: number; rating: number | null; ratedAttempts: number }
 export interface PracticeSession { id: string; minutes: 5 | 10 | 20; endsAt: string; remainingMs: number; ended: boolean; attempted: number; solved: number; score: number; ratingChange: number }
 export interface PracticeRushSession { id: string; minutes: 3 | 5; endsAt: string; remainingMs: number; ended: boolean; attempted: number; solved: number; score: number }
@@ -486,8 +486,15 @@ export class PracticeService {
       const completedEarlier = current?.result && (current.resultDate ? current.resultDate !== date : !s.playedDates.includes(date));
       const receiptDate = current?.resultDate ?? current?.dailyDate;
       if (!current || receiptDate && receiptDate !== date || completedEarlier) s.served[p.id] = { id: p.id, hints: 0, dailyDate: date };
-      else current.dailyDate=date; // Entering Daily must not refund a hint already used on the same open puzzle.
-      await this.save(tx, s); return this.view(p);
+      else {
+        // Daily retains hints and same-day credit, but is never part of another challenge.
+        current.dailyDate = date;
+        delete current.sessionId;
+        delete current.survivalId;
+      }
+      await this.save(tx, s);
+      const dailyResult = s.served[p.id]?.result;
+      return dailyResult ? { ...this.view(p), dailyResult } : this.view(p);
     });
   }
   async streak(): Promise<{ count: number; lastPlayedDate: string | null; missed: boolean; message: string }> {

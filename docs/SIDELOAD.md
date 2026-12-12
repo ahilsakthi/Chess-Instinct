@@ -55,8 +55,8 @@ existing app (do not uninstall first).
 ## Checking that the file is genuine (optional, recommended)
 
 Each release lists SHA-256 checksums in `SHA256SUMS.txt`. The release APK is signed with the project's one signing key;
-its certificate fingerprint is recorded in the release build log ("Signing certificate SHA-256") and, once set,
-in the repository variable `ANDROID_CERT_SHA256`. If a future update refuses to install over your app with a
+its certificate fingerprint is recorded in the release build log ("Signing certificate SHA-256") and checked
+against the required repository variable `ANDROID_CERT_SHA256`. If a future update refuses to install over your app with a
 "signatures do not match" message, do not uninstall: back up first and ask the sponsor.
 
 ## If something goes wrong

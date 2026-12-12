@@ -52,6 +52,8 @@ export interface RestoreResult { schemaVersion: number; tableCounts: Record<stri
 export interface RestoreOptions {
   preserveCloudTables?: boolean;
   bindPlayerId?: string;
+  /** Commit the corresponding account snapshot with the restored game rows. */
+  saveSnapshot?: (tx: Db) => Promise<void>;
   assertTargetUnchanged?: (tx: Db) => Promise<void>;
   manualAccount?: { playerId: string; adoptLegacyData?: boolean };
   /** Credential cleanup runs only after all source/account checks, outside the DB write transaction. */
@@ -375,12 +377,31 @@ export class BackupService {
     }
     const createdAt = this.time.nowIso();
     await audit.insert(this.ids.newId(), 'BACKUP_GENERATED', { createdAt }, createdAt);
-    const bytes = await db.exportBytes();
+    const owner = await db.get<{ player_id:string; signed_in:number }>('SELECT player_id,signed_in FROM cloud_session WHERE id=1');
+    if (owner && owner.signed_in !== 1)
+      throw new BackupError('NATIVE_ACCOUNT_MISMATCH', 'Sign in before saving a backup.');
+    let bytes = await db.exportBytes();
+    let counts: Record<string, number>;
+    if (owner || await db.get('SELECT 1 FROM cloud_accounts LIMIT 1')) {
+      // Scope the entire file, including archived progress and sync metadata, on a disposable
+      // copy. VACUUM removes old payloads from free pages and unused portions of live pages.
+      const copy = await this.openBytes(bytes);
+      try {
+        await copy.exec('PRAGMA foreign_keys = ON');
+        if (owner) await copy.run('DELETE FROM cloud_accounts WHERE player_id NOT IN (?,?)', [owner.player_id, 'legacy-' + owner.player_id]);
+        else await copy.run('DELETE FROM cloud_accounts');
+        if ((await copy.all('PRAGMA foreign_key_check')).length)
+          throw new BackupError('BACKUP_INVALID','Could not isolate this account. No backup was saved.');
+        await copy.exec('VACUUM');
+        counts = await tableCounts(copy);
+        bytes = await copy.exportBytes();
+      } finally { await copy.close(); }
+    } else counts = await tableCounts(db);
     // Also scan the raw file (covers free pages / leftovers that SQL cannot see).
     if (token && bytesContain(bytes, new TextEncoder().encode(token)))
       throw new BackupError('TOKEN_IN_DATABASE', 'Refusing to back up: the Lichess token was found in the database file');
     const manifest: BackupManifest = {
-      schemaVersion: await userVersion(db), createdAt, tableCounts: await tableCounts(db), sha256: await sha256Hex(bytes),
+      schemaVersion: await userVersion(db), createdAt, tableCounts: counts, sha256: await sha256Hex(bytes),
     };
     const packed = packBackup(manifest, bytes);
     // The bare DB is a view into the returned container, avoiding a second retained whole-file buffer.
@@ -519,7 +540,18 @@ export class BackupService {
           await tx.run('INSERT INTO cloud_session(id,player_id,signed_in) VALUES(1,?,1) ON CONFLICT(id) DO UPDATE SET player_id=excluded.player_id,signed_in=1', [bindPlayerId]);
         }
         const now = this.time.nowIso();
+        await cloudOptions.saveSnapshot?.(tx);
         if(cloudOptions.manualAccount) {
+          // Import only the selected owner's deferred pre-Google save. Never replace an
+          // existing local archive or import credentials, sync state or other identities.
+          const legacyId = 'legacy-' + cloudOptions.manualAccount.playerId;
+          const archived = await src.get<{payload:string}>('SELECT payload FROM cloud_snapshots WHERE player_id=?',[legacyId]);
+          if (archived && await src.get('SELECT 1 FROM cloud_session WHERE id=1 AND player_id=?',[cloudOptions.manualAccount.playerId])) {
+            if (JSON.parse(archived.payload)?.playerId !== legacyId)
+              throw new BackupError('BACKUP_INVALID','The older games in this file do not match your account.');
+            await tx.run('INSERT OR IGNORE INTO cloud_accounts(player_id,google_subject,name,last_seen_at) VALUES(?,?,?,?)',[legacyId,'local:' + legacyId,'Games before Google sign-in',now]);
+            await tx.run('INSERT OR IGNORE INTO cloud_snapshots(player_id,payload) VALUES(?,?)',[legacyId,archived.payload]);
+          }
           await tx.run('INSERT INTO cloud_sync_state(player_id,restore_pending) VALUES(?,1) ON CONFLICT(player_id) DO UPDATE SET restore_pending=1',[cloudOptions.manualAccount.playerId]);
           await tx.run("INSERT INTO cloud_outbox(player_id,operation_key,revision,created_at) VALUES(?,'save',1,?) ON CONFLICT(player_id,operation_key) DO UPDATE SET revision=cloud_outbox.revision+1",[cloudOptions.manualAccount.playerId,now]);
         }

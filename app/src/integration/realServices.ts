@@ -849,18 +849,27 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
     try { return { ...(await deps.exportFile(bytes, fileName, { via, mimeType })), fileName }; } catch (e) { return { ok: false, via, fileName, error: e instanceof Error ? e.message : 'file export failed' }; }
   };
   const backupFileName = (createdAt: string) => `chessboom-${createdAt.slice(0, 10)}.gfbak`;
+  // Keep the selected account fixed until Android acknowledges the save. Otherwise a
+  // queued account change can attach the receipt to a different player's history.
+  const withBackupOwner = <T,>(save: () => Promise<T>): Promise<T> => !accounts ? save() : accounts.withAccount(async ({account}) => {
+    if ((await deps.googleAuth?.restore())?.subject !== account.subject)
+      throw new BackupError('NATIVE_ACCOUNT_MISMATCH','Sign in again before saving a backup.');
+    return save();
+  });
   const saveBackupFile = async (requireNativeSave = false): Promise<FileExportOutcome> => {
     if (requireNativeSave && !deps.exportFile) return noExport;
     try {
-      const { bytes, manifest } = await backup.exportBackup();
-      const result = await handOff(bytes, backupFileName(manifest.createdAt), 'saveAs', 'application/octet-stream');
-      if (result.ok !== true) return result;
-      // Android returns a content URI only after the Storage Access Framework write finishes.
-      if (requireNativeSave && (result.via !== 'saveAs' || !result.uri?.startsWith('content://'))) {
-        return { ...noExport, error: 'Android did not confirm where the backup was saved.' };
-      }
-      await backup.confirmExported(manifest);
-      return result;
+      return await withBackupOwner(async () => {
+        const { bytes, manifest } = await backup.exportBackup();
+        const result = await handOff(bytes, backupFileName(manifest.createdAt), 'saveAs', 'application/octet-stream');
+        if (result.ok !== true) return result;
+        // Android returns a content URI only after the Storage Access Framework write finishes.
+        if (requireNativeSave && (result.via !== 'saveAs' || !result.uri?.startsWith('content://'))) {
+          return { ...noExport, error: 'Android did not confirm where the backup was saved.' };
+        }
+        await backup.confirmExported(manifest);
+        return result;
+      });
     } catch (e) { return { ...noExport, error: e instanceof Error ? e.message : String(e) }; }
   };
   const textBytes = (t: string) => new TextEncoder().encode(t);
@@ -895,13 +904,14 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
   const backupSvc = {
     async export() {
       try {
-        const f = await backup.exportBackup();
+        const f = await withBackupOwner(() => backup.exportBackup());
         return { fileName: backupFileName(f.manifest.createdAt), bytes: f.bytes };
       } catch (e) {
         if (e instanceof BackupError) throw new Error(e.message); // already player-readable ("Finish or resign the game first: …")
         throw e;
       }
     },
+    ...(accounts ? { hasLegacyGames: () => accounts.hasLegacyGames(), legacyBackup: () => accounts.legacyBackup() } : {}),
     lastSuccessfulExport: () => backup.lastSuccessfulExport(),
     async restore(file: Uint8Array, options?: { adoptLegacyData?: boolean }) {
       // `file` is the picked file exactly as saved (the self-describing container): the checksum, active-game and
@@ -1716,8 +1726,14 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
           requiredUpdateVersion = 0;
           await persistRequiredUpdateVersion(0);
         }
-        const result = await checkForUpdate(deps.http, installed);
-        if (result.status === 'available' && result.versionCode >= requiredUpdateVersion) {
+        const result = await checkForUpdate(deps.http, installed, undefined, requiredUpdateVersion);
+        // A stable rollback supersedes the saved floor. Transport and malformed responses never do.
+        if (requiredUpdateVersion && (result.status === 'up-to-date' || result.status === 'needs-newer-android')) {
+          updateOffer = null;
+          requiredUpdateVersion = 0;
+          await persistRequiredUpdateVersion(0);
+        }
+        if (result.status === 'available') {
           updateOffer = result;
           if (requiredUpdateVersion !== result.versionCode) {
             requiredUpdateVersion = result.versionCode;

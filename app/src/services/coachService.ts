@@ -73,8 +73,10 @@ export function gradeCoachingMove(input: {
   // A mate in the committed position overrides a centipawn estimate from the earlier MultiPV.
   const useReply = !!reply && (reply.mate !== null || !matched);
   const playedEvidence = terminal ? undefined : useReply ? reply : matched;
-  const cpPlayed = terminal === 'CHECKMATE' ? CLAMP : terminal === 'DRAWN' ? 0
-    : useReply ? -lineCp(reply) : matched ? lineCp(matched) : cpBest;
+  // The live game can continue without a grade. Never credit an unscored move as best.
+  const playedScore = playedEvidence ? lineCp(playedEvidence) * (useReply ? -1 : 1) : undefined;
+  const cpPlayed = terminal === 'CHECKMATE' ? CLAMP : terminal === 'DRAWN' ? 0 : playedScore;
+  if (cpPlayed === undefined) throw new Error('Missing a verified engine score for the played move. Retry the analysis.');
   const mateLost = !!bestSan && pv1?.mate != null && pv1.mate > 0
     && cpPlayed < MATE_LOST_NON_WINNING_CP && terminal !== 'CHECKMATE';
   const { deltaW, tier } = classifyMove({ cpBestBefore: cpBest, cpPlayedAfter: cpPlayed, mateLost, tablebaseWinToLoss: tablebaseLoss });

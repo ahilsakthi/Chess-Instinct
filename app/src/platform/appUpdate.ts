@@ -204,10 +204,25 @@ export async function checkForUpdate(
   http: HttpClient,
   installed: { versionCode: number },
   device: { sdk: number | null } = { sdk: androidSdkFromUserAgent(typeof navigator === 'undefined' ? null : navigator.userAgent) },
+  requiredVersion = 0,
 ): Promise<UpdateCheckResult> {
+  const latest = await readRelease(http, installed, device, requiredVersion);
+  if (latest.status !== 'needs-newer-android' || requiredVersion <= installed.versionCode) return latest;
+  // The newer build may exclude this phone. Revalidate its previously confirmed compatible build.
+  const tag = ['v' + Math.floor(requiredVersion / 1_000_000), Math.floor(requiredVersion / 1000) % 1000, requiredVersion % 1000].join('.');
+  const pinned = await readRelease(http, installed, device, requiredVersion, tag);
+  if (pinned.status === 'unknown' && pinned.reason === 'no-release') return latest;
+  return pinned;
+}
+
+async function readRelease(
+  http: HttpClient, installed: { versionCode: number }, device: { sdk: number | null },
+  requiredVersion: number, tag?: string,
+): Promise<UpdateCheckResult> {
+  const url = tag ? LATEST_RELEASE_URL.replace(/latest$/, 'tags/' + tag) : LATEST_RELEASE_URL;
   let json: unknown;
   try {
-    const res = await http.request({ method: 'GET', url: LATEST_RELEASE_URL, headers: { Accept: 'application/vnd.github+json' }, timeoutMs: 15_000 });
+    const res = await http.request({ method: 'GET', url, headers: { Accept: 'application/vnd.github+json' }, timeoutMs: 15_000 });
     if (res.status === 403 || res.status === 429) return unknown('rate-limited');
     if (res.status === 404) return unknown('no-release');
     if (res.status !== 200) return unknown('http-error');
@@ -215,9 +230,12 @@ export async function checkForUpdate(
   } catch {
     return unknown('offline');
   }
+  if (tag && (json as {tag_name?: unknown} | null)?.tag_name !== tag) return unknown('bad-response');
   const verdict = evaluateRelease(json, installed.versionCode);
   if (verdict.kind === 'not-newer') return { status: 'up-to-date', available: false };
-  if (verdict.kind === 'ignored') return verdict.reason === 'bad-json' ? unknown('bad-response') : { status: 'up-to-date', available: false };
+  // Only an exact pinned tag can supply a definitive withdrawal via draft/prerelease.
+  if (tag && verdict.kind === 'ignored' && (verdict.reason === 'draft' || verdict.reason === 'prerelease')) return unknown('no-release');
+  if (verdict.kind === 'ignored') return requiredVersion > 0 || verdict.reason === 'bad-json' ? unknown('bad-response') : { status: 'up-to-date', available: false };
   if (verdict.kind === 'incomplete') return unknown('incomplete-release');
   const { offer } = verdict;
   // Checked before the checksum fetch: there is nothing to offer when Android will refuse the install anyway.
