@@ -185,7 +185,11 @@ export function SettingsScreen() {
             {engine.data.benchmarkNps && <li className="small muted">Speed: about {Math.round(engine.data.benchmarkNps / 1000)} thousand positions a second · measured {engine.data.measuredAt?.slice(0, 10)}</li>}
           </ul>
         ) : engine.loading ? <Loading /> : <><ErrorNote error={engine.error} /><button type="button" className="btn" onClick={engine.reload}>Retry engine status</button></>}
-        <button type="button" className="btn" onClick={() => void act(async () => { await s.training.calibration.runBenchmark(); engine.reload(); return 'Speed test finished.'; })}>Re-run phone speed test</button>
+        <button type="button" className="btn" disabled={busy !== null} aria-busy={busy === 'benchmark'} onClick={() => void act(async () => {
+          await s.training.calibration.runBenchmark();
+          engine.reload();
+          return 'Speed test finished.';
+        }, 'benchmark')}>{busy === 'benchmark' ? 'Measuring…' : 'Re-run phone speed test'}</button>
       </Card>
 
       {s.files.exportProblemReport && <details className="options">

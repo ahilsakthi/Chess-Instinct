@@ -4,6 +4,10 @@ import { errorText, useAsync, useOnline } from '../../ui/hooks';
 import { useServices } from '../../ui/ServicesContext';
 import { APP_NAME } from '../../shared/branding';
 
+// Android can signal WebView connectivity before the native network is ready.
+// Back off over 15 seconds, then leave manual retry available.
+const reconnectDelays = [1000, 2000, 4000, 8000];
+
 /** An account must be restored before mounting any screen that can read player data. */
 export function AccountBoundary({ children }: { children: ReactNode }) {
   const { account, gameService } = useServices();
@@ -14,6 +18,20 @@ export function AccountBoundary({ children }: { children: ReactNode }) {
   const [legacyChoice, setLegacyChoice] = useState(false);
   const conflictDialog = useRef<HTMLDivElement>(null);
   const connected = online && data.data?.online !== false;
+  const reconnectAttempt = useRef(0);
+  useEffect(() => {
+    if (!account || !online || connected) {
+      reconnectAttempt.current = 0;
+      return;
+    }
+    const delay = reconnectDelays[reconnectAttempt.current];
+    if (data.loading || delay === undefined) return;
+    const timer = window.setTimeout(() => {
+      reconnectAttempt.current++;
+      data.reload();
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [account, online, connected, data.loading, data.reload]);
   const pauseForConnection = async () => {
     try {
       const game = await gameService.getActiveGame();
@@ -54,14 +72,18 @@ export function AccountBoundary({ children }: { children: ReactNode }) {
     <button type="button" className="btn btn-primary" onClick={() => { setError(null); data.reload(); void pauseForConnection(); }}>Try again</button>
   </Screen></main>;
   const { player, cloud } = data.data;
+  const saveError = error || cloud.message || 'Your games are safe on this phone. Saving to Drive failed.';
   return <div className="account-shell">
     <header className="account-header">
       {player.photoUrl && <img src={player.photoUrl} alt={player.name} referrerPolicy="no-referrer" />}
       <span>{player.name}</span>
-      <span className="small muted" role="status">{cloud.phase === 'SYNCING' ? 'Saving your games…' : cloud.phase === 'ERROR' ? 'Save needs another try' : cloud.phase === 'PENDING' ? 'Waiting to save' : cloud.savedAt ? '✓ Saved' : ''}</span>
+      {cloud.phase === 'ERROR' ? <>
+        <span id="account-save-reason" role="alert">{saveError}</span>
+        <button type="button" className="account-retry" aria-describedby="account-save-reason" title={saveError}
+          disabled={busy || !online} onClick={() => void act(account.sync)}>Try saving again</button>
+      </> : <span className="small muted" role="status">{cloud.phase === 'SYNCING' ? 'Saving your games…' : cloud.phase === 'PENDING' ? 'Waiting to save' : cloud.savedAt ? '✓ Saved' : ''}</span>}
     </header>
     <div className="account-content" inert={cloud.phase === 'CONFLICT'}>{children}</div>
-    {cloud.phase === 'ERROR' && <div className="account-save-error"><ErrorNote error={error ?? cloud.message ?? 'Your games are safe on this phone. Saving to Drive failed.'} /><button type="button" className="btn" disabled={busy || !online} onClick={() => void act(account.sync)}>Try saving again</button></div>}
     {cloud.phase === 'CONFLICT' && cloud.conflict && <div className="account-conflict" ref={conflictDialog} role="dialog" aria-modal="true" aria-labelledby="conflict-title" onKeyDown={(e) => {
       if (e.key !== 'Tab') return;
       const buttons = [...e.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];
@@ -95,7 +117,10 @@ export function AccountSettings() {
     {data.loading && <Loading />}
     {data.data?.player && <p>{data.data.player.name}</p>}
     {data.data?.cloud.sheetUrl && <p><a href={data.data.cloud.sheetUrl} target="_blank" rel="noreferrer">Open your game log</a></p>}
-    {data.data?.cloud.phase === 'ERROR' && <p className="error">Your last save did not finish. Your games are still on this phone.</p>}
+    {data.data?.cloud.phase === 'ERROR' && <>
+      <p className="error">Your last save did not finish. Your games are still on this phone.</p>
+      {data.data.cloud.message && <p className="small">{data.data.cloud.message}</p>}
+    </>}
     <ErrorNote error={error ?? data.error} />
     <div className="row"><button type="button" className="btn" disabled={busy} onClick={() => void act(account.sync)}>Save now</button>
       <button type="button" className="btn" disabled={busy} onClick={() => void act(account.signOut)}>Sign out of Google</button></div>

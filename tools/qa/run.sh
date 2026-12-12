@@ -66,7 +66,7 @@ if [ -f qa-out/device-gone.txt ]; then
   echo "crawl skipped: the emulator was already gone before the crawl started" | tee qa-out/crawl.log
   crawl_status=6
 else
-  QA_CRAWL_BUDGET_MIN=10 QA_OUT=qa-out node tools/qa/crawl.mjs 2>&1 | tee qa-out/crawl.log
+  QA_CRAWL_BUDGET_MIN=30 QA_OUT=qa-out node tools/qa/crawl.mjs 2>&1 | tee qa-out/crawl.log
   crawl_status=${PIPESTATUS[0]}
 fi
 

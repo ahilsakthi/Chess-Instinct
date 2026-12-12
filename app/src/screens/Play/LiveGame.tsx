@@ -1,6 +1,6 @@
 // Live game screen: IronChessboard in LIVE/COACHING mode, clocks, pause overlay (D-17), resign, result.
 // Invariant 2: there is no move-reversal control anywhere on this screen.
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ClaimableDraw } from '../../shared/ports';
 import { turnOf } from '../../ui/chess';
 import { errorText, newClientId, useAppLifecycle, useAsync, useKeepAwake, useNow } from '../../ui/hooks';
@@ -67,6 +67,13 @@ export function LiveGame({ initial, onExit }: { initial: LiveGameView; onExit():
   const go = useNav((n) => n.go);
   const setLocked = useNav((n) => n.setLocked);
   const [game, setGame] = useState(initial);
+  const liveRoot = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    // Setup and the board share the Play scroll container. Reveal both clocks before
+    // the first paint, then let the player scroll freely during moves and sync updates.
+    const main = liveRoot.current?.closest('main');
+    if (main) main.scrollTop = 0;
+  }, [initial.id]);
   const [coaching, setCoaching] = useState<CoachingPause | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -184,7 +191,7 @@ export function LiveGame({ initial, onExit }: { initial: LiveGameView; onExit():
   if (sprint && fatigueSprintAvailable) return <div className="live-game"><OnlyMoveSprint onDone={onExit} /></div>;
 
   return (
-    <div className="live-game">
+    <div ref={liveRoot} className="live-game" style={{ overflowAnchor: 'none' }}>
       {!game.localPlayerGame && <EngineFallbackBanner active={game.engineFallback} />}
       {isBridge && <div className="live-head small muted">Move {Math.min(BRIDGE_CAP_MOVES, bridgeMovesDone + (active && turn === game.playerColor ? 1 : 0))} of {BRIDGE_CAP_MOVES}</div>}
       {levelName && <p className="small muted level-line">Level: {levelName}</p>}

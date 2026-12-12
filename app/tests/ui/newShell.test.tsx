@@ -204,12 +204,15 @@ describe('every earlier feature is still reachable', () => {
     expect(await screen.findByText(/day-30 targets: your decision/i)).toBeTruthy();
   });
 
-  it('the puzzle-pack banner shows on Puzzles', async () => {
+  it('Today and Puzzles do not call playable local puzzles missing when no optional pack ships', async () => {
     const base = createDemoServices();
     const s: AppServices = { ...base, puzzlePack: { progress: () => ({ status: 'NO_PACK', imported: 0, total: 0 }), subscribe: () => () => undefined } };
     const ui = boot(s);
+    await screen.findByRole('heading', { name: 'Today' });
+    expect(screen.queryByRole('status', { name: /puzzle pack/i })).toBeNull();
     await ui.tab('Train'); await ui.tap(/^Puzzles/);
-    expect(await screen.findByRole('status', { name: /puzzle pack/i })).toBeTruthy();
+    await screen.findByRole('heading', { name: 'Puzzles' });
+    expect(screen.queryByRole('status', { name: /puzzle pack/i })).toBeNull();
   });
 
   it('a finished game can be reviewed and exported from Game history', async () => {

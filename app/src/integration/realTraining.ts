@@ -192,13 +192,23 @@ export function createRealTraining(d: RealTrainingDeps): RealTrainingFacade {
     }
     return { ...context, attemptId: row.id };
   };
-  const warmup = async (): Promise<{ startedAt: string; puzzleIds: string[] }> => {
+  const warmup = async (renew: boolean): Promise<{ startedAt: string; puzzleIds: string[] }> => {
     const date = cal.localDate(time.nowIso());
     const existing = await db.get<{ detail: string }>("SELECT detail FROM audit_log WHERE event = 'WARMUP_SESSION' AND json_extract(detail, '$.date') = ? ORDER BY rowid DESC LIMIT 1", [date]);
-    if (existing) return json(existing.detail, { startedAt: time.nowIso(), puzzleIds: [] });
+    if (existing) {
+      const previous = json<{ startedAt: string; puzzleIds: string[] }>(existing.detail, { startedAt: time.nowIso(), puzzleIds: [] });
+      // Resume a live session without resetting its cap. Only a deliberate start may renew it.
+      if (!renew) return previous;
+      if (previous.puzzleIds.length && time.nowMs() - Date.parse(previous.startedAt) < wp.WARMUP_CAP_MS) {
+        const remaining = await db.get(`SELECT 1 FROM json_each(?) AS ids JOIN puzzles p ON p.puzzle_id = ids.value
+          WHERE NOT EXISTS (SELECT 1 FROM puzzle_attempts a WHERE a.puzzle_id = p.puzzle_id AND a.mode = 'WARMUP' AND a.attempted_at >= ?) LIMIT 1`,
+        [JSON.stringify(previous.puzzleIds), previous.startedAt]);
+        if (remaining) return previous;
+      }
+    }
     const session = await training.tactics.warmup();
     const state = { date, startedAt: new Date(session.startedAtMs).toISOString(), puzzleIds: session.puzzles.map((p) => p.puzzle_id) };
-    await cal.audit(db, ids, time, 'WARMUP_SESSION', state);
+    if (state.puzzleIds.length) await cal.audit(db, ids, time, 'WARMUP_SESSION', state);
     return state;
   };
 
@@ -517,7 +527,7 @@ export function createRealTraining(d: RealTrainingDeps): RealTrainingFacade {
     },
     tactics: {
       failedReview,
-      async nextPuzzle(mode) {
+      async nextPuzzle(mode, options) {
         let row: wp.PuzzleRow | undefined;
         let timing: Pick<ServedPuzzle, 'setId' | 'cycle' | 'warmupStartedAt'> = {};
         if (mode === 'ROUND') {
@@ -530,7 +540,7 @@ export function createRealTraining(d: RealTrainingDeps): RealTrainingFacade {
           if (round) timing = { setId: round.setId, cycle: round.cycle };
         } else if (mode === 'LADDER') row = await training.tactics.nextLadder();
         else if (mode === 'WARMUP') {
-          const w = await warmup();
+          const w = await warmup(!!options?.startWarmup);
           if (time.nowMs() - Date.parse(w.startedAt) >= wp.WARMUP_CAP_MS) return null;
           const attempted = new Set((await db.all<{ puzzle_id: string }>("SELECT puzzle_id FROM puzzle_attempts WHERE mode = 'WARMUP' AND attempted_at >= ?", [w.startedAt])).map((x) => x.puzzle_id));
           const next = w.puzzleIds.find((id) => !attempted.has(id));
@@ -547,7 +557,7 @@ export function createRealTraining(d: RealTrainingDeps): RealTrainingFacade {
         const context: ServedPuzzle = { puzzleId: row.puzzle_id, mode: modeKey(mode), blind: puzzle.blind, ...timing };
         const attemptId = await cal.audit(db, ids, time, 'PUZZLE_SERVED', { ...context });
         await checkBlindAccess(!!puzzle.blind);
-        return { ...puzzle, attemptId };
+        return { ...puzzle, attemptId, ...(timing.warmupStartedAt ? { warmupElapsedMs: Math.max(0, time.nowMs() - Date.parse(timing.warmupStartedAt)) } : {}) };
       },
       async reply(puzzleId, uciLine, opts) {
         const p = await puzzleRow(puzzleId);

@@ -135,7 +135,10 @@ function PlayBoard(props: IronChessboardProps & { orientation: Color }) {
   }, [blind, props.fading, fadeMs, fen]);
 
   const onSelect = (key: string) => {
-    if (props.touchMoveStrict && !blind && canMove && !touched && fullDests.has(key)) setTouched(key);
+    if (!props.touchMoveStrict || blind || !canMove) return;
+    // Chessground allows selection even for pieces excluded from its destination map.
+    if (touched) return fullDests.get(touched)?.includes(key) ? undefined : touched;
+    if (fullDests.has(key)) setTouched(key);
   };
   // A pawn reaching the last rank is not an automatic queen: the player picks the piece (FR-RULE-03). The board waits on
   // that choice, so the move is not committed until they pick.
@@ -167,7 +170,10 @@ function PlayBoard(props: IronChessboardProps & { orientation: Color }) {
       )}
       {blind && hidden && <p className="small muted" role="status">Pieces hidden.</p>}
       {blind && <BlindKeypad fen={logicFen} disabled={!canMove} onSubmit={(uci) => props.onMove?.(uci)} />}
-      {!blind && props.onMove && <details className="options move-entry" ref={moveEntry}><summary>Type a move</summary><BlindKeypad fen={logicFen} disabled={!canMove} onSubmit={(uci) => { props.onMove?.(uci); if (moveEntry.current) moveEntry.current.open = false; }} /></details>}
+      {!blind && props.onMove && <details className="options move-entry" ref={moveEntry}><summary>Type a move</summary>
+        <BlindKeypad key={logicFen} fen={logicFen} disabled={!canMove} requiredOrigin={props.touchMoveStrict ? touched : null}
+          onSubmit={(uci) => { props.onMove?.(uci); if (moveEntry.current) moveEntry.current.open = false; }} />
+      </details>}
       {claimable.length > 0 && (
         <div className="draw-claim row">
           {claimable.map((rule) => (

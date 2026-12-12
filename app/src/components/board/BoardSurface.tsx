@@ -18,7 +18,8 @@ export interface BoardSurfaceProps {
   arrows?: BoardArrow[];
   hidePieces?: boolean;
   onMove?(orig: string, dest: string): void;
-  onSelect?(key: string): void;
+  /** Return a required origin to restore after an invalid selection. */
+  onSelect?(key: string): string | void;
   /** Bump to force the board back to `fen` (e.g. after a rejected move). */
   resyncKey?: number;
   label?: string;
@@ -84,7 +85,10 @@ export function BoardSurface(p: BoardSurfaceProps) {
     predroppable: { enabled: false },
     draggable: { enabled: p.draggable && !p.marking, showGhost: true },
     selectable: { enabled: true },
-    events: { select: (key) => onSelect.current?.(key) },
+    events: { select: (key) => {
+      const required = onSelect.current?.(key);
+      if (required) adapter.current?.set({ selected: required as Key });
+    } },
     drawable: {
       enabled: p.allowDraw ?? false, visible: true,
       brushes: BOARD_DRAW_BRUSHES,
@@ -102,12 +106,16 @@ export function BoardSurface(p: BoardSurfaceProps) {
   }, [factory]);
 
   const first = useRef(true);
+  const configuredFen = useRef(p.fen);
   // Cancel against the old callback generation before installing the next config. Chessground defers unset events.
   useEffect(()=>{adapter.current?.cancelPremove?.();},[p.premoveToken,p.premoveColor]);
   useEffect(() => {
     if (first.current) { first.current = false; return; }
-    adapter.current?.set(config);
-  }, [config]);
+    // Typed moves bypass Chessground's own unselect. Keep taps across same-position
+    // updates (including strict destination filtering), never across a new position.
+    adapter.current?.set(configuredFen.current === p.fen ? config : { ...config, selected: undefined });
+    configuredFen.current = p.fen;
+  }, [config, p.fen]);
 
   return (
     <div className={`board-frame${p.hidePieces ? ' pieces-hidden' : ''}`} data-pieces-hidden={p.hidePieces ? 'true' : 'false'}

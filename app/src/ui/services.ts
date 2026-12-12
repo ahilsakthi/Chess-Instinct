@@ -256,7 +256,7 @@ export interface WeeklyMiddlegameAssessment {
 export interface StructurePlaybook { id: string; title: string; structure: string; summary: string; plansWhite: string[]; plansBlack: string[]; ecoCodes: string[]; }
 
 /** `moves` = how many of your moves the solution needs (opponent replies are played automatically). */
-export interface Puzzle { id: string; fen: string; rating: number; themes: string[]; playerColor: Color; blind?: boolean; moves?: number; attemptId?: string; }
+export interface Puzzle { id: string; fen: string; rating: number; themes: string[]; playerColor: Color; blind?: boolean; moves?: number; attemptId?: string; warmupElapsedMs?: number; }
 export type TacticsPuzzleMode = 'LADDER' | 'WARMUP' | 'FAILED' | 'ROUND';
 /** The specific serve event for a pack puzzle and its originating exercise. */
 export interface TacticsPuzzleAttempt { attemptId: string; mode: TacticsPuzzleMode; }
@@ -391,7 +391,7 @@ export interface TrainingServices {
       submit(attemptId: string, line: string[]): Promise<PuzzleResult>;
     };
     /** ROUND = the next unsolved puzzle of the current Repeat-rounds cycle (null when the round is finished). */
-    nextPuzzle(mode: TacticsPuzzleMode): Promise<Puzzle | null>;
+    nextPuzzle(mode: TacticsPuzzleMode, options?: { startWarmup: boolean }): Promise<Puzzle | null>;
     /** Next opponent reply of the solution. silent (blind / calibration) = no early stop on a wrong move. */
     reply(puzzleId: string, uciLine: string[], opts?: { silent?: boolean; attempt?: TacticsPuzzleAttempt }): Promise<DrillReply>;
     /** uciLine = the whole line from the puzzle position (your moves + replies). */

@@ -149,11 +149,9 @@ jobs:
           sudo udevadm trigger --name-match=kvm
 
       - name: Play the app on the emulator (tools/qa)
-        # 30 minutes: the step now ends on run.sh's exit code, because every monitor run.sh starts is redirected and killed
-        # in its trap, so the cap is a last resort and not the thing that ends a healthy run. A healthy image has been 13-18
-        # minutes (run 48457045037). The internal ceilings are boot 8 + script 15 + crawl 10 = 33, so 30 is the tightest cap
-        # that still lets a real budget finish; a run that reaches 30 is one whose own watchdog should have fired first.
-        timeout-minutes: 30
+        # Boot (10 min), game tests (20), full touch crawl (30) and evidence collection.
+        # Nested controls on the local emulators exceeded the former 10-minute crawl limit.
+        timeout-minutes: 65
         uses: reactivecircus/android-emulator-runner@v2.35.0
         with:
           api-level: ${{ matrix.api-level }}

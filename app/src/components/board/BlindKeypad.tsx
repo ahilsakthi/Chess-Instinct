@@ -6,13 +6,17 @@ const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
 const RANKS = ['1', '2', '3', '4', '5', '6', '7', '8'];
 
 /** Algebraic move entry for Blind mode (FR-MID-03). Works with an external keyboard too (NFR-A11Y). */
-export function BlindKeypad({ fen, disabled, onSubmit }: { fen: string; disabled?: boolean; onSubmit(uci: string, san: string): void }) {
+export function BlindKeypad({ fen, disabled, requiredOrigin, onSubmit }: { fen: string; disabled?: boolean; requiredOrigin?: string | null; onSubmit(uci: string, san: string): void }) {
   const [text, setText] = useState('');
   const [error, setError] = useState<string | null>(null);
   const add = (s: string) => { setText((t) => t + s); setError(null); };
   const submit = () => {
     const uci = sanToUci(fen, text);
     if (!uci) { setError(`"${text}" is not a legal move here. Try again.`); return; }
+    if (requiredOrigin && uci.slice(0, 2) !== requiredOrigin) {
+      setError(`You touched the piece on ${requiredOrigin}. Type a move for that piece.`);
+      return;
+    }
     onSubmit(uci, text);
     setText('');
   };
@@ -33,7 +37,7 @@ export function BlindKeypad({ fen, disabled, onSubmit }: { fen: string; disabled
         {FILES.map((k) => <button key={k} type="button" className="key" disabled={disabled} onClick={() => add(k)}>{k}</button>)}
         {RANKS.map((k) => <button key={k} type="button" className="key" disabled={disabled} onClick={() => add(k)}>{k}</button>)}
         <button type="button" className="key" disabled={disabled || !text} onClick={() => { setText((t) => t.slice(0, -1)); setError(null); }} aria-label="Backspace">⌫</button>
-        <button type="button" className="key key-wide" disabled={disabled || !text} onClick={() => setText('')} aria-label="Clear typed text">Clear</button>
+        <button type="button" className="key key-wide" disabled={disabled || !text} onClick={() => { setText(''); setError(null); }} aria-label="Clear typed text">Clear</button>
       </div>
     </div>
   );

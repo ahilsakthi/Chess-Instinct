@@ -304,24 +304,24 @@ input[type='range']:focus-visible::-webkit-slider-thumb { outline: 3px solid var
 .start-failure { height: 100%; overflow-y: auto; overflow-wrap: anywhere;
   padding: calc(16px + var(--sat)) calc(16px + var(--sar)) calc(16px + var(--sab)) calc(16px + var(--sal)); }
 .start-failure > * { flex-shrink: 0; }
-.account-header { display: flex; align-items: center; gap: 8px;
-  padding: calc(6px + var(--sat)) calc(16px + var(--sar)) 6px calc(16px + var(--sal));
+.account-header { display: flex; align-items: center; gap: 8px; flex: none;
+  padding: var(--sat) calc(16px + var(--sar)) 0 calc(16px + var(--sal));
   background: var(--surface); border-bottom: 1px solid var(--border); font-size: var(--t-sm); }
 .account-header span:not([role]) { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .account-shell { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .account-content { flex: 1 1 auto; min-height: 0; }
 .account-content > .app { height: 100%; min-height: 0; width: 100%; padding-top: 0; }
 .account-header img { flex: none; width: 28px; height: 28px; border-radius: 50%; }
-.account-header [role='status'] { margin-left: auto; flex: none; max-width: 60%; overflow-wrap: anywhere; }
+.account-header [role='status'], .account-header .account-retry {
+  margin-left: auto; flex: none; max-width: 65%; height: max(var(--tap), 2em); line-height: max(var(--tap), 2em);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: var(--t-sm); }
+.account-header .account-retry { background: none; border: 0; color: var(--primary); font-weight: 650;
+  padding: 0 4px; cursor: pointer; text-decoration: underline; }
+#account-save-reason { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .account-conflict { position: fixed; inset: 0; z-index: 1100; display: grid; place-items: safe center;
   padding: calc(16px + var(--sat)) calc(16px + var(--sar)) calc(16px + var(--sab)) calc(16px + var(--sal));
   background: var(--bg); overflow-y: auto; overflow-wrap: anywhere; }
 .account-conflict .card { max-width: 520px; }
-.account-save-error { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; flex: none;
-  padding: 8px calc(16px + var(--sar)) calc(8px + var(--sab)) calc(16px + var(--sal));
-  max-height: 35%; overflow-y: auto; overflow-wrap: anywhere; background: var(--surface); border-top: 1px solid var(--control-border); }
-.account-save-error > :first-child { flex: 1 1 9rem; margin: 0; }
-.account-content:has(+ .account-save-error) .bottom-nav { padding-bottom: 0; }
 .board-frame { padding: 0 18px 18px 0; overflow: visible; box-shadow: none; }
 .cg-wrap coords.files { bottom: -18px; left: 0; height: 18px; color: var(--text); text-shadow: none; }
 .cg-wrap coords.ranks, .cg-wrap coords.ranks.left { top: 0; left: auto; right: -18px; width: 18px; align-items: center; color: var(--text); text-shadow: none; }

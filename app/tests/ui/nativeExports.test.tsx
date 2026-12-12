@@ -192,12 +192,24 @@ describe('puzzle-pack import state on the Tactics screen (C-3)', () => {
     expect(await screen.findByText(/puzzle \d+ · you are/i)).toBeTruthy();
   });
 
-  it('tolerates NO_PACK with a clear message and keeps the Mistake Journal usable', async () => {
+  it('does not report missing puzzles on a playable ladder or warm-up without the optional pack', async () => {
+    const { services } = withPack({ status: 'NO_PACK', imported: 0, total: 0 });
+    renderUi(<TacticsScreen />, { services });
+    expect(await screen.findByText(/puzzle \d+ · you are/i)).toBeTruthy();
+    expect(screen.queryByRole('status', { name: /puzzle pack/i })).toBeNull();
+    fireEvent.click(screen.getByRole('tab', { name: /warm-up/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /start warm-up/i }));
+    expect(await screen.findByText(/puzzle \d+ · you are/i)).toBeTruthy();
+    expect(screen.queryByRole('status', { name: /puzzle pack/i })).toBeNull();
+  });
+
+  it('reports an empty mode only after its puzzle lookup and keeps the Mistake Journal usable', async () => {
     const { services } = withPack({ status: 'NO_PACK', imported: 0, total: 0 });
     services.training.tactics.nextPuzzle = async () => null;
     renderUi(<TacticsScreen />, { services });
-    expect(screen.getByRole('status', { name: /puzzle pack/i }).textContent).toMatch(/no puzzles in this build/i);
+    expect(screen.queryByRole('status', { name: /puzzle pack/i })).toBeNull();
     expect(await screen.findByText(/puzzles are not ready/i)).toBeTruthy();
+    expect(screen.getByText('No puzzles are available in this mode yet.')).toBeTruthy();
     fireEvent.click(screen.getByRole('tab', { name: /my mistakes/i }));
     expect(screen.queryByRole('status', { name: /puzzle pack/i })).toBeNull();
   });

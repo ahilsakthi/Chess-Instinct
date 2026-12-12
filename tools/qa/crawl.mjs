@@ -1,4 +1,4 @@
-// Tap crawl: walks every screen of the real app (debug build) on the emulator and taps every interactive control with a
+// Tap crawl: walks the configured screens of the debug build and taps eligible visible controls with a
 // real touch event, the way a thumb does. A control that swallows the tap is a failure named by screen and label.
 //
 // This exists because the check that was supposed to cover Train > Openings clicked the "Practice" TAB and called it
@@ -13,7 +13,9 @@ import { transformSync } from 'esbuild';
 const OUT = process.env.QA_OUT || 'qa-out';
 fs.mkdirSync(OUT, { recursive: true });
 const BUDGET_MS = Number(process.env.QA_CRAWL_BUDGET_MIN || 10) * 60 * 1000;
-const MAX_PER_SCREEN = Number(process.env.QA_CRAWL_MAX_PER_SCREEN || 14);
+const MAX_PER_SCREEN = Number(process.env.QA_CRAWL_MAX_PER_SCREEN || Infinity);
+if (!(BUDGET_MS > 0 && Number.isFinite(BUDGET_MS)) || !(MAX_PER_SCREEN > 0)) throw new Error('Invalid crawl limits');
+const progress = process.env.QA_CRAWL_PROGRESS === '1';
 const T_START = Date.now();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sh = (c) => { try { return execSync(c, { timeout: 40000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }); } catch (e) { return String(e.stdout || '') + String(e.stderr || ''); } };
@@ -42,11 +44,12 @@ function writeReport(complete, why = '') {
     ...gone.map((d) => `FAIL  gone: ${d.screen} | ${d.label} | ${d.detail}`),
     ...dead.map((d) => `FAIL  dead tap: ${d.screen} | ${d.label} | ${d.detail}`),
     ...crashes.map((d) => `FAIL  crash: ${d.screen} | ${d.label} | ${d.detail}`),
+    ...skipped.map((d) => `SKIP  ${d.screen} | ${d.label} | ${d.detail}`),
   ];
   for (const l of lines) console.log(l);
   // The all-clear is withheld whenever a failure line was written, not only when a tap was dead or the app crashed.
   const failures = dead.length + gone.length + crashes.length + wrong.length;
-  if (complete && failures === 0) console.log('CRAWL: every control on every crawled screen responded to a tap.');
+  if (complete && failures === 0) console.log(`CRAWL: ${ok.length} tested controls responded, ${skipped.length} skipped.`);
   else console.log(`CRAWL: NOT clean - ${failures} failure line(s) above, so no all-clear.`);
 }
 
@@ -55,6 +58,31 @@ setTimeout(() => { writeReport(false, 'budget spent'); fs.writeFileSync(`${OUT}/
 
 // ---------------------------------------------------------------- CDP client (same technique as qa.mjs)
 const lower = (src) => transformSync('(' + src + ')', { target: 'es2017' }).code.trim().replace(/;$/, '');
+// React catches rendering errors, so Runtime.exceptionThrown alone misses them.
+// Keep failures between polls, including a fallback removed before the next read.
+function watchScreenGuard() {
+  const key = Symbol.for('qa.screenGuard');
+  if (!window[key]) {
+    const selector = 'section.screen[role="alert"]';
+    const state = { pending: false };
+    window[key] = state;
+    const inspect = node => {
+      if (node.nodeType !== 1) return;
+      const alert = node.closest(selector) || node.querySelector(selector);
+      if (alert?.textContent.includes('This page could not open.')) state.pending = true;
+    };
+    inspect(document.documentElement);
+    new MutationObserver(records => {
+      for (const record of records) {
+        for (const node of record.addedNodes) inspect(node);
+      }
+    }).observe(document, { childList: true, subtree: true });
+  }
+  const failed = window[key].pending;
+  window[key].pending = false; // allow navigation away after recording the failure
+  return failed;
+}
+const guardCheck = `(${lower(watchScreenGuard.toString())})()`;
 class Cdp {
   constructor(ws) {
     this.ws = ws; this.id = 0; this.pending = new Map();
@@ -69,9 +97,15 @@ class Cdp {
   get touchscreen() { return this.touch; }
   send(method, params = {}) { return new Promise((res, rej) => { const id = ++this.id; this.pending.set(id, { res, rej }); this.ws.send(JSON.stringify({ id, method, params })); setTimeout(() => { if (this.pending.has(id)) { this.pending.delete(id); rej(new Error('CDP timeout ' + method)); } }, 60000); }); }
   async evaluate(fn, ...args) {
-    const r = await this.send('Runtime.evaluate', { expression: `(${lower(typeof fn === 'string' ? fn : fn.toString())})(...${JSON.stringify(args)})`, returnByValue: true, awaitPromise: true });
+    const call = `(${lower(typeof fn === 'string' ? fn : fn.toString())})(...${JSON.stringify(args)})`;
+    const r = await this.send('Runtime.evaluate', { expression: `${guardCheck} ? {guardFailed:true} : Promise.resolve(${call}).then(value => ({value}))`, returnByValue: true, awaitPromise: true });
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
-    return r.result.value;
+    if (r.result.value.guardFailed) {
+      // Persist even if an optional cleanup or attachment step catches the error.
+      consoleErrors.push('PAGEERR ScreenGuard: This page could not open.');
+      throw new Error('ScreenGuard: This page could not open.');
+    }
+    return r.result.value.value;
   }
   close() { try { this.ws.close(); } catch { /* ignore */ } }
 }
@@ -102,40 +136,52 @@ async function attach() {
 const txt = () => page.evaluate(() => document.body.innerText.replace(/\n+/g, ' | '));
 const nav = (label) => page.evaluate((l) => { const b = [...document.querySelectorAll('.nav-btn')].find((x) => x.textContent.trim() === l); if (!b) return false; b.click(); return true; }, label);
 const clickLabel = (label) => page.evaluate((l) => { const b = [...document.querySelectorAll('button, a, [role="tab"]')].find((x) => ((x.getAttribute('aria-label') || '').trim() === l || (x.textContent || '').trim() === l) && x.offsetParent !== null); if (!b) return false; b.click(); return true; }, label);
-const clickText = (re) => page.evaluate((src) => { const r = new RegExp(src, 'i'); const b = [...document.querySelectorAll('button, [role="tab"], a, .big-card')].find((x) => r.test((x.textContent || '').trim()) && x.offsetParent !== null); if (!b) return false; b.click(); return true; }, re.source);
+const clickText = (re) => page.evaluate((src) => { const r = new RegExp(src, 'i'); const b = [...document.querySelectorAll('button, [role="tab"], a, .big-card')].find((x) => r.test((x.textContent || '').trim()) && x.offsetParent !== null); if (!b) return false; b.click(); return true; }, typeof re === 'string' ? re : re.source);
 
 /** Every interactive control inside the screen body, in reading order, with a stable-ish label. */
-const enumerate = () => page.evaluate(() => {
+const controls = (target = null) => page.evaluate((want) => {
   const SEL = 'button, a[href], [role="button"], [role="tab"], summary, input:not([type="hidden"]), select, textarea, [tabindex]:not([tabindex="-1"])';
   const root = document.querySelector('main') || document.body;
   const out = [];
+  const counts = new Map();
   for (const el of root.querySelectorAll(SEL)) {
     const r = el.getBoundingClientRect();
     const st = getComputedStyle(el);
     if (r.width < 8 || r.height < 8 || st.visibility === 'hidden' || st.display === 'none') continue;
-    if (el.disabled || el.getAttribute('aria-hidden') === 'true') continue;
+    if (el.matches(':disabled,[aria-disabled="true"]') || el.closest('[aria-hidden="true"],[inert]')) continue;
     if (el.getAttribute('role') === 'tab' && el.getAttribute('aria-selected') === 'true') continue; // already the open tab
-    const label = (el.getAttribute('aria-label') || el.textContent || el.value || el.getAttribute('placeholder') || '').replace(/\s+/g, ' ').trim().slice(0, 70);
-    out.push({ label: label || `<${el.tagName.toLowerCase()}>`, tag: el.tagName.toLowerCase(), cls: String(el.className || '').slice(0, 40), type: el.getAttribute('type') || '' });
+    const tag = el.tagName.toLowerCase(), type = el.getAttribute('type') || '';
+    const field = el.labels?.[0]?.cloneNode(true);
+    field?.querySelectorAll('input,select,textarea').forEach(x => x.remove());
+    const bot = el.matches('.bot-choices [role="radio"]');
+    const group = el.matches('[role="radio"]') ? el.closest('[role="radiogroup"]')?.getAttribute('aria-label') : '';
+    const gameChoice = ['Time control', 'Colour', 'Special game', 'Opponent strength'].includes(group) ? group : '';
+    // The due count, descriptive text and "Selected" suffix can change between visits.
+    const title = (bot || el.matches('button.big-card')) && el.querySelector('strong')?.textContent;
+    const label = (el.getAttribute('aria-label') || title || field?.textContent || el.getAttribute('placeholder') || el.textContent || el.name || '').replace(/\s+/g, ' ').trim() || '<' + tag + '>';
+    const parents = [];
+    for (let d = el.closest('details'); d; d = d.parentElement?.closest('details')) {
+      const summary = d.querySelector(':scope > summary');
+      if (summary && !summary.contains(el)) parents.unshift(summary.textContent.trim().replace(/^Reviews due · \d+$/, 'Reviews due'));
+    }
+    const key = JSON.stringify([tag, type, label, parents, gameChoice]);
+    const ordinal = (counts.get(key) || 0) + 1;
+    counts.set(key, ordinal);
+    if (!want) { out.push({ label, tag, type, ordinal, parents, bot, gameChoice }); continue; }
+    if (want.tag !== tag || want.type !== type || want.label !== label || want.ordinal !== ordinal || want.gameChoice !== gameChoice || JSON.stringify(want.parents) !== JSON.stringify(parents)) continue;
+    el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+    const box = el.getBoundingClientRect();
+    for (const factor of [0.5, 0.25, 0.75]) {
+      // A midpoint tap does nothing when the slider is already at its default midpoint.
+      const fraction = type === 'range' ? (el.valueAsNumber > (Number(el.min) + Number(el.max))/2 ? .25 : .75) : .5;
+      const x = Math.round(box.x + box.width * fraction), y = Math.round(box.y + box.height * factor);
+      const hit = document.elementFromPoint(x, y);
+      if (hit && el.contains(hit)) return { x, y, w: Math.round(box.width), h: Math.round(box.height), selected: el.getAttribute('aria-checked') === 'true' };
+    }
+    return null;
   }
-  return out;
-});
-
-/** Scroll the control with this label into view and return its centre in viewport coordinates. */
-const locate = (label) => page.evaluate((want) => {
-  const SEL = 'button, a[href], [role="button"], [role="tab"], summary, input:not([type="hidden"]), select, textarea, [tabindex]:not([tabindex="-1"])';
-  const root = document.querySelector('main') || document.body;
-  for (const el of root.querySelectorAll(SEL)) {
-    const lab = (el.getAttribute('aria-label') || el.textContent || el.value || el.getAttribute('placeholder') || '').replace(/\s+/g, ' ').trim().slice(0, 70);
-    if (lab !== want) continue;
-    const r0 = el.getBoundingClientRect();
-    if (r0.width < 8 || r0.height < 8 || getComputedStyle(el).display === 'none') continue;
-    el.scrollIntoView({ block: 'center' });
-    const r = el.getBoundingClientRect();
-    return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2), w: Math.round(r.width), h: Math.round(r.height) };
-  }
-  return null;
-}, label);
+  return want ? null : out;
+}, target);
 
 /** What the screen looks like right now: text, route, dialog, focus, control count, form state. */
 const snapshot = () => page.evaluate(() => {
@@ -147,15 +193,45 @@ const snapshot = () => page.evaluate(() => {
     url: location.pathname + location.search + location.hash,
     dialog: !!dlg,
     focus: ae && ae !== document.body ? ae.tagName + '|' + (ae.getAttribute('aria-label') || ae.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 50) : '',
+    choice: [...m.querySelectorAll('details,[aria-checked],[aria-pressed],[aria-expanded]')].map(el => el.open ?? el.getAttribute('aria-checked') ?? el.getAttribute('aria-pressed') ?? el.getAttribute('aria-expanded')).join('|'),
     count: m.querySelectorAll('button, a[href], [role="tab"], input, select, textarea').length,
     tabs: [...m.querySelectorAll('[role="tab"][aria-selected="true"]')].map((t) => t.textContent.trim()).join(','),
     form: [...m.querySelectorAll('input, select, textarea')].map((i) => `${i.name || i.id}=${i.type === 'checkbox' || i.type === 'radio' ? i.checked : i.value}`).join('|'),
   };
 });
 
+// Do not inspect or select actual documents. Verify the OS handoff and cancellation
+// before touching the WebView, whose JavaScript may be paused behind the picker.
+async function checkNativeHandoff(label) {
+  const file = /^(Export backup|Restore from file|Choose opponent PGN file|Choose \.pgn file|Import (?:a )?(?:file|PGN)(?: from file)?)$/i.test(label);
+  const share = /^(Share reports|Share problem report)$/i.test(label);
+  if (!file && !share) return '';
+  const focus = () => sh('adb shell dumpsys window').split(/\r?\n/).find(line => /mCurrentFocus=/.test(line)) || '';
+  const app = /org\.grandmasterforge\.app\//;
+  const picker = /com\.(?:google\.)?android\.documentsui\//;
+  const chooser = /(?:ChooserActivity|IntentResolver|com\.android\.intentresolver\/)/i;
+  const waitFor = async (match, seconds) => {
+    const deadline = Date.now() + seconds * 1000;
+    do {
+      if (match.test(focus())) return true;
+      await sleep(300);
+    } while (Date.now() < deadline);
+    return false;
+  };
+  if (!await waitFor(file ? picker : chooser, share ? 6 : 30)) {
+    if (label === 'Share problem report' && app.test(focus()) && (await txt()).includes('No problems recorded.')) {
+      return 'empty report notice displayed; no share sheet tested';
+    }
+    throw new Error('Native handoff not observed: ' + label);
+  }
+  sh('adb shell input keyevent 4');
+  if (!await waitFor(app, 12)) throw new Error('App did not regain focus after cancelling ' + label);
+  return (file ? 'document picker' : 'share sheet') + ' opened and cancelled, app refocused; no file selected, saved or sent';
+}
+
 const appAlive = async () => {
   if (!(sh('adb shell pidof org.grandmasterforge.app') || '').trim()) return false;
-  try { await page.evaluate(() => document.readyState); return true; } catch { return false; }
+  try { await page.send('Runtime.evaluate', { expression: 'document.readyState' }); return true; } catch { return false; }
 };
 
 async function relaunch() {
@@ -194,8 +270,9 @@ const liveGame = () => page.evaluate(() => {
     return r.width > 40 && r.height > 40;
   };
   const board = document.querySelector('cg-board');
-  const resign = [...document.querySelectorAll('button')].find((b) => /^resign$/i.test((b.textContent || '').trim()));
-  return shown(board) && shown(resign);
+  const actions = document.querySelector('.live-actions');
+  return shown(board) && !!actions?.getClientRects().length;
+
 });
 
 /** Leave a live game the way a player does - resign, confirm, Done - so the next screen opens on the real app. */
@@ -217,25 +294,24 @@ const detectorSnapshot = () => page.evaluate(() => {
 });
 
 async function leaveGame() {
-  for (let i = 0; i < 4; i++) {
-    if (!(await liveGame())) return true;
-    // The fork that matters: a button that was not found is the crawl's problem, a button that was found and ignored is the
-    // app's. Print both halves of it rather than a bare "could not leave".
-    const clicked = await clickText('^Resign$');
-    await sleep(400);
-    const screenAfterClick = (await txt()).slice(0, 240);
-    console.log(`LEAVE-GAME: clickText('^Resign$') returned ${clicked}; confirm prompt 400ms later: ${/Resign this game\?/i.test(screenAfterClick)}; screen :: ${screenAfterClick}`);
-    if (!clicked) break;
-    await sleep(600);
-    await clickText('^Yes, resign$');
-    await sleep(1500);
-    await clickText('^Done$');
-    await sleep(1000);
-    await dismiss();
+  await dismiss();
+  const result = () => page.evaluate(() => !!document.querySelector('[aria-label="Game result"]'));
+  if (await liveGame()) {
+    // Prefer a no-result exit, even on disposable QA data.
+    let confirm = '';
+    if (await clickLabel('End without a result')) confirm = 'End game';
+    else if (await clickText('^(White|Black) resigns$')) confirm = 'Resign';
+    else if (await clickText('^Resign$')) confirm = 'Yes, resign';
+    if (!confirm) throw new Error('No game exit: ' + JSON.stringify(await detectorSnapshot()));
+    await sleep(250);
+    if (!await clickLabel(confirm)) throw new Error('Game confirmation missing: ' + confirm);
+    await until(result, 'Expected a game result', 15000);
   }
-  const out = !(await liveGame());
-  if (!out) console.log('FAIL  harness: could not leave a live game; the crawl would be reading a board as if it were a screen :: detector sees ' + JSON.stringify(await detectorSnapshot()));
-  return out;
+  if (await result()) {
+    await clickLabel('Done');
+    await until(async () => !await result(), 'Game result did not close');
+  }
+  return true;
 }
 
 // Never tapped: these either destroy the player's data or leave the app (system browser / sign-in).
@@ -259,48 +335,80 @@ async function backToTabs() {
   return page.evaluate(() => !!document.querySelector('.nav-btn'));
 }
 
-const openOpenings = async () => {
-  await backToTabs();
-  await nav('Train'); await sleep(400); await clickText('^Openings'); await sleep(500);
-  // A DOM click on the Train card did not open the list on run 48542044505; a thumb taps the card, so tap it for real.
-  for (let attempt = 0; attempt < 2; attempt++) {
-    if (await page.evaluate(() => /Your opening sets|No openings to sync yet/i.test(document.body.innerText))) break;
-    const card = await page.evaluate(() => {
-      const c = [...document.querySelectorAll('.big-card, button')].find((x) => /^Openings/i.test((x.textContent || '').trim()) && x.offsetParent !== null);
-      if (!c) return null;
-      c.scrollIntoView({ block: 'center' });
-      const r = c.getBoundingClientRect();
-      return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
-    });
-    if (!card) break;
-    await page.touchscreen.tap(card.x, card.y);
-    await sleep(1000);
+
+async function until(test, detail, ms = 30000) {
+  const end = Date.now() + ms;
+  do {
+    if (await test()) return;
+    await sleep(140);
+  } while (Date.now() < end);
+  throw new Error(detail + ': ' + (await txt()).slice(0, 135));
+}
+
+const at = title => page.evaluate(title => {
+  const screen = document.querySelector('main section.screen');
+  return screen?.getAttribute('aria-label') === title && !screen.querySelector('.loading-slot');
+}, title);
+async function rootTab(name) {
+  if (!await backToTabs() || !await nav(name)) throw new Error('Missing tab ' + name);
+  await until(() => at(name === 'Play' ? 'Chess Boy' : name), 'Root did not open ' + name);
+}
+async function area(name) {
+  await rootTab('Train');
+  const clicked = await page.evaluate(name => {
+    // "Openings" occurs twice. The first shortcut may go straight into practice.
+    const button = [...document.querySelectorAll('main button.big-card')].find(el =>
+      !el.closest('details') && el.querySelector('strong')?.textContent.trim() === name);
+    button?.click();
+    return !!button;
+  }, name);
+  if (!clicked) throw new Error('No training card ' + name);
+  await until(() => at(name), 'Training area did not open ' + name);
+}
+const openingTabActive = label => page.evaluate(label => {
+  const picker = document.querySelector('select[aria-label="Openings sections"]');
+  if (picker?.offsetParent) return picker.options[picker.selectedIndex]?.textContent.trim() === label;
+  return document.querySelector('[aria-label="Openings sections"] [aria-selected="true"]')?.textContent.trim() === label;
+}, label);
+async function openOpenings(tab = 'My openings') {
+  await area('Openings');
+  await page.evaluate(() => {
+    const summary = [...document.querySelectorAll('main details summary')].find(el => el.textContent.trim() === 'Your own opening sets');
+    if (summary && !summary.parentElement.open) summary.click();
+  });
+  await clickLabel('Open my sets');
+  await until(() => openingTabActive('My openings'), 'Opening repertoire did not open');
+  if (tab === 'My openings') {
+    await until(() => page.evaluate(() => !!document.querySelector('main button.arsenal-row')), 'Missing opening set');
+    return;
   }
-  // The set list comes out of the local store, and "Your opening sets are still loading" is a real state. A fixed 700ms
-  // wait once found no rows on a screen that had them a second later, so wait for the rows (or the empty state) itself.
-  for (let i = 0; i < 32; i++) {
-    const settled = await page.evaluate(() => !!document.querySelector('.arsenal-row') || /No openings to sync yet|still loading/i.test(document.body.innerText)).catch(() => false);
-    if (settled) break;
-    await sleep(250);
-  }
-  await sleep(200);
-};
-const openOpeningsTab = async (tab) => { await openOpenings(); await clickText('^' + tab + '$'); await sleep(700); };
+  await page.evaluate(label => {
+    const picker = document.querySelector('select[aria-label="Openings sections"]');
+    if (picker?.offsetParent) {
+      const option = [...picker.options].find(x => x.textContent.trim() === label);
+      if (!option) throw new Error('Missing opening option ' + label);
+      picker.value = option.value;
+      picker.dispatchEvent(new Event('change', { bubbles: true }));
+    } else {
+      [...document.querySelectorAll('[aria-label="Openings sections"] [role=tab]')].find(el => el.textContent.trim() === label)?.click();
+    }
+  }, tab);
+  await until(async () => await at('Openings') && await openingTabActive(tab), 'Missing opening section ' + tab);
+}
 const SCREENS = [
-  { name: 'Play', open: async () => { await nav('Play'); await sleep(500); } },
-  { name: 'Today', open: async () => { await nav('Today'); await sleep(600); } },
-  { name: 'Train', open: async () => { await nav('Train'); await sleep(500); } },
-  { name: 'Progress', open: async () => { await nav('Progress'); await sleep(800); } },
-  { name: 'Settings', open: async () => { await nav('Today'); await sleep(400); await clickLabel('Settings'); await sleep(700); } },
-  { name: 'Train > Openings (my sets)', open: openOpenings },
-  { name: 'Train > Openings > Practice', open: async () => { await openOpeningsTab('Practice'); } },
-  { name: 'Train > Openings > After games', open: async () => { await openOpeningsTab('After games'); } },
-  { name: 'Train > Openings > New ideas', open: async () => { await openOpeningsTab('New ideas'); } },
-  { name: 'Train > Openings > Opponent prep', open: async () => { await openOpeningsTab('Opponent prep'); } },
-  { name: 'Train > Middlegames', open: async () => { await nav('Train'); await sleep(400); await clickText('^Middlegames'); await sleep(800); } },
-  { name: 'Train > Puzzles', open: async () => { await nav('Train'); await sleep(400); await clickText('^Puzzles'); await sleep(1500); } },
-  { name: 'Train > Endgames', open: async () => { await nav('Train'); await sleep(400); await clickText('^Endgames'); await sleep(800); } },
-  { name: 'Train > Special games', open: async () => { await nav('Train'); await sleep(400); await clickText('^Special games'); await sleep(800); } },
+  ...['Play','Today','Train','Progress'].map(name => ({ name, open: () => rootTab(name) })),
+  { name: 'Settings', open: async () => {
+    await rootTab('Today');
+    await clickLabel('Settings');
+    await until(() => at('Settings'), 'Settings did not open');
+  } },
+  { name: 'Train > Openings (my sets)', open: () => openOpenings() },
+  ...['Practice','After games','New ideas','Opponent prep'].map(tab => ({
+    name: 'Train > Openings > ' + tab, open: () => openOpenings(tab)
+  })),
+  ...['Middlegames','Puzzles','Endgames','Special games'].map(name => ({
+    name: 'Train > ' + name, open: () => area(name)
+  })),
 ];
 
 /** Why the screen changed, or '' when the tap did nothing at all. */
@@ -309,9 +417,10 @@ function judge(before, after, label) {
   if (after.dialog && !before.dialog) return 'opened a dialog';
   if (after.text !== before.text) return 'the screen text changed';
   if (after.tabs !== before.tabs) return 'switched to the "' + after.tabs + '" section';
+  if (after.choice !== before.choice) return 'changed selection or expanded a section';
   if (after.form !== before.form) return 'changed a control value';
   if (after.count !== before.count) return 'the controls on screen changed';
-  if (after.focus !== before.focus) return 'focused ' + after.focus;
+  if (after.focus !== before.focus && /^(INPUT|TEXTAREA|SELECT)\|/.test(after.focus)) return 'focused ' + after.focus;
   return '';
 }
 
@@ -321,7 +430,7 @@ async function openingCardTap() {
   await openOpenings();
   const rows = await page.evaluate(() => [...document.querySelectorAll('.arsenal-row')].map((e) => e.tagName.toLowerCase()));
   const inert = rows.length > 0 && rows.some((t) => t !== 'button');
-  if (inert) { console.log(`FAIL  opening set rows are not buttons: ${JSON.stringify(rows)}`); }
+  if (inert) throw new Error('Opening set rows are not buttons');
   const first = await page.evaluate(() => {
     const el = document.querySelector('.arsenal-row');
     if (!el) return null;
@@ -346,52 +455,99 @@ async function openingCardTap() {
     return;
   }
   await page.touchscreen.tap(first.x, first.y);
+  await until(async () => await openingTabActive('Practice') && /learn this move|nothing due in|to play|move [0-9]+/i.test(await txt()), 'Opening drill did not load');
   await sleep(1500);
   const t = await txt();
-  const opened = /before you drill this line|nothing due in|to play|move \d+/i.test(t) && !/Your opening sets/i.test(t);
+  const opened = await openingTabActive('Practice') && /learn this move|nothing due in|to play|move [0-9]+/i.test(t);
   console.log(`${opened ? 'PASS' : 'FAIL'}  tapping the opening set card "${first.label}" with a real touch opens the drill (+${Math.round((Date.now() - T_START) / 1000)}s) :: ${t.slice(0, 140)}`);
   results.push({ screen: 'Train > Openings (my sets)', label: 'set card: ' + first.label, verdict: opened ? 'ok' : 'dead', detail: opened ? 'opened the drill on a real touch tap' : 'a real touch tap on the set card did nothing' });
   await dismiss();
 }
 
 // ---------------------------------------------------------------- crawl
+function checkpoint(screen, current, total) {
+  if (!progress) return;
+  console.log('CRAWL ' + screen + ' ' + current + '/' + total + ' elapsed=' + Math.round((Date.now() - T_START) / 1000) + 's');
+  fs.writeFileSync(OUT + '/crawl-progress.json', JSON.stringify({complete:false,screen,current,total,results,notes,consoleErrors},null,2));
+}
+
 async function crawlScreen(sc) {
-  // Never walk into a live game: it is the one state that makes every later screen look broken.
-  if (!(await leaveGame())) return;
-  // And always start from a tab root, or sc.open() has no bottom nav to work from.
-  await backToTabs();
-  const before = await snapshot();
+  await leaveGame();
   await sc.open();
-  if (await liveGame()) { await leaveGame(); await sc.open(); }
-  const here = await snapshot();
-  // Navigation must have actually happened. A screen that did not change is the harness talking to itself, and it must
-  // never be reported as a dead control on that screen.
-  const arrived = here.url !== before.url || here.text !== before.text || here.tabs !== before.tabs || here.count !== before.count;
-  if (!arrived) {
-    const seen = here.text.slice(0, 140);
-    console.log(`FAIL  harness: ${sc.name} did not open (the screen did not change after its own navigation) :: ${seen}`);
-    results.push({ screen: sc.name, label: '<navigation>', verdict: 'wrong-screen', detail: `navigation did not change the screen; nothing tapped :: ${seen}` });
-    return;
-  }
-  let els = await enumerate();
-  if (!els.length) { notes.push(`${sc.name}: no interactive controls found`); return; }
+  await sleep(350);
+  const els = await controls();
+  if (!els.length) throw new Error('No interactive controls on ' + sc.name);
+  checkpoint(sc.name, 0, els.length);
   let tapped = 0;
-  const seen = new Set();
   for (let i = 0; i < els.length; i++) {
     if (Date.now() - T_START > BUDGET_MS) { notes.push('budget spent during ' + sc.name); return; }
-    if (tapped >= MAX_PER_SCREEN) { notes.push(`${sc.name}: stopped after ${MAX_PER_SCREEN} taps (${els.length} controls on the screen)`); break; }
-    const label = els[i].label;
-    // Two controls with the same label cannot be told apart by a label-based re-find: tap the first, note the rest.
-    if (seen.has(label)) { results.push({ screen: sc.name, label, verdict: 'skipped', detail: 'same label as a control already tapped on this screen' }); continue; }
-    seen.add(label);
-    if (SKIP.test(label)) { results.push({ screen: sc.name, label, verdict: 'skipped', detail: 'destructive or leaves the app, checked by hand instead' }); continue; }
-    await sc.open();
-    if (await liveGame()) { await leaveGame(); await backToTabs(); await sc.open(); }
-    const target = await locate(label);
-    if (!target) { results.push({ screen: sc.name, label, verdict: 'gone', detail: 'not on the screen when re-opened' }); continue; }
+    const entry = els[i];
+    const label = entry.label + (entry.ordinal > 1 ? ' [#' + entry.ordinal + ']' : '');
+    if (SKIP.test(label) || entry.tag === 'a' || entry.type === 'file') {
+      const detail = entry.type === 'file' ? 'system file picker' : entry.tag === 'a' ? 'link' :
+        'protected action matching ' + label.match(SKIP)[0];
+      results.push({ screen: sc.name, label, verdict: 'skipped', detail });
+      continue;
+    }
+    if (tapped >= MAX_PER_SCREEN) throw new Error('Control limit reached before ' + label);
+    if (i > 0) {
+      await leaveGame();
+      await sc.open();
+      await sleep(220);
+    }
+    // Navigating away remounts collapsed details. Reopen only this control's ancestors.
+    for (const [depth, name] of entry.parents.entries()) {
+      const summary = (await controls()).filter(c => c.tag === 'summary' &&
+        c.label.replace(/^Reviews due · \d+$/, 'Reviews due') === name &&
+        JSON.stringify(c.parents) === JSON.stringify(entry.parents.slice(0, depth)));
+      if (summary.length !== 1) throw new Error('Missing or ambiguous section: ' + name);
+      const expanded = () => page.evaluate(name => [...document.querySelectorAll('main details[open] > summary')]
+        .some(s => s.textContent.trim().replace(/^Reviews due · \d+$/, 'Reviews due') === name), name);
+      if (!await expanded()) {
+        const point = await controls(summary[0]);
+        if (!point) throw new Error('Cannot tap section: ' + name);
+        await page.touchscreen.tap(point.x, point.y);
+        await until(expanded, 'Section did not open: ' + name);
+      }
+    }
+    let target = await controls(entry);
+    if (!target) { await sleep(750); target = await controls(entry); }
+    if (entry.gameChoice && target?.selected) {
+      const alternate = (await controls()).find(c => c.gameChoice === entry.gameChoice &&
+        c.label !== entry.label && c.label !== 'Custom' && JSON.stringify(c.parents) === JSON.stringify(entry.parents));
+      const point = alternate && await controls(alternate);
+      if (!point) throw new Error('Cannot switch away from ' + label);
+      await page.touchscreen.tap(point.x, point.y);
+      await until(async () => (await controls(alternate))?.selected === true && (await controls(entry))?.selected === false,
+        'Alternative did not become selected: ' + alternate.label);
+      target = await controls(entry);
+    }
+    if (entry.bot && target?.selected) {
+      // Pip may be the only unlocked bot. Leave bot mode before testing its actual selection.
+      const alternate = (await controls()).find(c => c.label === 'Other computer settings');
+      const point = alternate && await controls(alternate);
+      if (!point) throw new Error('Cannot deselect ' + label);
+      await page.touchscreen.tap(point.x, point.y);
+      await until(async () => (await controls(entry))?.selected === false, 'Bot still selected: ' + label);
+      target = await controls(entry);
+    }
+    if (!target) {
+      results.push({ screen: sc.name, label, verdict: 'gone', detail: 'missing or obscured when re-opened' });
+      continue;
+    }
+
+    // Scroll can still be settling on slower WebViews. Recheck the actual hit target
+    // after the next frame before committing to a navigation or game start.
+    await sleep(260);
+    target = await controls(entry);
+    if (!target) {
+      results.push({screen:sc.name,label,verdict:'gone',detail:'target moved before touch'});
+      continue;
+    }
     const before = await snapshot();
     await page.touchscreen.tap(target.x, target.y);
     await sleep(300);
+    const handoff = await checkNativeHandoff(entry.label);
     if (!(await appAlive())) {
       results.push({ screen: sc.name, label, verdict: 'crash', detail: 'the app stopped responding after this tap' });
       if (!(await relaunch())) { notes.push('the app did not come back after the crash; crawl stopped'); return; }
@@ -400,8 +556,16 @@ async function crawlScreen(sc) {
     // Poll for up to five seconds for a live game or a changed screen, and record which happened. One look after 600ms was
     // how the crawl started a game, saw nothing yet, filed "the screen text changed", and only then landed on a board it
     // could not leave - the board that then broke every later screen.
-    let startedGame = false, after = before, why = '';
-    for (let i = 0; i < 10; i++) {
+    const startsGame = (sc.name === 'Play' && ['Play', 'Two players on this phone'].includes(entry.label)) ||
+      (sc.name === 'Train > Endgames' && entry.label === 'Practise') || (sc.name === 'Train > Special games' && entry.label === 'Start game');
+    let startedGame = false, after = before, why = handoff;
+    if (handoff) await snapshot();
+    if (startsGame) {
+      // A loading message during game creation is not proof that the board opened.
+      await until(liveGame, 'No playable board after ' + label, 30000);
+      startedGame = true;
+    }
+    for (let i = 0; !startedGame && !handoff && i < 10; i++) {
       await sleep(500);
       if (await liveGame()) { startedGame = true; break; }
       after = await snapshot();
@@ -409,22 +573,60 @@ async function crawlScreen(sc) {
       if (why) break;
     }
     if (startedGame) { after = await snapshot(); why = why || 'started a game'; }
+    if (entry.gameChoice) {
+      await until(async () => (await controls(entry))?.selected === true, 'Selection failed: ' + label);
+      why = 'verified selected option in ' + entry.gameChoice;
+    }
+    if (entry.label === 'Re-run phone speed test') {
+      await until(async () => (await txt()).includes('Speed test finished.'), 'Missing benchmark completion', 30000);
+      why = 'speed test finished';
+    }
+    if (entry.bot) {
+      await until(async () => (await controls(entry))?.selected === true, 'Bot did not become selected: ' + label);
+      why = 'selected the requested bot';
+    }
+    if (entry.label === 'Watch two computers') {
+      await until(() => at('Watch computers'), 'Watch computers did not open');
+      why = 'opened Watch computers';
+    }
     results.push({ screen: sc.name, label, verdict: why ? 'ok' : 'dead', detail: why || `no visible change: ${target.w}x${target.h} at ${target.x},${target.y}` });
     tapped++;
     if (startedGame) await leaveGame();
-    await dismiss();
+    // Close Android's system picker/keyboard before navigating to the next control.
+    if (entry.tag === 'select' || entry.tag === 'textarea' || (entry.tag === 'input' && !['checkbox','radio','range','button'].includes(entry.type))) {
+      sh('adb shell input keyevent 4');
+      await sleep(220);
+    }
+    checkpoint(sc.name, i + 1, els.length);
   }
 }
 
 // ---------------------------------------------------------------- main
 if (!(await attach())) { console.log('FAIL  crawl could not attach to the app'); writeReport(false, 'could not attach'); process.exit(1); }
-await openingCardTap();
+function failedScreen(name, error) {
+  const detail = String(error?.message || error).slice(0,300);
+  notes.push(name + ': ' + detail);
+  results.push({screen:name,label:'<navigation>',verdict:'wrong-screen',detail});
+}
+try { await openingCardTap(); } catch (e) { failedScreen('Train > Openings (my sets)', e); }
 for (const sc of SCREENS) {
   if (Date.now() - T_START > BUDGET_MS) { notes.push('budget spent before ' + sc.name); break; }
-  try { await crawlScreen(sc); } catch (e) { notes.push(`${sc.name}: crawl error ${String(e.message).slice(0, 160)}`); }
+  try { await crawlScreen(sc); } catch (e) { failedScreen(sc.name, e); }
 }
+try {
+  await leaveGame();
+  await rootTab('Today');
+  await sleep(750);
+  if (await liveGame()) {
+    await leaveGame();
+    await rootTab('Today');
+    throw new Error('Late game start after cleanup');
+  }
+  if (!await at('Today')) throw new Error('Could not restore Today');
+} catch (e) { failedScreen('Final WebView check', e); }
+for (const err of consoleErrors.filter(x => x.startsWith('PAGEERR '))) failedScreen('WebView', err);
 const complete = Date.now() - T_START <= BUDGET_MS && !notes.some((n) => /budget spent/.test(n));
 writeReport(complete, complete ? '' : 'time budget');
 page?.close();
-const bad = results.filter((r) => r.verdict === 'dead' || r.verdict === 'crash' || r.verdict === 'wrong-screen');
+const bad = results.filter((r) => !['ok','skipped'].includes(r.verdict));
 process.exit(bad.length || !complete ? 1 : 0);

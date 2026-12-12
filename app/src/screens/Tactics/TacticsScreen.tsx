@@ -51,10 +51,15 @@ function LegacyTacticsScreen() {
   );
 }
 
-function PuzzleRunner({ mode, noPack = false, onSubmitted, onEmpty, onGoSolve }: { mode: 'LADDER' | 'WARMUP' | 'FAILED' | 'ROUND'; noPack?: boolean; onSubmitted?(): void; onEmpty?(): void; onGoSolve?(): void }) {
+function PuzzleRunner({ mode, noPack = false, onSubmitted, onEmpty, onGoSolve, warmupLeft, onWarmupStart }: { mode: 'LADDER' | 'WARMUP' | 'FAILED' | 'ROUND'; noPack?: boolean; onSubmitted?(): void; onEmpty?(): void; onGoSolve?(): void; warmupLeft?: number; onWarmupStart?(ms: number): void }) {
   const s = useServices();
   const [n, setN] = useState(0);
-  const pz = useAsync(() => s.training.tactics.nextPuzzle(mode), [mode, n]);
+  const pz = useAsync(() => mode === 'WARMUP' && n === 0
+    ? s.training.tactics.nextPuzzle(mode, { startWarmup: true })
+    : s.training.tactics.nextPuzzle(mode), [mode, n]);
+  useEffect(() => {
+    if (pz.data?.warmupElapsedMs !== undefined) onWarmupStart?.(Date.now() - pz.data.warmupElapsedMs);
+  }, [pz.data, onWarmupStart]);
   const rating = useAsync(() => s.training.tactics.rating(), []);
   const [t0, setT0] = useState(() => Date.now());
   // A plan can assign Repeat rounds for its warm-up. An ordinary round still counts towards a Tactics focus step.
@@ -67,20 +72,27 @@ function PuzzleRunner({ mode, noPack = false, onSubmitted, onEmpty, onGoSolve }:
   // A finished Repeat-rounds cycle has no next puzzle: tell the parent so it can show the cooldown / next round.
   useEffect(() => { if (!pz.loading && !pz.data && !pz.error && mode === 'ROUND') onEmpty?.(); }, [pz.loading, pz.data, pz.error, mode]); // eslint-disable-line react-hooks/exhaustive-deps
   if (pz.loading) return <Loading />;
+  if (mode === 'WARMUP' && !pz.data && !pz.error) return (
+    <Card title={n ? 'Warm-up done' : 'No warm-up puzzles yet'}>
+      <button type="button" className="btn" onClick={onEmpty}>{n ? 'Start another warm-up' : 'Retry warm-up'}</button>
+    </Card>
+  );
   if (!pz.data) return pz.error ? <><ErrorNote error={pz.error} /><button type="button" className="btn" onClick={pz.reload}>Retry puzzle</button></> : (
     <EmptyState title={mode === 'FAILED' ? 'Nothing to redo yet' : noPack ? 'Puzzles are not ready' : 'No puzzles yet'}>
       <p>{mode === 'FAILED' ? 'Puzzles missed in a game or a lesson land here, ready to try again.'
-        : noPack ? 'No puzzle pack is installed for this mode.'
+        : noPack ? 'No puzzles are available in this mode yet.'
         : 'Try again in a moment.'}</p>
       {onGoSolve && <button type="button" className="btn btn-primary" onClick={onGoSolve}>Solve a puzzle</button>}
     </EmptyState>
   );
   const p = pz.data;
+  if (warmupLeft === 0) return <Card title="Warm-up done" tone="ok"><p>15 minutes completed.</p><button type="button" className="btn" onClick={onEmpty}>Start another warm-up</button></Card>;
   const attempt = p.attemptId ? { attemptId: p.attemptId, mode } : undefined;
   const mate = p.themes.some((t) => /mate/i.test(t));
   return (
     <DrillBoard key={p.attemptId ?? p.id + n} fen={p.fen} playerColor={p.playerColor} blind={p.blind}
       header={<>
+        {warmupLeft !== undefined && <p className="small muted" role="timer">{Math.floor(warmupLeft / 60000)}:{String(Math.floor((warmupLeft % 60000) / 1000)).padStart(2, '0')} left</p>}
         <p className="puzzle-task">{p.playerColor === 'WHITE' ? 'You are White.' : 'You are Black.'}{' '}
           {p.moves && p.moves > 1 ? `Find ${p.moves} moves. The replies play themselves.` : mate ? `Mate them in ${p.moves ?? 1} move.` : 'Find the best move.'}</p>
         <p className="small muted puzzle-meta">Puzzle {p.rating} · you are {rating.data ?? '—'}</p>
@@ -104,13 +116,14 @@ function PuzzleRunner({ mode, noPack = false, onSubmitted, onEmpty, onGoSolve }:
 
 function WarmUp({ noPack = false }: { noPack?: boolean }) {
   const [startedAt, setStartedAt] = useState<number | null>(null);
+  const [run, setRun] = useState(0);
   const now = useNow(startedAt !== null, 1000);
   if (startedAt === null) {
     return <Card title="15-minute warm-up"><button type="button" className="btn btn-primary" onClick={() => setStartedAt(Date.now())}>Start warm-up</button></Card>;
   }
-  const left = Math.max(0, 15 * 60_000 - (now - startedAt));
-  if (left === 0) return <Card title="Warm-up done" tone="ok"><p>15 minutes completed.</p><button type="button" className="btn" onClick={() => setStartedAt(Date.now())}>Start another warm-up</button></Card>;
-  return <><p className="small muted" role="timer">{Math.floor(left / 60000)}:{String(Math.floor((left % 60000) / 1000)).padStart(2, '0')} left</p><PuzzleRunner mode="WARMUP" noPack={noPack} /></>;
+  const left = Math.max(0, 15 * 60_000 - Math.max(0, now - startedAt));
+  return <PuzzleRunner key={run} mode="WARMUP" noPack={noPack} warmupLeft={left} onWarmupStart={setStartedAt}
+    onEmpty={() => { setStartedAt(Date.now()); setRun(run + 1); }} />;
 }
 
 function Woodpecker() {
