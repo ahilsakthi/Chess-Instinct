@@ -51,7 +51,9 @@ export function AccountBoundary({ children }: { children: ReactNode }) {
         setLegacyChoice({ playerId: choice.playerId, label: choice.accountLabel, changed: !!legacyChoice && legacyChoice.playerId !== choice.playerId, activeGame: choice.activeGame === true });
       } else {
         setLegacyChoice(null);
-        setError(errorText(e));
+        setError(choice?.code === 'GOOGLE_PROVIDER_UNAVAILABLE'
+          ? 'Check Google Play services. If this phone has no Google account, add one in Android Settings. Then try again.'
+          : errorText(e));
       }
     } finally { setBusy(false); }
   };

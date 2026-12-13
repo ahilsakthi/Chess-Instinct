@@ -107,6 +107,31 @@ test('a live legacy game offers account selection instead of a blocked restore',
   expect(signIn).toHaveBeenLastCalledWith({ expectedPlayerId: 'b', adoptLocalData: true });
 });
 
+test('a failed Google picker explains account setup and lets the player retry after reconnecting', async () => {
+  const s = createDemoServices();
+  let player: GooglePlayer | null = null;
+  const signIn = vi.fn(async () => { player = { subject: 'id', playerId: 'player', name: 'Alex' }; })
+    .mockRejectedValueOnce(Object.assign(new Error('Google couldn’t open sign-in. Check Google Play services.'), {
+      code: 'GOOGLE_PROVIDER_UNAVAILABLE',
+    }));
+  s.account = {
+    status: async () => ({ player, cloud: { phase: 'IDLE', pending: 0, savedAt: null, sheetUrl: null } }),
+    subscribe: () => () => undefined, signIn,
+    signOut: async () => undefined, sync: async () => undefined, resolveConflict: async () => undefined,
+  };
+  renderUi(<App services={s} />);
+  const guidance = 'Check Google Play services. If this phone has no Google account, add one in Android Settings. Then try again.';
+  fireEvent.click(await screen.findByText('Sign in with Google'));
+  expect(await screen.findByText(guidance)).toBeTruthy();
+  fireEvent(window, new Event('offline'));
+  expect(screen.getByText('Connect to the internet to sign in.')).toBeTruthy();
+  expect(screen.queryByText(guidance)).toBeNull();
+  fireEvent(window, new Event('online'));
+  fireEvent.click(await screen.findByText('Sign in with Google'));
+  expect(await screen.findByRole('navigation', { name: 'Main' })).toBeTruthy();
+  expect(signIn).toHaveBeenCalledTimes(2);
+});
+
 test('offline guidance takes priority over a previous sign-in error', async () => {
   const s = createDemoServices();
   s.account = {
