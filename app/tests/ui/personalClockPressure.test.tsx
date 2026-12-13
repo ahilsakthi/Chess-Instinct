@@ -8,6 +8,12 @@ import { recorder, renderUi } from './helpers';
 
 const FEN = '4k3/8/8/8/8/8/4P3/4K3 w - - 0 1';
 
+async function readyMove(board: ReturnType<typeof recorder>) {
+  // BoardSurface attaches the move handler in an effect after the timer renders.
+  await vi.waitFor(() => expect(board.last()?.movable?.events?.after).toBeTypeOf('function'));
+  return board.last().movable!.events!.after!;
+}
+
 beforeEach(() => { resetUiStores(); useNav.setState({ params: { gameId: 'chosen-game' } }); });
 afterEach(() => vi.useRealTimers());
 
@@ -22,7 +28,7 @@ it('uses the chosen game and ends after its only personal position without repea
   fireEvent.click(screen.getByRole('button', { name: 'Start clock practice' }));
   expect(await screen.findByText('From your game')).toBeTruthy();
   expect((await screen.findByRole('timer')).textContent).toContain('1 decision');
-  const move = board.last().movable!.events!.after!;
+  const move = await readyMove(board);
   await act(async () => move('e2', 'e4', {} as never));
   expect(await screen.findByText('Pressure drill finished')).toBeTruthy();
   expect(screen.getByRole('status').textContent).toContain('1 of 1');
@@ -60,7 +66,7 @@ it('keeps a reviewed answer that returns after the deadline out of the personal 
   fireEvent.click(screen.getByRole('button', { name: 'Start clock practice' }));
   await act(async () => {});
   expect(screen.getByRole('timer').textContent).toContain('3:00');
-  const move = board.last().movable!.events!.after!;
+  const move = await readyMove(board);
   await act(async () => move('e2', 'e4', {} as never));
   act(() => vi.advanceTimersByTime(180_000));
   expect(screen.getByText('Pressure drill finished')).toBeTruthy();
@@ -93,7 +99,8 @@ it('ends a published-only sprint at its distinct loaded count without writing ex
   fireEvent.click(screen.getByRole('button', { name: 'Start clock practice' }));
   expect((await screen.findByRole('timer')).textContent).toContain('1 decision');
   expect(screen.getByText('1 verified published position is available.')).toBeTruthy();
-  await act(async () => board.last().movable!.events!.after!('e2', 'e4', {} as never));
+  const move = await readyMove(board);
+  await act(async () => move('e2', 'e4', {} as never));
   expect(await screen.findByText('Pressure drill finished')).toBeTruthy();
   expect(checkPublished).toHaveBeenCalledExactlyOnceWith('published-one', 'e2e4');
   expect(submit).not.toHaveBeenCalled();
