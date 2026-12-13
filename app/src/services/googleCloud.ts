@@ -18,14 +18,17 @@ const ERROR_HEADERS = ['time', 'build number', 'screen', 'what failed', 'short m
 interface Envelope { format: 'chess-instinct-cloud/1'; snapshot: CloudSnapshot; errors: CloudErrorEvent[]; gameRatings: Record<string, number | null>; }
 interface SyncRow { folder_id: string | null; file_id: string | null; sheet_id: string | null; base_hash: string | null; etag: string | null; cloud_saved_at: string | null; retry_until: string | null; retry_mandatory: number; retry_attempts: number; restore_pending:number; }
 interface OutboxRow { operation_key: string; revision: number; }
-interface RemoteFile { id: string; }
+interface RemoteFile { id: string; version?: string; appProperties?: Record<string,string>; }
 interface DriveVersion { version: string; etag: string; checksum?: string; }
-function strongTag(response: HttpResponse): string {
+function strongTag(response: HttpResponse, version?:string): string {
   const tag = Object.entries(response.headers).find(([name]) => name.toLowerCase() === 'etag')?.[1]?.trim() ?? '';
+  // This local cache marker must never go on the wire as an If-Match validator.
+  if (version && (!tag || tag.startsWith('W/'))) return 'version:' + version;
   if (!/^"[!#-~]+"$/.test(tag)) throw new Error('Google did not confirm the cloud save version. No games were replaced.');
   return tag;
 }
 interface RemoteSave { id: string; etag: string; envelope: Envelope; needsSchemaUpgrade:boolean; }
+class SaveHistoryError extends Error {}
 class CloudHttpError extends Error {
   constructor(readonly status: number,readonly rateLimited: boolean,readonly retryAt: number | null) { super(`Google could not finish the save (${status}). Your games are still on this phone.`); }
 }
@@ -133,7 +136,10 @@ export class GoogleCloudService {
   private async storeError(playerId: string, error: { id: string; screen: string; action: string; message: string; time?: string; build?: string }, db = this.deps.db): Promise<void> {
     await db.transaction(async (tx) => {
       const at = error.time && Number.isFinite(Date.parse(error.time)) ? new Date(error.time).toISOString() : this.time.nowIso();
-      await tx.run('INSERT OR IGNORE INTO cloud_errors(player_id,id,time,build,screen,action,message) VALUES(?,?,?,?,?,?,?)', [playerId, error.id.slice(0, 160), at, cleanMessage(error.build ?? this.deps.buildNumber, 40), cleanMessage(error.screen, 80), cleanMessage(error.action, 120), cleanMessage(error.message)]);
+      await tx.run(`INSERT INTO cloud_errors(player_id,id,time,build,screen,action,message) VALUES(?,?,?,?,?,?,?)
+        ON CONFLICT(player_id,id) DO UPDATE SET time=excluded.time,build=excluded.build,screen=excluded.screen,
+          action=excluded.action,message=excluded.message WHERE excluded.id LIKE 'sync:%'`,
+        [playerId, error.id.slice(0, 160), at, cleanMessage(error.build ?? this.deps.buildNumber, 40), cleanMessage(error.screen, 80), cleanMessage(error.action, 120), cleanMessage(error.message)]);
       await tx.run('DELETE FROM cloud_errors WHERE player_id=? AND id NOT IN (SELECT id FROM cloud_errors WHERE player_id=? ORDER BY time DESC,id DESC LIMIT ?)', [playerId, playerId, ERROR_LIMIT]);
     });
   }
@@ -156,9 +162,10 @@ export class GoogleCloudService {
   private async files(query: string): Promise<RemoteFile[]> {
     const result: RemoteFile[] = []; let pageToken = '';
     do {
-      const url = `${DRIVE}?q=${encodeURIComponent(`trashed = false and ${query}`)}&fields=files(id),nextPageToken&pageSize=100${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
-      const response = JSON.parse((await this.request({ method: 'GET', url })).body) as { files?: RemoteFile[]; nextPageToken?: string };
-      if (!Array.isArray(response.files)) throw new Error('Google returned an unreadable file list');
+      const fields = query.includes('appProperties') ? 'id,version,appProperties' : 'id';
+      const url = `${DRIVE}?q=${encodeURIComponent(`trashed = false and ${query}`)}&fields=files(${fields}),nextPageToken,incompleteSearch&pageSize=100${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
+      const response = JSON.parse((await this.request({ method: 'GET', url })).body) as { files?: RemoteFile[]; nextPageToken?: string; incompleteSearch?:boolean };
+      if (!Array.isArray(response.files) || response.incompleteSearch) throw new SaveHistoryError('Drive showed only part of the file list. Try syncing again later.');
       for (const file of response.files) { if (!file.id || !/^[A-Za-z0-9_-]+$/.test(file.id)) throw new Error('Google returned an invalid file ID'); result.push(file); }
       pageToken = response.nextPageToken ?? '';
     } while (pageToken);
@@ -182,7 +189,7 @@ export class GoogleCloudService {
       || (file.sha256Checksum !== undefined && (typeof file.sha256Checksum !== 'string' || !/^[0-9a-f]{64}$/i.test(file.sha256Checksum)))) {
       throw new Error('Google returned an invalid save version.');
     }
-    return { version:file.version, etag:strongTag(response), checksum:file.sha256Checksum?.toLowerCase() };
+    return { version:file.version, etag:strongTag(response,file.version), checksum:file.sha256Checksum?.toLowerCase() };
   }
   private async savedTag(id:string, payload:string, response:HttpResponse): Promise<string> {
     if (!this.deps.auth.driveMetadataVersions) return response.headers.etag ?? response.headers.ETag ?? '';
@@ -193,10 +200,39 @@ export class GoogleCloudService {
     if (saved.checksum !== await sha256Hex(new TextEncoder().encode(payload))) throw new Error('The cloud save changed. Check both copies.');
     return saved.etag;
   }
-  private async readRemote(playerId: string, clean?: SyncRow): Promise<RemoteSave | null | 'unchanged'> {
+  private async latestFile(playerId:string, confirmedId:string | null): Promise<RemoteFile | undefined> {
     const files = await this.files(`mimeType = 'application/json' and appProperties has {key='playerId' and value='${playerId}'}`);
-    if (files.length > 1) throw new Error('There is more than one cloud save. No games were replaced.');
-    const file = files[0]; if (!file) return null;
+    // A stale or truncated listing can look like a valid older chain, even
+    // an empty one. Never roll back or create a new root in that case.
+    if (confirmedId && !files.some(file=>file.id===confirmedId)) {
+      throw new SaveHistoryError('Drive is missing your last save. Check Drive Trash, restore any missing save, then sync again.');
+    }
+    if (!files.length) return undefined;
+    // Follow a single unbroken chain, never timestamps. Siblings, missing
+    // ancestors and edits to any superseded file all need human review.
+    const successors = new Map<string,RemoteFile>();
+    const byId = new Map(files.map(file=>[file.id,file]));
+    const conflict = new SaveHistoryError('Drive shows conflicting saves. Keep both copies and get help before syncing again.');
+    if (byId.size !== files.length) throw conflict;
+    for (const file of files) {
+      const parent = file.appProperties?.previousId ?? '';
+      if (successors.has(parent)) throw conflict;
+      if (parent && (!byId.get(parent)?.version || byId.get(parent)?.version !== file.appProperties?.previousVersion)) throw conflict;
+      successors.set(parent,file);
+    }
+    let head = successors.get('');
+    let seen = 0;
+    while (head) {
+      if (++seen > files.length) throw conflict;
+      const next = successors.get(head.id);
+      if (!next) break;
+      head = next;
+    }
+    if (seen !== files.length) throw conflict;
+    return head;
+  }
+  private async readRemote(playerId: string, confirmedId:string | null, clean?: SyncRow): Promise<RemoteSave | null | 'unchanged'> {
+    const file = await this.latestFile(playerId,confirmedId); if (!file) return null;
     const tag = clean?.file_id === file.id ? clean.etag : null;
     const before = this.deps.auth.driveMetadataVersions ? await this.driveVersion(file.id) : null;
     if (before && before.etag === tag) return 'unchanged';
@@ -223,17 +259,25 @@ export class GoogleCloudService {
   }
   private async writeRemote(envelope: Envelope, state: SyncRow, remote: RemoteSave | null): Promise<{ id: string; etag: string }> {
     const payload = JSON.stringify(envelope);
-    if (remote) {
+    if (remote && /^"[!#-~]+"$/.test(remote.etag)) {
       const response = await this.request({ method: 'PATCH', url: `${UPLOAD}/${remote.id}?uploadType=media`, headers: { 'Content-Type': 'application/json', 'If-Match': remote.etag }, body: payload });
       return { id: remote.id, etag: await this.savedTag(remote.id,payload,response) };
     }
     const boundary = 'chess_instinct_cloud_boundary';
-    const metadata = { name: `${envelope.snapshot.playerId}.json`, mimeType: 'application/json', parents: [state.folder_id], appProperties: { playerId: envelope.snapshot.playerId, chessInstinctApp: '1' } };
+    const playerId=envelope.snapshot.playerId;
+    const predecessor = remote ? {previousId:remote.id,previousVersion:remote.etag.slice('version:'.length)} : {};
+    if (remote) {
+      const head=await this.latestFile(playerId,state.file_id);
+      if (!/^version:\d+$/.test(remote.etag) || head?.id!==remote.id || head.version!==predecessor.previousVersion) throw new Error('The cloud save changed before upload.');
+    }
+    const metadata = { name: `${playerId}.json`, mimeType: 'application/json', parents: [state.folder_id], appProperties: { playerId, chessInstinctApp: '1', ...predecessor } };
     const body = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n--${boundary}\r\nContent-Type: application/json\r\n\r\n${payload}\r\n--${boundary}--`;
     const response = await this.request({ method: 'POST', url: `${UPLOAD}?uploadType=multipart&fields=id`, headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body });
     const id = (JSON.parse(response.body) as { id?: string }).id;
     if (!id || !/^[A-Za-z0-9_-]+$/.test(id)) throw new Error('Google did not confirm the saved games');
-    return { id, etag: await this.savedTag(id,payload,response) };
+    const etag=await this.savedTag(id,payload,response);
+    if (this.deps.auth.driveMetadataVersions && (await this.latestFile(playerId,state.file_id))?.id!==id) throw new Error('Google has not confirmed the latest save.');
+    return { id, etag };
   }
   private conflict(local: CloudSnapshot, remote: CloudSnapshot, phoneHash: string, cloudHash: string): void {
     this.conflictHashes = { phone: phoneHash, cloud: cloudHash };
@@ -289,7 +333,7 @@ export class GoogleCloudService {
         const clean = trigger === 'AUTO' && !this.manualRequested && !batch.length && !this.resolution && !this.conflictHashes
           && !state.restore_pending && !state.retry_until && !state.retry_attempts && !state.retry_mandatory
           && state.sheet_id && state.cloud_saved_at && localHash === state.base_hash;
-        const result = await this.readRemote(playerId, clean ? state : undefined);
+        const result = await this.readRemote(playerId, state.file_id, clean ? state : undefined);
         if (result === 'unchanged') {
           this.autoShortCircuit = true;
           const remaining = await this.pending(playerId);
@@ -321,7 +365,10 @@ export class GoogleCloudService {
         const ratings = Object.fromEntries((await this.deps.db.all<{ game_id: string; rating_after: number | null }>('SELECT game_id,rating_after FROM cloud_game_log WHERE player_id=?', [playerId])).map((row) => [row.game_id, row.rating_after]));
         const gameRatings = { ...(remote?.envelope.gameRatings ?? {}), ...ratings };
         const envelope: Envelope = { format: 'chess-instinct-cloud/1', snapshot: accepted, errors, gameRatings };
-        shouldWrite ||= canonicalJson(errors) !== canonicalJson(remote?.envelope.errors ?? []) || canonicalJson(gameRatings) !== canonicalJson(remote?.envelope.gameRatings ?? {});
+        // Sync failure diagnostics go straight to Sheets and join the next
+        // changed backup. A lost POST response must not generate a clone.
+        const backupErrors = (events:CloudErrorEvent[]) => remote?.etag.startsWith('version:') ? events.filter(e=>!e.id.startsWith('sync:')) : events;
+        shouldWrite ||= canonicalJson(backupErrors(errors)) !== canonicalJson(backupErrors(remote?.envelope.errors ?? [])) || canonicalJson(gameRatings) !== canonicalJson(remote?.envelope.gameRatings ?? {});
         if (!state.folder_id) {
           const folders = await this.files(`mimeType = '${FOLDER_MIME}' and name = 'Chess Instinct'`);
           state.folder_id = folders.map((file) => file.id).sort()[0] ?? await this.createMetadata({ name: 'Chess Instinct', mimeType: FOLDER_MIME, appProperties: { chessInstinctApp: '1' } });
@@ -363,16 +410,19 @@ export class GoogleCloudService {
         }
         const first = batch[0];
         state.retry_attempts=Math.min(state.retry_attempts+1,31);
-        // Google recommends truncated exponential backoff plus up to1s jitter. A server Retry-After
-        // can exceed that local64s cap and is mandatory even for an explicit manual request.
-        const backoff=1000*2**Math.min(state.retry_attempts-1,6)+Math.floor(Math.random()*1000);
+        // After three transient failures back off full snapshots to 1–15 minutes.
+        // Retry-After still takes precedence, even for an explicit manual request.
+        const seconds=state.retry_attempts<=3 ? 2**(state.retry_attempts-1) : Math.min(900,60*2**(state.retry_attempts-4));
+        const backoff=1000*seconds+Math.floor(Math.random()*1000);
         this.retryUntil=Math.max(this.time.nowMs()+backoff,error instanceof CloudHttpError ? error.retryAt ?? 0 : 0);
         state.retry_until=new Date(this.retryUntil).toISOString();
         state.retry_mandatory=error instanceof CloudHttpError && (error.rateLimited || error.retryAt!==null) ? 1 : 0;
         await this.saveState(playerId,state);
-        await this.storeError(playerId, { id: `sync:${first ? `${first.operation_key}:${first.revision}` : this.time.nowIso()}`, screen: 'Background', action: 'Save or sync', message: error instanceof Error ? error.message : 'The save could not finish' });
+        // JSON parser messages can include fragments of a private save.
+        const message = error instanceof SyntaxError ? 'Google returned unreadable data.' : error instanceof Error ? error.message : 'The save could not finish';
+        await this.storeError(playerId, { id: `sync:${first ? `${first.operation_key}:${first.revision}` : this.time.nowIso()}`, screen: 'Background', action: 'Save or sync', message });
         await this.deps.db.run('INSERT OR IGNORE INTO cloud_outbox(player_id,operation_key,revision,created_at) VALUES(?,?,1,?)', [playerId, 'errors', this.time.nowIso()]);
-        this.set({ phase: error instanceof CloudHttpError && error.rateLimited ? 'PENDING':'ERROR', pending: await this.pending(playerId), message: error instanceof CloudHttpError && error.rateLimited ? 'Google is busy. Your games are saved on this phone; cloud saving will retry shortly.':'Your games are still on this phone. The cloud save will try again.' });
+        this.set({ phase: error instanceof CloudHttpError && error.rateLimited ? 'PENDING':'ERROR', pending: await this.pending(playerId), message: error instanceof SaveHistoryError ? error.message : error instanceof CloudHttpError && error.rateLimited ? 'Google is busy. Your games are saved on this phone; cloud saving will retry shortly.':'Your games are still on this phone. The cloud save will try again.' });
       }
       return this.status();
     });

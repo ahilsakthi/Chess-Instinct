@@ -11,6 +11,11 @@ import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 
+// A native bridge can load ARM libraries on x86, but the engine launches as a
+// separate executable. Avoid a crash/restart loop on translated Android images.
+internal fun needsPortableEngine(primaryAbi: String?, libraryArch: String?): Boolean =
+    primaryAbi in setOf("x86", "x86_64") && libraryArch in setOf("arm", "arm64")
+
 /**
  * Shared engine lifecycle for StockfishPlugin and Lc0Plugin: locate the executable in
  * nativeLibraryDir, start it, forward output, and restart it after a crash.
@@ -43,12 +48,13 @@ class EngineController(
 
     fun availability(): JSObject {
         val f = binary
-        val ok = f.isFile && f.canExecute()
+        val translated = needsPortableEngine(Build.SUPPORTED_ABIS.firstOrNull(), f.parentFile?.name)
+        val ok = !translated && f.isFile && f.canExecute()
         return JSObject().apply {
             put("available", ok)
             put("abi", Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown")
             put("binary", libName)
-            if (!ok) put("reason", if (f.isFile) "not-executable" else "binary-missing")
+            if (!ok) put("reason", if (translated) "translated-abi" else if (f.isFile) "not-executable" else "binary-missing")
         }
     }
 

@@ -180,8 +180,9 @@ export function SettingsScreen() {
       <Card title="Engine">
         {engine.data ? (
           <ul className="plain">
-            <li>Main engine: {engine.data.nativeOk ? 'Stockfish, running on this phone ✓' : 'not available'}</li>
-            <li>Backup engine (used only if the main one fails): {engine.data.wasmFallbackActive ? 'in use' : 'standing by'}</li>
+            <li>{engine.data.wasmFallbackActive ? 'Backup engine: Stockfish'
+              : engine.data.nativeOk || engine.data.primary === 'STOCKFISH_WASM' ? 'Main engine: Stockfish'
+              : 'Main engine: unavailable'}</li>
             {engine.data.benchmarkNps && <li className="small muted">Speed: about {Math.round(engine.data.benchmarkNps / 1000)} thousand positions a second · measured {engine.data.measuredAt?.slice(0, 10)}</li>}
           </ul>
         ) : engine.loading ? <Loading /> : <><ErrorNote error={engine.error} /><button type="button" className="btn" onClick={engine.reload}>Retry engine status</button></>}

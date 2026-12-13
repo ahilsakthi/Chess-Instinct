@@ -33,7 +33,7 @@ export async function readSnapshotPayload(db: Db, playerId: string): Promise<str
       const children = Math.min(FANOUT, Math.ceil(Math.sqrt(pages)));
       const stride = Math.ceil(pages / children) * PAGE;
       for (let offset = 0; offset < chars; offset += stride) {
-        await tx.run(`INSERT OR REPLACE INTO temp.account_read_parts(level,part) VALUES(?,(${source}))`,
+        await tx.run(`INSERT INTO temp.account_read_parts(level,part) VALUES(?,(${source})) ON CONFLICT(level) DO UPDATE SET part=excluded.part`,
           [depth + 1, offset + 1, stride, key]);
         await read(depth + 1, Math.min(stride, chars - offset));
       }

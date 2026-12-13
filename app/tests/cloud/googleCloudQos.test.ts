@@ -16,6 +16,75 @@ import { STANDARD_START_FEN } from '../../src/domain/startPosition';
 const remoteLookup = (url: string) => url.includes('appProperties') || decodeURIComponent(url).includes("key='playerId'");
 function deferred() { let resolve!: () => void;const promise=new Promise<void>((done) => { resolve=done; });return { promise,resolve }; }
 
+it('throttles persistent errors and updates the same revision with the latest sanitized diagnostic',async()=>{
+  const f=await cloudFixture();
+  try {
+    let tries=0;
+    f.auth.request=async()=>{tries++;throw new Error('failure '+tries+' user@example.test');};
+    const cloud=new GoogleCloudService({...f,buildNumber:'17'});
+    for(let i=0;i<8;i++) await cloud.sync();
+    expect(Date.parse(cloud.nextRetryAt()!)-f.time.nowMs()).toBeGreaterThanOrEqual(900000);
+    await cloud.sync({trigger:'AUTO'});expect(tries).toBe(8);
+    expect(await f.db.all("SELECT message FROM cloud_errors WHERE id='sync:errors:1'")).toEqual([{message:'failure 8 [email removed]'}]);
+  } finally {await f.db.close();}
+});
+
+it('keeps complete immutable saves without tags, retries a lost response once and rejects concurrent branches', async () => {
+  const f=await cloudFixture();
+  try {
+    const saves=()=>[...f.server.files.values()].filter(file=>file.mimeType==='application/json');
+    let fork=false,patches=0;
+    const auth={...f.auth,driveMetadataVersions:true,request:async(req:Parameters<typeof f.auth.request>[0])=>{
+      const url=new URL(req.url);
+      if(req.url.includes('fields=id,version,sha256Checksum')) {
+        const file=f.server.files.get(url.pathname.split('/').pop()!)!;
+        return {status:200,headers:{},body:JSON.stringify({id:file.id,version:String(file.revision),sha256Checksum:await sha256Hex(new TextEncoder().encode(file.body))})};
+      }
+      if(req.method==='PATCH') patches++;
+      const res=await f.auth.request(req);
+      if(fork && req.url.includes('uploadType=multipart')) {
+        const newest=saves().at(-1)!;
+        f.server.files.set('sibling',{...newest,id:'sibling'});
+      }
+      if(url.searchParams.has('q')) {
+        const list=JSON.parse(res.body);
+        for(const file of list.files) file.version=String(file.revision);
+        res.body=JSON.stringify(list);
+      }
+      return {...res,headers:{}};
+    }};
+    const cloud=new GoogleCloudService({...f,auth,buildNumber:'17'});
+    expect((await cloud.sync()).phase).toBe('IDLE');
+    const original=saves()[0]!.body;
+    await f.db.run('UPDATE player_profile SET calibrated_rating=1777 WHERE id=1');
+    f.server.loseWriteResponseOnce=true;
+    expect((await cloud.sync()).phase).toBe('ERROR');
+    expect((await cloud.sync()).phase).toBe('IDLE');
+    expect((await cloud.sync()).phase).toBe('IDLE');
+    expect(saves()).toHaveLength(2);expect(saves()[0]!.body).toBe(original);
+    expect(JSON.parse(saves()[1]!.body!).snapshot.rating).toBe(1777);
+    const [older,confirmed]=saves();
+    const before=f.server.calls.length;
+    f.server.files.delete(confirmed!.id);
+    const partial=await cloud.sync({trigger:'AUTO'});
+    expect(partial.phase).toBe('ERROR');
+    expect(partial.message).toMatch(/Drive.*Trash/i);
+    expect(await f.db.get('SELECT calibrated_rating FROM player_profile WHERE id=1')).toEqual({calibrated_rating:1777});
+    f.server.files.delete(older!.id);
+    expect((await cloud.sync()).phase).toBe('ERROR');
+    expect(f.server.calls.slice(before).some(req=>req.method==='POST'||req.method==='PATCH')).toBe(false);
+    f.server.files.set(older!.id,older!);
+    f.server.files.set(confirmed!.id,confirmed!);
+    expect((await cloud.sync()).phase).toBe('IDLE');
+    await f.db.run('UPDATE player_profile SET calibrated_rating=1800 WHERE id=1');
+    fork=true;
+    expect((await cloud.sync()).phase).toBe('ERROR');
+    expect(cloud.status().message).toMatch(/both copies/i);
+    expect((await cloud.sync()).phase).toBe('ERROR');
+    expect(saves()).toHaveLength(4);expect(patches).toBe(0);
+  } finally { await f.db.close(); }
+});
+
 it('caches a checksum-confirmed creation and refuses a mismatched media body before patching', async () => {
   const f=await cloudFixture();
   try {

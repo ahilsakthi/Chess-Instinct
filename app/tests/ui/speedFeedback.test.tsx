@@ -30,3 +30,17 @@ it('shows speed-test progress immediately, ignores repeat taps, and allows retry
   expect(run).toHaveBeenCalledTimes(2);
   expect(button.disabled).toBe(false);
 });
+
+it('shows which engine took over after a successful speed test', async () => {
+  resetUiStores();
+  const services = createDemoServices();
+  const initial = await services.settings.engineStatus();
+  vi.spyOn(services.settings, 'engineStatus')
+    .mockResolvedValueOnce(initial)
+    .mockResolvedValue({ ...initial, nativeOk: false, wasmFallbackActive: true });
+  renderUi(<SettingsScreen />, { services });
+  await screen.findByText(/Main engine: Stockfish/);
+  fireEvent.click(screen.getByRole('button', { name: 'Re-run phone speed test' }));
+  expect(await screen.findByText('Backup engine: Stockfish')).toBeTruthy();
+  expect(screen.queryByText(/Main engine:/)).toBeNull();
+});
