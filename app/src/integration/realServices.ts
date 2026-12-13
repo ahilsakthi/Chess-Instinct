@@ -307,6 +307,22 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
   const analysisLimits = () => budgets?.perMode.ANALYSIS ?? DEFAULT_ANALYSIS_BUDGET;
 
   const coach = new CoreCoachService({ analysis: engine, db, ids, depth: budgets?.perMode.COACH_LIVE?.depth ?? 16, tablebase });
+  // Live feedback runs before the reply reaches the board. Share the calibrated
+  // 1.5 s allowance across the three-line comparison, reply and optional threat.
+  // Keep the full-depth coach for reviews and background analysis.
+  const liveCoach: import('../shared/ports').CoachPort = {
+    autopsy(input) {
+      const limits = budgets?.perMode.COACH_LIVE;
+      const ms = Math.min(1500, limits?.movetimeMs ?? 1500);
+      const shares = [3, 2, 1];
+      return new CoreCoachService({ db, ids, depth: limits?.depth ?? 16, tablebase,
+        analysis: { analyse(fen, search) {
+          const movetimeMs = Math.max(1, Math.floor(ms * (shares.shift() ?? 1) / 6));
+          return engine.analyse(fen, { ...search, movetimeMs });
+        } },
+      }).autopsy(input);
+    },
+  };
   const training = new CoreTraining({ db, time, ids, explorer, analysis: { analyse: async (fen, limits) => {
     await assertNoLiveGame('Opening practice analysis');
     const result = await engine.analyse(fen, limits);
@@ -342,9 +358,27 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
       void track(syncCloud());
     }, delay);
   };
+  // Local edits are durable immediately. Batch the expensive account snapshots
+  // in a fixed window so continuous edits cannot postpone a save indefinitely.
+  let autoSave: ReturnType<typeof setTimeout> | undefined;
+  const clearAutoSave = () => {
+    if (autoSave !== undefined) clearTimeout(autoSave);
+    autoSave = undefined;
+  };
+  const queueCloud = () => {
+    if (!googleCloud || disposed || autoSave !== undefined) return;
+    autoSave = setTimeout(() => { void track(syncCloud()); }, 1500);
+  };
   const syncCloud = async (trigger: 'AUTO' | 'MANUAL' = 'AUTO'): Promise<void> => {
+    clearAutoSave();
     if (!googleCloud || disposed) return;
     try { await googleCloud.sync({ trigger }); } finally { scheduleCloudRetry(); }
+  };
+  const waitForBackground = async (): Promise<void> => {
+    while (pending.size || autoSave !== undefined) {
+      if (autoSave !== undefined) void track(syncCloud());
+      await Promise.all([...pending]);
+    }
   };
 
   // Background jobs: progress notification + permission (H-5) + Cancel / Android-timeout abort.
@@ -389,7 +423,7 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
     return orchestrator.chooseMove(req);
   };
   const games = new CoreGameService({
-    db, time, ids, drawRules: evaluateDrawState, coach,
+    db, time, ids, drawRules: evaluateDrawState, coach: liveCoach,
     engine: { chooseMove: (req) => chooseMove(req) },
     drawOfferAnalysis: { analyse: (fen, limits) => engine.analyse(fen, limits) },
     onGameCompleted,
@@ -432,7 +466,7 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
   const nativeConfigured = deps.nativeEngineConfigured ?? false;
   const engineFallback = () => engine.failovers > 0 || (nativeConfigured && engine.currentImpl === 'STOCKFISH_WASM');
 
-  const liveView = async (gameId: string): Promise<LiveGameView> => {
+  const liveView = async (gameId: string, knownHold?: boolean): Promise<LiveGameView> => {
     const g = await gamesRepo.getById(gameId);
     if (!g) throw new Error(`Game ${gameId} not found`);
     const mode = SOURCE_TO_MODE.get(g.source);
@@ -440,7 +474,9 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
     const moves = await movesRepo.listByGame(gameId);
     const active = g.status === 'ACTIVE';
     const fens = [g.startingFen, ...moves.map((m) => m.fenAfter)];
-    const av = active ? await games.getActiveGame() : null;
+    // Only coaching can put the clock on hold. Reusing the committed flag avoids
+    // loading the entire game, move list and interruptions again on every move.
+    const av = active && mode === 'COACHING' && knownHold === undefined ? await games.getActiveGame() : null;
     const settings = await readSettings();
     const casualState = await casual.state(gameId);
     const localPlayerGame = await localPlay.isLocal(gameId);
@@ -460,7 +496,7 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
       automaticEnd: !active && g.terminationReason && AUTOMATIC.includes(g.terminationReason) ? (g.terminationReason as AutomaticEnd) : null,
       touchMoveStrict: touchMove.get(g.id) ?? settings.touchMoveDefault,
       engineFallback: engineFallback(), opponentName: g.opponentName,
-      coachingHold: av?.gameId === g.id ? av.coachingHold : false,
+      coachingHold: active && mode === 'COACHING' && (knownHold ?? (av?.gameId === g.id && av.coachingHold)),
       ...(casualState ? { casual: casualState } : {}),
     };
   };
@@ -489,7 +525,7 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
 
   const stopLifecycle = deps.watchLifecycle?.({
     onPause: async () => { await games.onAppPause('BACKGROUNDED'); if (googleCloud && await accounts?.current()) { await googleCloud.enqueueSave('APP_PAUSE'); void track(syncCloud()); } },
-    onResume: async () => { if (accounts && !(await deps.connectivity.isOnline())) return; const v = await games.onAppResume(); if (v?.awaitingEngine && !v.paused) await games.continueEngineTurn(v.gameId); if (googleCloud && await accounts?.current()) void track(syncCloud()); },
+    onResume: async () => { if (accounts && !(await deps.connectivity.isOnline())) return; const v = await games.onAppResume(); if (v?.awaitingEngine && !v.paused) await games.continueEngineTurn(v.gameId); if (googleCloud && await accounts?.current()) queueCloud(); },
   });
 
   // ---------------------------------------------------------------- start-up: recover, drain staged imports, analyse
@@ -697,14 +733,19 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
    * confirms no game is running, or when the player confirms in Settings that the game is over.
    */
   const recoverBotGame = async () => {
-    const starts = await db.all<{ id: string; detail: string }>('SELECT id, detail FROM audit_log WHERE event = ? ORDER BY rowid DESC', [BOT_GAME_EVENT]);
+    // Exclude closed challenges inside SQLite instead of a bridge round trip
+    // per historical game at each launch. Legacy ids may lack the prefix.
+    const starts = await db.all<{ id: string; detail: string }>(
+      `SELECT s.id, s.detail FROM audit_log s WHERE s.event = ?
+       AND NOT EXISTS (SELECT 1 FROM audit_log e WHERE e.id = 'botgame-end-' ||
+         CASE WHEN substr(s.id,1,8) = 'botgame-' THEN substr(s.id,9) ELSE s.id END)
+       ORDER BY s.rowid DESC`, [BOT_GAME_EVENT]);
     type Open = { key: string; lichessGameId: string | null; botName: string; botId: string; initialSec: number; incrementSec: number; startedAtMs: number };
     const open: Open[] = [];
     for (const r of starts) {
       let d: Partial<Open>;
       try { d = JSON.parse(r.detail) as Partial<Open>; } catch { continue; }
       const key = lockKeyOf(r.id);
-      if (await db.get('SELECT 1 FROM audit_log WHERE id = ?', [`botgame-end-${key}`])) continue;
       open.push({ key, lichessGameId: d.lichessGameId ?? null, botName: d.botName ?? 'bot', botId: d.botId ?? '', initialSec: d.initialSec ?? 0, incrementSec: d.incrementSec ?? 0, startedAtMs: d.startedAtMs ?? 0 });
     }
     if (open.length === 0) return;
@@ -955,7 +996,7 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
       try { await oauth.signOut(); } catch { /* offline: the token is still erased below */ }
       await backup.deleteAllData(deps.secrets, opts?.resignActiveGame ? { resignActiveGame: true } : {});
       await deps.secrets.clearAll?.();
-      clearCloudRetry();
+      clearCloudRetry(); clearAutoSave();
       if (requiredUpdateVersion > 0) await persistRequiredUpdateVersion(requiredUpdateVersion);
       await deps.resetBackgroundSync?.();
       await deps.reminders?.cancelAll();
@@ -983,7 +1024,7 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
     await prepare?.();
     if (!owner || !googleCloud) throw new Error('Sign in to save your changes.');
     const result = await googleCloud.saveLocalEdit(owner.playerId, edit);
-    void track(syncCloud());
+    queueCloud();
     return result;
   }
   async function requirePlayerConnection(): Promise<void> {
@@ -1105,7 +1146,7 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
   const saveProgress = async (reason: string): Promise<void> => {
     if (!googleCloud || !(await accounts?.current())) return;
     await googleCloud.enqueueSave(reason);
-    void track(syncCloud());
+    queueCloud();
   };
   const learning = learningCore ? new Proxy(learningCore, {
     get(target, key) {
@@ -1236,7 +1277,7 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
             await cal.startCalibration(db, ids, time, initialDone ? 'MONTHLY' : 'INITIAL');
           }
           if (o.touchMoveStrict !== undefined) touchMove.set(r.game.gameId, o.touchMoveStrict);
-          return trackLive(await liveView(r.game.gameId));
+          return trackLive(await liveView(r.game.gameId, r.game.coachingHold));
         } finally {
           pendingGameStarts--;
         }
@@ -1244,14 +1285,14 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
       async getActiveGame() {
         const a = await games.getActiveGame();
         if (!a) { setLive(null); return null; }
-        return trackLive(await liveView(a.gameId));
+        return trackLive(await liveView(a.gameId, a.coachingHold));
       },
       async commitMove(input) {
         await requirePlayer();
         let r = await games.commitMove({ gameId: input.gameId, uci: input.uci, clientMoveId: input.clientMoveId, clientTimeSpentMs: input.clientTimeSpentMs });
         if (r.engineReplyPending && r.status === 'ACTIVE') r = await games.continueEngineTurn(input.gameId); // one retry after an engine failure
         const coaching = await coachingOf(r);
-        const game = trackLive(await liveView(input.gameId));
+        const game = trackLive(await liveView(input.gameId, r.mode === 'COACHING' && r.coachingHold));
         return coaching ? { game, coaching } : { game };
       },
       async claimDraw(gameId: string, rule: ClaimableDraw) { await games.claimDraw({ gameId, rule }); return trackLive(await liveView(gameId)); },
@@ -1875,7 +1916,6 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
   const puzzlePackApi = { progress: () => packProgress, subscribe(cb: (p: PuzzlePackProgress) => void) { packListeners.add(cb); return () => { packListeners.delete(cb); }; } };
   Object.assign(services, { files, puzzlePack: puzzlePackApi, syncReminders });
   if (accounts && googleCloud) {
-    const waitForBackground = async (): Promise<void> => { while (pending.size) await Promise.all([...pending]); };
     beforeAccountChange = async () => {
       const lock = await botLockReason();
       if (lock) throw new Error('Finish your Lichess game before changing accounts.');
@@ -1914,7 +1954,7 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
       },
       subscribe(listener) { const a = accounts.subscribe(listener), c = googleCloud.subscribe(() => listener()); return () => { a(); c(); }; },
     };
-    if (await accounts.current()) void track(syncCloud());
+    if (await accounts.current()) queueCloud();
   }
   return {
     services: services as AppServices & NativeServiceExtras,
@@ -1928,9 +1968,9 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
       gameService: { analysePosition: (fen, ctx) => analysePositionImpl(fen, ctx) },
       backup: { deleteAllData: (opts) => backupSvc.deleteAllData(opts) },
     },
-    async idle() { while (pending.size) await Promise.all([...pending]); },
+    idle: waitForBackground,
     dispose() {
-      disposed = true; clearCloudRetry();
+      disposed = true; clearCloudRetry(); clearAutoSave();
       unsubscribeUpdate?.(); unsubscribeUpdate = null;
       updateListeners.clear();
       setLive(null); stopLifecycle?.();

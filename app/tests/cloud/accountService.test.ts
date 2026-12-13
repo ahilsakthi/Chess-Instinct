@@ -99,13 +99,34 @@ it('returns to the picker when a cached sign-in interrupted legacy consent durin
   } finally { await db.close(); }
 });
 
+it.each([0, 1])('recovers a cached switch interrupted while the owner has a game (signed in=%i)', async (signedIn) => {
+  const { db, auth, service } = await accountFixture();
+  try {
+    const owner = await service.signIn();
+    const games = new GameService({ db, time: new FakeTime(), ids: seqIds('switch'), engine: new FakeEngine(), drawRules: fakeDrawRules() });
+    await games.createGame({ mode: 'SPARRING', engineProfile: 'LADDER_SPARRING_HUMANLIKE', playerColor: 'WHITE', timeControl: { initialSec: 600, incrementSec: 0 } });
+    const before = await db.all('SELECT * FROM games');
+    await db.run('UPDATE cloud_session SET signed_in = ? WHERE id = 1', [signedIn]);
+    auth.identity = { subject: 'subject-B', name: 'Player B' };
+    await expect(service.restore()).resolves.toBeNull();
+    expect(auth.identity).toBeNull();
+    expect(await service.current()).toBeNull();
+    expect(await db.get('SELECT player_id, signed_in FROM cloud_session WHERE id = 1')).toEqual({ player_id: owner.playerId, signed_in: 0 });
+    expect(await db.all('SELECT player_id FROM cloud_accounts')).toEqual([{ player_id: owner.playerId }]);
+    await expect(service.restore()).resolves.toBeNull();
+    auth.identity = { subject: 'subject-A', name: 'Player A' };
+    await expect(service.signIn()).resolves.toMatchObject({ playerId: owner.playerId });
+    expect(await db.all('SELECT * FROM games')).toEqual(before);
+  } finally { await db.close(); }
+});
+
 it('preserves a live legacy game and only lets its confirmed account resume', async () => {
   const { db, auth, service } = await accountFixture();
   try {
     const games = new GameService({ db, time: new FakeTime(), ids: seqIds('legacy'), engine: new FakeEngine(), drawRules: fakeDrawRules() });
     await games.createGame({ mode: 'SPARRING', engineProfile: 'LADDER_SPARRING_HUMANLIKE', playerColor: 'WHITE', timeControl: { initialSec: 600, incrementSec: 0 } });
     const expectedPlayerId = await stablePlayerId('subject-A');
-    await expect(service.signIn({ adoptLocalData: true })).rejects.toMatchObject({ playerId: expectedPlayerId });
+    await expect(service.signIn({ adoptLocalData: true })).rejects.toMatchObject({ playerId: expectedPlayerId, activeGame: true });
     auth.identity = { subject: 'subject-A', name: 'Player A' };
     await expect(service.signIn({ adoptLocalData: false, expectedPlayerId })).rejects.toThrow(/finish your game/i);
     auth.identity = { subject: 'subject-A', name: 'Player A' };

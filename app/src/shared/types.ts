@@ -203,6 +203,7 @@ export type GoogleAuthorizedRequest = Omit<import('./platform').HttpRequest, 'me
 };
 /** Native Google sign-in and authorized HTTP. Access/refresh tokens never cross into JS or SQLite. */
 export interface GoogleAuth {
+  readonly driveMetadataVersions?: boolean;
   signIn(): Promise<GoogleAccount>;
   /** Cached identity after an earlier sign-in; must work offline. */
   restore(): Promise<GoogleAccount | null>;

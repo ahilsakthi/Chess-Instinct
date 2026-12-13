@@ -18,7 +18,8 @@ const getServices = (): Promise<AppServices> => resolveServices({
   createDemo: async () => (await import('./ui/demoServices')).createDemoServices(),
 });
 
-const root = createRoot(document.getElementById('root')!);
+const container = document.getElementById('root')!;
+const root = createRoot(container);
 let attempts = 0;
 
 /**
@@ -42,14 +43,29 @@ function StartFailure({ message, attempts, onRetry }: { message: string; attempt
 }
 
 function showApp(services: AppServices) {
+  performance.mark('chess:services-ready');
+  performance.measure('chess:services', 'chess:boot', 'chess:services-ready');
+  // The account check can render a loading state first. Mark the first screen commit
+  // (including sign-in or offline), without recording the route or any account data.
+  const observer = new MutationObserver(() => {
+    if (!container.querySelector('.app-main, .start-failure .screen')) return;
+    observer.disconnect();
+    performance.mark('chess:screen-ready');
+    performance.measure('chess:startup', 'chess:boot', 'chess:screen-ready');
+  });
+  observer.observe(container, { childList: true, subtree: true });
   root.render(<StrictMode><App services={services} /></StrictMode>);
 }
 
 function startFailed(e: unknown) {
+  performance.mark('chess:boot-failed');
   attempts += 1;
   root.render(<StartFailure message={e instanceof Error ? e.message : String(e)} attempts={attempts} onRetry={() => boot()} />);
 }
 
-function boot() { void getServices().then(showApp, startFailed); }
+function boot() {
+  performance.mark('chess:boot');
+  void getServices().then(showApp, startFailed);
+}
 
 boot();

@@ -10,6 +10,7 @@ import type { Db, IdSource, SecretStore, TimeSource } from '../shared/platform';
 import { BOT_PRESETS } from '../domain/practice';
 import { analysisMatchesSource, readStudyEvaluationDetails } from '../domain/analysisLab';
 import { readStudyMarks } from '../domain/studyMarks';
+import { readSnapshotPayload, writeSnapshotPayload } from './snapshotPayload';
 
 /** SecretStore key of the Lichess OAuth token (Android Keystore-backed in production). */
 export const LICHESS_TOKEN_KEY = 'lichess_token';
@@ -545,12 +546,12 @@ export class BackupService {
           // Import only the selected owner's deferred pre-Google save. Never replace an
           // existing local archive or import credentials, sync state or other identities.
           const legacyId = 'legacy-' + cloudOptions.manualAccount.playerId;
-          const archived = await src.get<{payload:string}>('SELECT payload FROM cloud_snapshots WHERE player_id=?',[legacyId]);
-          if (archived && await src.get('SELECT 1 FROM cloud_session WHERE id=1 AND player_id=?',[cloudOptions.manualAccount.playerId])) {
-            if (JSON.parse(archived.payload)?.playerId !== legacyId)
+          const archived = await readSnapshotPayload(src, legacyId);
+          if (archived !== undefined && await src.get('SELECT 1 FROM cloud_session WHERE id=1 AND player_id=?',[cloudOptions.manualAccount.playerId])) {
+            if (JSON.parse(archived)?.playerId !== legacyId)
               throw new BackupError('BACKUP_INVALID','The older games in this file do not match your account.');
             await tx.run('INSERT OR IGNORE INTO cloud_accounts(player_id,google_subject,name,last_seen_at) VALUES(?,?,?,?)',[legacyId,'local:' + legacyId,'Games before Google sign-in',now]);
-            await tx.run('INSERT OR IGNORE INTO cloud_snapshots(player_id,payload) VALUES(?,?)',[legacyId,archived.payload]);
+            await writeSnapshotPayload(tx, legacyId, archived, true);
           }
           await tx.run('INSERT INTO cloud_sync_state(player_id,restore_pending) VALUES(?,1) ON CONFLICT(player_id) DO UPDATE SET restore_pending=1',[cloudOptions.manualAccount.playerId]);
           await tx.run("INSERT INTO cloud_outbox(player_id,operation_key,revision,created_at) VALUES(?,'save',1,?) ON CONFLICT(player_id,operation_key) DO UPDATE SET revision=cloud_outbox.revision+1",[cloudOptions.manualAccount.playerId,now]);
@@ -614,6 +615,14 @@ export class BackupService {
   private async copyAll(src: Db, tables: string[], target: Db): Promise<void> {
     const pendingLocks: Array<{ id: unknown; lockedAt: unknown }> = [];
     for (const t of tables) {
+      if (t === 'cloud_snapshots') {
+        for (const { player_id } of await src.all<{ player_id: string }>('SELECT player_id FROM cloud_snapshots')) {
+          const payload = await readSnapshotPayload(src, player_id);
+          if (payload === undefined) throw new BackupError('BACKUP_INVALID', 'A saved account is missing.');
+          await writeSnapshotPayload(target, player_id, payload);
+        }
+        continue;
+      }
       const cols = (await columnsOf(src, t)).map((c) => c.name);
       if (cols.length === 0) continue;
       const chunk = Math.max(1, Math.floor(900 / cols.length));

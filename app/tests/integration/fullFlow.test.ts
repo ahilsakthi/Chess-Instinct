@@ -138,11 +138,18 @@ describe('real services: full on-device flow', () => {
     await db.run('INSERT INTO player_profile (id, display_name, device_budgets) VALUES (1, ?, ?)',
       ['Me', JSON.stringify({ perMode: SMALL, threads: 1, hashMb: 16, lc0Enabled: false, measuredAt: '2026-11-21T00:00:00Z' })]);
     const time = new FakeTime();
-    const H = await createRealServices({ ...harness(db, eng, time).deps, analyseOnStart: false });
+    const { deps } = harness(db, eng, time);
+    const feedback = vi.spyOn(deps.engine, 'analyse');
+    const H = await createRealServices({ ...deps, analyseOnStart: false });
     const s = H.services;
     const g = await s.gameService.createGame({ mode: 'COACHING', engineProfile: 'LADDER_SPARRING_HUMANLIKE', playerColor: 'WHITE',
       timeControl: { initialSec: 900, incrementSec: 10 }, startingFen: AFTER_NC6 });
+    const activeReads = vi.spyOn(H.core.games, 'getActiveGame');
     const r = await s.gameService.commitMove({ gameId: g.id, uci: 'f3e5', clientMoveId: 'c1', clientTimeSpentMs: 0 });
+    expect(feedback.mock.calls.length).toBeGreaterThanOrEqual(2);
+    const allowances = feedback.mock.calls.map(([, limits]) => limits.movetimeMs ?? Infinity);
+    expect(allowances.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(1500);
+    expect(activeReads).not.toHaveBeenCalled();
     expect(r.coaching).toBeTruthy();
     expect(r.coaching!.fenBefore).toBe(AFTER_NC6);
     expect(r.coaching!.autopsy.factSheet.played_move_san).toBe('Nxe5');

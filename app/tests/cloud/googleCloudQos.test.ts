@@ -1,7 +1,7 @@
 import { expect,it } from 'vitest';
 import { GoogleCloudService } from '../../src/services/googleCloud';
 import { cloudFixture,GoogleServer } from './helpers';
-import { BackupService } from '../../src/services/backup';
+import { BackupService, sha256Hex } from '../../src/services/backup';
 import { AccountService, snapshotHash } from '../../src/services/accountService';
 import { importPgn } from '../../src/lichess/gamesSync';
 import { MovesRepo } from '../../src/data/repositories/movesRepo';
@@ -15,6 +15,91 @@ import { STANDARD_START_FEN } from '../../src/domain/startPosition';
 
 const remoteLookup = (url: string) => url.includes('appProperties') || decodeURIComponent(url).includes("key='playerId'");
 function deferred() { let resolve!: () => void;const promise=new Promise<void>((done) => { resolve=done; });return { promise,resolve }; }
+
+it('caches a checksum-confirmed creation and refuses a mismatched media body before patching', async () => {
+  const f=await cloudFixture();
+  try {
+    let media=0, patches=0;
+    const auth={...f.auth,driveMetadataVersions:true,request:async(req:Parameters<typeof f.auth.request>[0]): ReturnType<typeof f.auth.request> =>{
+      if(req.url.includes('fields=id,version,sha256Checksum')) {
+        const file=f.server.save()!;
+        const sha256Checksum=await sha256Hex(new TextEncoder().encode(file.body));
+        return {status:200,headers:{ETag:'"1"'},body:JSON.stringify({id:file.id,version:String(file.revision),sha256Checksum})};
+      }
+      if(req.method==='PATCH') patches++;
+      const res=await f.auth.request(req);
+      if(req.url.includes('alt=media')) {media++;return {...res,headers:{},body:res.body+' '};}
+      return {...res,headers:{}};
+    }};
+    const cloud=new GoogleCloudService({...f,auth,buildNumber:'17'});
+    expect((await cloud.sync()).phase).toBe('IDLE');
+    expect((await cloud.sync({trigger:'AUTO'})).phase).toBe('IDLE');expect(media).toBe(0);
+    await f.db.run('UPDATE player_profile SET calibrated_rating=1777 WHERE id=1');
+    expect((await cloud.sync()).phase).toBe('ERROR');expect(media).toBe(1);expect(patches).toBe(0);
+  } finally { await f.db.close(); }
+});
+
+it('checks metadata when media has no tag, fences mutations, and honours manual requests during a quick check', async () => {
+  const f=await cloudFixture(); const gate=deferred(),entered=deferred();
+  try {
+    let pause=false, media=0, patches=0, race=false, weak=false;
+    const auth={...f.auth,driveMetadataVersions:true,request:async(req:Parameters<typeof f.auth.request>[0]): ReturnType<typeof f.auth.request> =>{
+      if(req.url.includes('fields=id,version,sha256Checksum')) {
+        const file=f.server.save()!;
+        if(pause) { entered.resolve();await gate.promise; }
+        return {status:200,headers:{etag: weak?'W/"1"':'"meta'+file.revision+'"'},body:JSON.stringify({id:file.id,version:String(file.revision)})};
+      }
+      if(req.method==='PATCH') {
+        patches++;
+        expect(req.headers?.['If-Match']).toBe('"meta'+f.server.save()!.revision+'"');
+        req={...req,headers:{...req.headers,'If-Match':'"'+f.server.save()!.revision+'"'}};
+      }
+      const res=await f.auth.request(req);
+      if(req.url.includes('alt=media')) {media++;if(race) f.server.save()!.revision++; }
+      return {...res,headers:{}};
+    }};
+    const cloud=new GoogleCloudService({...f,auth,buildNumber:'17'});
+    expect((await cloud.sync()).phase).toBe('IDLE');
+    expect((await cloud.sync()).phase).toBe('IDLE');
+    const count=media;pause=true;
+    const check=cloud.sync({trigger:'AUTO'});await entered.promise;
+    const manual=cloud.sync();gate.resolve();await check;
+    expect((await manual).phase).toBe('IDLE');expect(media).toBe(count+1);
+    expect((await cloud.sync({trigger:'AUTO'})).phase).toBe('IDLE');expect(media).toBe(count+1);
+    await f.db.run('UPDATE player_profile SET calibrated_rating=1777 WHERE id=1');
+    expect((await cloud.sync()).phase).toBe('IDLE');expect(patches).toBe(1);
+    await f.db.run('UPDATE player_profile SET calibrated_rating=1800 WHERE id=1');
+    race=true;expect((await cloud.sync()).phase).toBe('ERROR');
+    race=false;weak=true;expect((await cloud.sync()).phase).toBe('ERROR');
+    expect(patches).toBe(1);
+  } finally { gate.resolve();await f.db.close(); }
+});
+
+it('uses a conditional Drive read only for unchanged automatic checks with a clean outbox', async () => {
+  const f=await cloudFixture();
+  try {
+    await new GoogleCloudService({...f,buildNumber:'17'}).sync();
+    const request=f.auth.request; let checks=0, sheetWrites=0;
+    f.auth.request=async(req)=>{
+      if(req.headers?.['If-None-Match']) {
+        checks++;expect(req.headers['If-None-Match']).toBe('"1"');
+        return {status:304,body:'',headers:{}};
+      }
+      if(req.url.includes('batchUpdate')) sheetWrites++;
+      return request(req);
+    };
+    const reboot=new GoogleCloudService({...f,buildNumber:'17'});
+    expect((await reboot.sync({trigger:'AUTO'})).phase).toBe('IDLE');
+    expect(checks).toBe(1);expect(sheetWrites).toBe(0);
+    await f.db.run('UPDATE player_profile SET calibrated_rating=1777 WHERE id=1');
+    expect((await reboot.sync({trigger:'AUTO'})).phase).toBe('IDLE');
+    expect(JSON.parse(f.server.save()!.body!).snapshot.rating).toBe(1777);
+    await reboot.enqueueSave('MANUAL');
+    expect((await reboot.sync({trigger:'AUTO'})).phase).toBe('IDLE');
+    await reboot.sync();
+    expect(checks).toBe(1);
+  } finally { await f.db.close(); }
+});
 
 it('coalesces concurrent callers into one pass when no new result arrived',async () => {
   const f=await cloudFixture();const gate=deferred(),entered=deferred();

@@ -41,3 +41,36 @@ it('receives only a bounded native crash category and no exception message or st
   expect(await auth.consumeCrash!()).toEqual({ id: 'native-1', time: '2026-12-10T12:00:00Z', build: '17', screen: 'Android', action: 'previous-process-crash', message: 'Native process stopped (memory)' });
   expect(await createGoogleAuth(null).consumeCrash!()).toBeNull();
 });
+
+it('bounds both bridge directions and always releases staged data', async () => {
+  const parts: string[] = [];
+  const closed: string[] = [];
+  const body = 'a'.repeat(65535) + '🧩' + 'b'.repeat(80000);
+  const plugin = {
+    async signIn() { return { subject: 'stable', name: 'Player' }; },
+    async restore() { return { account: null }; }, async signOut() {},
+    async beginTransfer() { return { id: 'single' }; },
+    async appendTransfer(p: { index: number; chunk: string }) {
+      expect(p.index).toBe(parts.length);
+      expect(p.chunk.length).toBeLessThanOrEqual(65536);
+      expect(decodeURIComponent(encodeURIComponent(p.chunk))).toBe(p.chunk);
+      parts.push(p.chunk);
+    },
+    async request(r: GoogleAuthorizedRequest & { transferId?: string }) {
+      expect(r.body).toBeUndefined();
+      expect(r.transferId).toBe('single');
+      return { status: 200, headers: {}, body: '', responseBytes: new TextEncoder().encode(body).length };
+    },
+    async readTransfer(p: { index: number }) { return { chunk: parts[p.index]!, done: p.index === parts.length - 1 }; },
+    async closeTransfer(p: { id: string }) { closed.push(p.id); },
+  };
+  const req = { method: 'PATCH' as const, url: 'https://www.googleapis.com/upload/drive/v3/files/id?uploadType=media', body };
+  const auth = createGoogleAuth(plugin);
+  expect((await auth.request(req)).body).toEqual(body);
+  expect(parts.length).toBe(3);
+  plugin.readTransfer = async () => ({ chunk: '', done: true });
+  await expect(auth.request({method:'GET',url:'https://www.googleapis.com/drive/v3/files/id?alt=media',headers:{'If-None-Match':'v1'}})).rejects.toThrow(/incomplete/i);
+  plugin.appendTransfer = async () => { throw new Error('staging failed'); };
+  await expect(auth.request(req)).rejects.toThrow('staging failed');
+  expect(closed).toEqual(['single', 'single', 'single']);
+});

@@ -7,9 +7,17 @@
     <meta name="theme-color" content="#1C1C3C" />
     <title>Chess Boy</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <style>
+      .boot-logo { position: fixed; inset: 0; display: grid; place-items: center; background: #FFF8F1; }
+      @media (prefers-color-scheme: dark) { .boot-logo { background: #1C1C3C; } }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div class="boot-logo" role="status" aria-label="Opening Chess Boy">
+        <img src="/favicon.svg" width="64" height="64" alt="" />
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

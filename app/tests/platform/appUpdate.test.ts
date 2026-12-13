@@ -113,6 +113,22 @@ describe('checkForUpdate', () => {
     expect(http.calls[0]!.url).toBe('https://api.github.com/repos/ahilsakthi/Chess-Instinct/releases/latest');
     for (const c of http.calls) expect(Object.keys(c.headers ?? {}).map((k) => k.toLowerCase())).not.toContain('authorization');
   });
+  it('bounds the whole update check even when the native checksum request stalls', async () => {
+    vi.useFakeTimers();
+    try {
+      const http: HttpClient = { request: async (r) => {
+        if (r.url === LATEST_RELEASE_URL) {
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+          return ok(release());
+        }
+        return new Promise<HttpResponse>(() => {});
+      } };
+      const result = vi.fn();
+      void checkForUpdate(http, installed).then(result);
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(result).toHaveBeenCalledWith(expect.objectContaining({ status: 'unknown', available: false }));
+    } finally { vi.useRealTimers(); }
+  });
   it('up to date: does not fetch the sums', async () => {
     const http = fakeHttp(routes(release('v1.0.0')));
     expect(await checkForUpdate(http, installed)).toEqual({ status: 'up-to-date', available: false });

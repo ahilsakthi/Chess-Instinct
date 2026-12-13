@@ -9,8 +9,54 @@ export function allowedGoogleRequest(request: GoogleAuthorizedRequest): boolean 
     if (url.protocol !== 'https:' || url.username || url.password || (url.port && url.port !== '443') || url.hash) return false;
     const allowed = url.hostname === 'www.googleapis.com' && /^\/(?:upload\/)?drive\/v3\/files(?:\/[A-Za-z0-9_-]+)?$/.test(url.pathname)
       || url.hostname === 'sheets.googleapis.com' && /^\/v4\/spreadsheets\/[A-Za-z0-9_-]+(?::batchUpdate)?$/.test(url.pathname);
-    return allowed && Object.entries(request.headers ?? {}).every(([key, value]) => ['accept', 'content-type', 'if-match'].includes(key.toLowerCase()) && !/[\r\n]/.test(value));
+    return allowed && Object.entries(request.headers ?? {}).every(([key, value]) => ['accept', 'content-type', 'if-match', 'if-none-match'].includes(key.toLowerCase()) && !/[\r\n]/.test(value));
   } catch { return false; }
+}
+
+// Capacitor decodes each call on Android's main thread. Never put the whole
+// snapshot into a bridge message, even when the network request itself is short.
+const BRIDGE_CHARS = 65536;
+const MAX_BYTES = 200 * 1024 * 1024;
+async function transfer(native: GoogleAuthNativePlugin, request: GoogleAuthorizedRequest): Promise<HttpResponse> {
+  const { body = '', ...metadata } = request;
+  if (!native.beginTransfer) {
+    if (body.length > BRIDGE_CHARS) throw new Error('Google transfer support is unavailable');
+    return native.request(request);
+  }
+  if (!native.appendTransfer || !native.readTransfer || !native.closeTransfer) throw new Error('Incomplete Google transfer support');
+  const { id } = await native.beginTransfer();
+  try {
+    for (let offset = 0, index = 0; offset < body.length; index++) {
+      let end = Math.min(offset + BRIDGE_CHARS, body.length);
+      const last = body.charCodeAt(end - 1);
+      if (end < body.length && last >= 0xd800 && last <= 0xdbff) end--;
+      await native.appendTransfer({ id, index, chunk: body.slice(offset, end) });
+      offset = end;
+    }
+    const response = await native.request({ ...metadata, transferId: id });
+    const expected = response.responseBytes;
+    if (expected === undefined || !Number.isSafeInteger(expected) || expected < 0 || expected > MAX_BYTES) {
+      throw new Error('Invalid Google response size');
+    }
+    const parts: string[] = [];
+    if (expected) {
+      const encoder = new TextEncoder();
+      let bytes = 0;
+      for (let index = 0; ; index++) {
+        const { chunk, done } = await native.readTransfer({ id, index });
+        if (typeof chunk !== 'string' || chunk.length > BRIDGE_CHARS || typeof done !== 'boolean' || (!chunk && !done)) {
+          throw new Error('Incomplete Google response');
+        }
+        bytes += encoder.encode(chunk).length;
+        if (bytes > expected || (done && bytes !== expected)) throw new Error('Incomplete Google response');
+        parts.push(chunk);
+        if (done) break;
+      }
+    }
+    return { ...response, body: parts.join('') };
+  } finally {
+    await native.closeTransfer({ id });
+  }
 }
 
 function accountFrom(value: unknown): GoogleAccount {
@@ -27,6 +73,7 @@ function accountFrom(value: unknown): GoogleAccount {
 export function createGoogleAuth(plugin: GoogleAuthNativePlugin | null = hasNativePlugin('GoogleAuth') ? GoogleAuthNative : null): GoogleAuth {
   const available = (): GoogleAuthNativePlugin => { if (!plugin) throw new Error('Google sign-in is not available in this build'); return plugin; };
   return {
+    driveMetadataVersions: true,
     async consumeCrash() {
       const crash = (await plugin?.consumeCrash?.())?.crash;
       if (!crash || typeof crash.id !== 'string' || !Number.isFinite(Date.parse(crash.time)) || typeof crash.build !== 'string' || !/^Native process stopped \((memory|permission|io|runtime|other)\)$/.test(crash.message)) return null;
@@ -37,7 +84,7 @@ export function createGoogleAuth(plugin: GoogleAuthNativePlugin | null = hasNati
     async signOut() { await plugin?.signOut(); },
     async request(request): Promise<HttpResponse> {
       if (!allowedGoogleRequest(request)) throw new Error('This Google request is not allowed');
-      const response = await available().request(request);
+      const response = await transfer(available(), request);
       if (!Number.isInteger(response.status) || typeof response.body !== 'string' || !response.headers || typeof response.headers !== 'object') throw new Error('Google returned an unreadable response');
       return { status: response.status, body: response.body, headers: Object.fromEntries(Object.entries(response.headers).map(([key, value]) => [key.toLowerCase(), String(value)])) };
     },

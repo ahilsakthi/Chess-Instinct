@@ -4,6 +4,7 @@ import type { CloudErrorEvent, CloudRow, CloudSnapshot, GoogleAuth, GoogleAuthor
 import { AccountService, ActiveAccountGameError, LocalProgressChangedError, canonicalJson, compatibleCloudSnapshot,snapshotHash,yieldForCloudWork } from './accountService';
 import { SCHEMA_VERSION } from '../data/migrate';
 import { moveAccuracy } from '../integration/realTraining';
+import { sha256Hex } from './backup';
 
 const DRIVE = 'https://www.googleapis.com/drive/v3/files';
 const UPLOAD = 'https://www.googleapis.com/upload/drive/v3/files';
@@ -18,6 +19,12 @@ interface Envelope { format: 'chess-instinct-cloud/1'; snapshot: CloudSnapshot; 
 interface SyncRow { folder_id: string | null; file_id: string | null; sheet_id: string | null; base_hash: string | null; etag: string | null; cloud_saved_at: string | null; retry_until: string | null; retry_mandatory: number; retry_attempts: number; restore_pending:number; }
 interface OutboxRow { operation_key: string; revision: number; }
 interface RemoteFile { id: string; }
+interface DriveVersion { version: string; etag: string; checksum?: string; }
+function strongTag(response: HttpResponse): string {
+  const tag = Object.entries(response.headers).find(([name]) => name.toLowerCase() === 'etag')?.[1]?.trim() ?? '';
+  if (!/^"[!#-~]+"$/.test(tag)) throw new Error('Google did not confirm the cloud save version. No games were replaced.');
+  return tag;
+}
 interface RemoteSave { id: string; etag: string; envelope: Envelope; needsSchemaUpgrade:boolean; }
 class CloudHttpError extends Error {
   constructor(readonly status: number,readonly rateLimited: boolean,readonly retryAt: number | null) { super(`Google could not finish the save (${status}). Your games are still on this phone.`); }
@@ -73,7 +80,7 @@ export class GoogleCloudService {
   private retryUntil = 0;
   private resolving = false;
   private manualRequested = false;
-  private autoCooldownSkipped = false;
+  private autoShortCircuit = false;
   private conflictHashes: { phone: string; cloud: string } | null = null;
   private resolution: ({ choice: 'PHONE' | 'CLOUD' } & { phone: string; cloud: string }) | null = null;
   constructor(private readonly deps: GoogleCloudServiceDeps) { this.time = deps.time ?? systemTime; this.ids = deps.ids ?? cryptoIds; }
@@ -142,6 +149,7 @@ export class GoogleCloudService {
     const url = new URL(req.url);
     if (url.protocol !== 'https:' || url.username || url.password || url.port || !((url.host === 'www.googleapis.com' && /^\/(?:upload\/)?drive\/v3\/files(?:\/|$)/.test(url.pathname)) || (url.host === 'sheets.googleapis.com' && url.pathname.startsWith('/v4/spreadsheets/')))) throw new Error('This Google request is not allowed');
     const response = await this.deps.auth.request({ ...req, timeoutMs: req.timeoutMs ?? 30_000 });
+    if (response.status === 304 && req.method === 'GET' && req.headers?.['If-None-Match']) return response;
     if (response.status < 200 || response.status >= 300) throw new CloudHttpError(response.status,rateLimited(response),retryAfter(response,this.time.nowMs()));
     return response;
   }
@@ -167,11 +175,42 @@ export class GoogleCloudService {
     await this.deps.db.run(`INSERT INTO cloud_sync_state(player_id,folder_id,file_id,sheet_id,base_hash,etag,cloud_saved_at,retry_until,retry_mandatory,retry_attempts,restore_pending) VALUES(?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(player_id) DO UPDATE SET folder_id=excluded.folder_id,file_id=excluded.file_id,sheet_id=excluded.sheet_id,base_hash=excluded.base_hash,etag=excluded.etag,cloud_saved_at=excluded.cloud_saved_at,retry_until=excluded.retry_until,retry_mandatory=excluded.retry_mandatory,retry_attempts=excluded.retry_attempts,restore_pending=excluded.restore_pending`, [playerId, state.folder_id, state.file_id, state.sheet_id, state.base_hash, state.etag, state.cloud_saved_at,state.retry_until,state.retry_mandatory,state.retry_attempts,state.restore_pending]);
   }
-  private async readRemote(playerId: string): Promise<RemoteSave | null> {
+  private async driveVersion(id: string): Promise<DriveVersion> {
+    const response = await this.request({ method:'GET', url:`${DRIVE}/${id}?fields=id,version,sha256Checksum` });
+    const file = JSON.parse(response.body) as { id?:string; version?:string; sha256Checksum?:string };
+    if (file.id !== id || typeof file.version !== 'string' || !/^\d+$/.test(file.version)
+      || (file.sha256Checksum !== undefined && (typeof file.sha256Checksum !== 'string' || !/^[0-9a-f]{64}$/i.test(file.sha256Checksum)))) {
+      throw new Error('Google returned an invalid save version.');
+    }
+    return { version:file.version, etag:strongTag(response), checksum:file.sha256Checksum?.toLowerCase() };
+  }
+  private async savedTag(id:string, payload:string, response:HttpResponse): Promise<string> {
+    if (!this.deps.auth.driveMetadataVersions) return response.headers.etag ?? response.headers.ETag ?? '';
+    // A different phone could have saved since our write. Never associate an
+    // unverified later revision with our local hash, even on first creation.
+    const saved = await this.driveVersion(id);
+    if (!saved.checksum) return '';
+    if (saved.checksum !== await sha256Hex(new TextEncoder().encode(payload))) throw new Error('The cloud save changed. Check both copies.');
+    return saved.etag;
+  }
+  private async readRemote(playerId: string, clean?: SyncRow): Promise<RemoteSave | null | 'unchanged'> {
     const files = await this.files(`mimeType = 'application/json' and appProperties has {key='playerId' and value='${playerId}'}`);
     if (files.length > 1) throw new Error('There is more than one cloud save. No games were replaced.');
     const file = files[0]; if (!file) return null;
-    const response = await this.request({ method: 'GET', url: `${DRIVE}/${file.id}?alt=media` });
+    const tag = clean?.file_id === file.id ? clean.etag : null;
+    const before = this.deps.auth.driveMetadataVersions ? await this.driveVersion(file.id) : null;
+    if (before && before.etag === tag) return 'unchanged';
+    const headers = !before && tag && /^"[!#-~]+"$/.test(tag) ? { 'If-None-Match': tag } : undefined;
+    const response = await this.request({ method: 'GET', url: `${DRIVE}/${file.id}?alt=media`, headers });
+    if (headers && response.status === 304) return 'unchanged';
+    if (before) {
+      if (before.checksum) {
+        if (before.checksum !== await sha256Hex(new TextEncoder().encode(response.body))) throw new Error('The downloaded save did not match its version.');
+      } else {
+        const after = await this.driveVersion(file.id);
+        if (before.version !== after.version || before.etag !== after.etag) throw new Error('The cloud save changed during download.');
+      }
+    }
     const envelope = JSON.parse(response.body) as Envelope;
     if (envelope?.format !== 'chess-instinct-cloud/1' || envelope.snapshot?.playerId !== playerId || !Array.isArray(envelope.errors) || !envelope.gameRatings || typeof envelope.gameRatings !== 'object' || Array.isArray(envelope.gameRatings)) throw new Error('The cloud save is damaged or belongs to another account');
     if(!Number.isInteger(envelope.snapshot.schemaVersion) || envelope.snapshot.schemaVersion<1 || envelope.snapshot.schemaVersion>SCHEMA_VERSION) throw new Error('The cloud save is from an unsupported version');
@@ -179,15 +218,14 @@ export class GoogleCloudService {
     envelope.snapshot=compatibleCloudSnapshot(envelope.snapshot);
     for (const rating of Object.values(envelope.gameRatings)) if (rating !== null && (!Number.isFinite(rating) || typeof rating !== 'number')) throw new Error('The cloud rating history is damaged');
     envelope.errors = errorsById(envelope.errors);
-    const etag = response.headers.etag ?? response.headers.ETag ?? '';
-    if (!etag) throw new Error('Google did not confirm the cloud save version. No games were replaced.');
+    const etag = before?.etag ?? strongTag(response);
     return { id: file.id, etag, envelope,needsSchemaUpgrade };
   }
   private async writeRemote(envelope: Envelope, state: SyncRow, remote: RemoteSave | null): Promise<{ id: string; etag: string }> {
     const payload = JSON.stringify(envelope);
     if (remote) {
       const response = await this.request({ method: 'PATCH', url: `${UPLOAD}/${remote.id}?uploadType=media`, headers: { 'Content-Type': 'application/json', 'If-Match': remote.etag }, body: payload });
-      return { id: remote.id, etag: response.headers.etag ?? response.headers.ETag ?? '' };
+      return { id: remote.id, etag: await this.savedTag(remote.id,payload,response) };
     }
     const boundary = 'chess_instinct_cloud_boundary';
     const metadata = { name: `${envelope.snapshot.playerId}.json`, mimeType: 'application/json', parents: [state.folder_id], appProperties: { playerId: envelope.snapshot.playerId, chessInstinctApp: '1' } };
@@ -195,7 +233,7 @@ export class GoogleCloudService {
     const response = await this.request({ method: 'POST', url: `${UPLOAD}?uploadType=multipart&fields=id`, headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body });
     const id = (JSON.parse(response.body) as { id?: string }).id;
     if (!id || !/^[A-Za-z0-9_-]+$/.test(id)) throw new Error('Google did not confirm the saved games');
-    return { id, etag: response.headers.etag ?? response.headers.ETag ?? '' };
+    return { id, etag: await this.savedTag(id,payload,response) };
   }
   private conflict(local: CloudSnapshot, remote: CloudSnapshot, phoneHash: string, cloudHash: string): void {
     this.conflictHashes = { phone: phoneHash, cloud: cloudHash };
@@ -220,10 +258,10 @@ export class GoogleCloudService {
     this.inFlight=tracked;return tracked;
   }
   private async coalescedSync(trigger: 'AUTO' | 'MANUAL'): Promise<GoogleCloudStatus> {
-    this.manualRequested=trigger==='MANUAL';this.autoCooldownSkipped=false;
+    this.manualRequested=trigger==='MANUAL';this.autoShortCircuit=false;
     const revision=this.localRevision;
     const first=await this.syncImpl(trigger);
-    if(this.autoCooldownSkipped && this.manualRequested) return this.syncImpl('MANUAL');
+    if(this.autoShortCircuit && this.manualRequested) return this.syncImpl('MANUAL');
     // Exactly one follow-up absorbs new durable revisions. Continuing writes remain pending for the next
     // pause/reconnect/result/manual trigger; request storms cannot create an unbounded promise queue.
     if(this.localRevision!==revision && ['IDLE','PENDING'].includes(first.phase) && !this.nextRetryAt()) return this.syncImpl(this.manualRequested ? 'MANUAL':trigger);
@@ -237,7 +275,7 @@ export class GoogleCloudService {
       const state = await this.readState(playerId);
       this.retryUntil=state.retry_until ? Date.parse(state.retry_until) : 0;
       if(this.retryUntil>this.time.nowMs() && (state.retry_mandatory===1 || trigger==='AUTO' && !this.manualRequested)) {
-        this.autoCooldownSkipped=state.retry_mandatory!==1;
+        this.autoShortCircuit=state.retry_mandatory!==1;
         this.set({ phase:'PENDING',pending:batch.length,savedAt:state.cloud_saved_at,sheetUrl:state.sheet_id ? `https://docs.google.com/spreadsheets/d/${state.sheet_id}/edit` : null,
           message:'Google is busy. Your games are saved on this phone; cloud saving will retry shortly.',conflict:undefined });return this.status();
       }
@@ -247,7 +285,18 @@ export class GoogleCloudService {
       try {
         local = await session.capture();
         const localHash = await snapshotHash(local);
-        remote = await this.readRemote(playerId);
+        // An empty outbox alone cannot prove that local progress has not changed.
+        const clean = trigger === 'AUTO' && !this.manualRequested && !batch.length && !this.resolution && !this.conflictHashes
+          && !state.restore_pending && !state.retry_until && !state.retry_attempts && !state.retry_mandatory
+          && state.sheet_id && state.cloud_saved_at && localHash === state.base_hash;
+        const result = await this.readRemote(playerId, clean ? state : undefined);
+        if (result === 'unchanged') {
+          this.autoShortCircuit = true;
+          const remaining = await this.pending(playerId);
+          this.set({ phase: remaining ? 'PENDING' : 'IDLE', pending: remaining });
+          return this.status();
+        }
+        remote = result;
         const remoteHash = remote ? await snapshotHash(remote.envelope.snapshot) : null;
         // These matching hashes mean no remote user rows will be applied. Changed remote state still
         // receives full schema/FK/legal-position validation before any pull or conflict choice.
@@ -281,6 +330,9 @@ export class GoogleCloudService {
         if (shouldWrite) { const saved = await this.writeRemote(envelope, state, remote); state.file_id = saved.id; state.etag = saved.etag; }
         else if (remote) { state.file_id = remote.id; state.etag = remote.etag; }
         state.base_hash = acceptedHash; state.cloud_saved_at = accepted.savedAt;
+        // A crash or a failed log write must force the next check to repair Sheets.
+        const completedEtag = state.etag;
+        state.etag = null;
         await this.saveState(playerId, state); // Drive may be saved even if Sheets subsequently fails; outbox stays pending.
         if (!state.sheet_id) {
           const sheets = await this.files(`mimeType = '${SHEET_MIME}' and name = 'Chess Instinct Log'`);
@@ -294,6 +346,7 @@ export class GoogleCloudService {
           for (const [gameId, rating] of Object.entries(gameRatings)) await tx.run('INSERT OR IGNORE INTO cloud_game_log(player_id,game_id,rating_after,recorded_at) VALUES(?,?,?,?)', [playerId, gameId, rating, accepted.savedAt]);
         });
         this.conflictHashes = null;
+        state.etag = completedEtag;
         state.retry_until=null;state.retry_mandatory=0;state.retry_attempts=0;state.restore_pending=0;this.retryUntil=0;
         await this.saveState(playerId,state);
         const remaining = await this.pending(playerId);

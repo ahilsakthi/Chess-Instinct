@@ -62,6 +62,7 @@ class GoogleAuthPlugin : Plugin() {
     private val consentInFlight = AtomicBoolean(false)
     private val generation = AtomicInteger(0)
     private val connections = Collections.synchronizedSet(mutableSetOf<HttpURLConnection>())
+    private val transfers by lazy { GoogleTransfers(context.cacheDir) }
     private var signal: CancellationSignal? = null
     private var signInCall: PluginCall? = null
     private var authorizationComplete: ((AuthorizationResult) -> Unit)? = null
@@ -109,6 +110,7 @@ class GoogleAuthPlugin : Plugin() {
         if (consentInFlight.get() || !signingIn.compareAndSet(false, true)) { call.reject("Google sign-in is already open", "GOOGLE_BUSY"); return }
         signInCall = call
         val attempt = generation.incrementAndGet()
+        transfers.close()
         signal = CancellationSignal()
         val random = ByteArray(32).also { SecureRandom().nextBytes(it) }
         val nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(random)
@@ -245,6 +247,7 @@ class GoogleAuthPlugin : Plugin() {
 
     @PluginMethod fun signOut(call: PluginCall) {
         generation.incrementAndGet(); signal?.cancel(); finishSignInError("Google sign-in was cancelled", "GOOGLE_CANCELLED")
+        transfers.close()
         synchronized(connections) { connections.toList().forEach { it.disconnect() }; connections.clear() }
         SecureStore.remove(context, ACCOUNT_KEY)
         credentialManager.clearCredentialStateAsync(ClearCredentialStateRequest(), null, ContextCompat.getMainExecutor(context), object : CredentialManagerCallback<Void?, ClearCredentialException> {
@@ -263,6 +266,45 @@ class GoogleAuthPlugin : Plugin() {
         return token
     }
 
+    private fun transferJob(call: PluginCall, work: (Int) -> JSObject) {
+        val attempt = generation.get()
+        executor.execute {
+            try {
+                check(!signingIn.get() && generation.get() == attempt)
+                val result = work(attempt)
+                if (generation.get() != attempt) {
+                    result.getString("id")?.let { transfers.release(it) }
+                    error("Account changed")
+                }
+                call.resolve(result)
+            } catch (_: Exception) {
+                call.reject("Could not transfer this save. Try again.", "GOOGLE_TRANSFER_FAILED")
+            }
+        }
+    }
+
+    @PluginMethod fun beginTransfer(call: PluginCall) = transferJob(call) { attempt ->
+        check(cachedProfile() != null)
+        JSObject().apply { put("id", transfers.begin(attempt)) }
+    }
+
+    @PluginMethod fun appendTransfer(call: PluginCall) = transferJob(call) { attempt ->
+        val transfer = transfers.get(requireNotNull(call.getString("id")), attempt)
+        transfer.append(requireNotNull(call.getInt("index")), requireNotNull(call.getString("chunk")))
+        JSObject()
+    }
+
+    @PluginMethod fun readTransfer(call: PluginCall) = transferJob(call) { attempt ->
+        val transfer = transfers.get(requireNotNull(call.getString("id")), attempt)
+        val (chunk, done) = transfer.read(requireNotNull(call.getInt("index")))
+        JSObject().apply { put("chunk", chunk); put("done", done) }
+    }
+
+    @PluginMethod fun closeTransfer(call: PluginCall) {
+        transfers.release(call.getString("id") ?: "")
+        call.resolve()
+    }
+
     @PluginMethod fun request(call: PluginCall) {
         val rawUrl = call.getString("url") ?: ""
         val url = GoogleUrlPolicy.parseAllowed(rawUrl)
@@ -273,33 +315,44 @@ class GoogleAuthPlugin : Plugin() {
         while (iterator.hasNext()) {
             val name = iterator.next()
             val value = headers.optString(name)
-            if (name.lowercase() !in setOf("accept", "content-type", "if-match") || value.contains('\r') || value.contains('\n')) { call.reject("This Google request is not allowed", "BAD_ARGS"); return }
+            if (name.lowercase() !in setOf("accept", "content-type", "if-match", "if-none-match") || value.contains('\r') || value.contains('\n')) { call.reject("This Google request is not allowed", "BAD_ARGS"); return }
             safeHeaders[name] = value
         }
         if (url == null || method !in setOf("GET", "POST", "PATCH", "PUT") || signingIn.get()) { call.reject("This Google request is not allowed now", "BAD_ARGS"); return }
+        val attempt = generation.get()
         val profile = cachedProfile()
         if (profile == null) { call.reject("Sign in to save your games", "GOOGLE_SIGNED_OUT"); return }
         val body = call.getString("body")
-        val attempt = generation.get()
+        val id = call.getString("transferId")
         executor.execute {
             try {
+                val transfer = id?.let { transfers.get(it, attempt) }
+                if (transfer != null) {
+                    require(body == null)
+                    transfer.start()
+                    require(method != "GET" || transfer.uploadBytes == 0L)
+                }
                 var token = tokenFor(profile, attempt)
-                var response = http(url, method, safeHeaders, body, token, attempt)
+                var response = http(url, method, safeHeaders, body, token, attempt, transfer)
                 if (response.getInteger("status") == 401) {
                     Tasks.await(authorizationClient.clearToken(ClearTokenRequest.builder().setToken(token).build()), 30, TimeUnit.SECONDS)
                     token = tokenFor(profile, attempt) // SDK refresh, once; no backend code or refresh token enters the app.
-                    response = http(url, method, safeHeaders, body, token, attempt)
+                    response = http(url, method, safeHeaders, body, token, attempt, transfer)
                 }
                 check(attempt == generation.get()) { "Account changed" }
+                transfer?.ready()
                 call.resolve(response)
-            } catch (_: Exception) { call.reject("Google could not finish saving. Your games are still on this phone. Try again, or sign in again if permission changed.", "GOOGLE_REQUEST_FAILED") }
+            } catch (_: Exception) {
+                if (id != null) transfers.release(id)
+                call.reject("Google could not finish saving. Your games are still on this phone. Try again, or sign in again if permission changed.", "GOOGLE_REQUEST_FAILED")
+            }
         }
     }
 
-    private fun http(initial: URL, method: String, headers: Map<String, String>, body: String?, token: String, attempt: Int): JSObject {
+    private fun http(initial: URL, method: String, headers: Map<String, String>, body: String?, token: String, attempt: Int, transfer: GoogleTransfer?): JSObject {
         var url = initial
         val encodedBody = body?.toByteArray(StandardCharsets.UTF_8)
-        require((encodedBody?.size ?: 0) <= MAX_BYTES) { "Save is too large" }
+        require((encodedBody?.size ?: 0) <= INLINE_LIMIT) { "Use a transfer for large saves" }
         for (redirect in 0..5) {
             check(attempt == generation.get()) { "Account changed" }
             val connection = url.openConnection() as HttpURLConnection
@@ -311,22 +364,40 @@ class GoogleAuthPlugin : Plugin() {
             connection.setRequestProperty("Authorization", "Bearer $token")
             connection.setRequestProperty("Accept-Encoding", "identity")
             try {
-                if (encodedBody != null && method != "GET") { connection.doOutput = true; connection.setFixedLengthStreamingMode(encodedBody.size); connection.outputStream.use { it.write(encodedBody) } }
+                if (transfer != null && transfer.uploadBytes > 0) {
+                    connection.doOutput = true
+                    connection.setFixedLengthStreamingMode(transfer.uploadBytes)
+                    connection.outputStream.use { transfer.send(it) }
+                } else if (encodedBody != null && method != "GET") {
+                    connection.doOutput = true
+                    connection.setFixedLengthStreamingMode(encodedBody.size)
+                    connection.outputStream.use { it.write(encodedBody) }
+                }
                 val status = connection.responseCode
                 if (status in setOf(301, 302, 303, 307, 308)) {
                     require(redirect < 5 && (method == "GET" || status == 307 || status == 308)) { "Unexpected redirect" }
                     url = GoogleUrlPolicy.resolveRedirect(url, connection.getHeaderField("Location") ?: "") ?: throw IllegalArgumentException("Redirect not allowed")
                     continue
                 }
-                val output = ByteArrayOutputStream()
-                val input = if (status >= 400) connection.errorStream else connection.inputStream
-                input?.use { stream ->
-                    val buffer = ByteArray(64 * 1024)
-                    while (true) { val count = stream.read(buffer); if (count < 0) break; require(output.size().toLong() + count <= MAX_BYTES) { "Response too large" }; output.write(buffer, 0, count) }
+                val input = when {
+                    status == 304 || status == 204 -> null
+                    status >= 400 -> connection.errorStream
+                    else -> connection.inputStream
                 }
                 val responseHeaders = JSObject()
                 for (name in listOf("ETag", "Content-Type", "Retry-After")) connection.getHeaderField(name)?.let { responseHeaders.put(name.lowercase(), it) }
-                return JSObject().apply { put("status", status); put("headers", responseHeaders); put("body", output.toString(StandardCharsets.UTF_8.name())) }
+                return JSObject().apply {
+                    put("status", status)
+                    put("headers", responseHeaders)
+                    if (transfer != null) {
+                        put("responseBytes", input.use { transfer.receive(it) })
+                        put("body", "")
+                    } else {
+                        val output = ByteArrayOutputStream()
+                        input.use { GoogleTransfer.copyBounded(it, output, INLINE_LIMIT) }
+                        put("body", output.toString(StandardCharsets.UTF_8.name()))
+                    }
+                }
             } finally { connections.remove(connection); connection.disconnect() }
         }
         throw IllegalArgumentException("Too many redirects")
@@ -334,6 +405,7 @@ class GoogleAuthPlugin : Plugin() {
 
     override fun handleOnDestroy() {
         generation.incrementAndGet(); signal?.cancel(); finishSignInError("The sign-in screen closed. Please try again.", "GOOGLE_CANCELLED")
+        transfers.close()
         synchronized(connections) { connections.toList().forEach { it.disconnect() }; connections.clear() }
         executor.shutdownNow()
         super.handleOnDestroy()
@@ -348,7 +420,7 @@ class GoogleAuthPlugin : Plugin() {
         const val WEB_CLIENT_ID = "1025930961394-vsq1fqn0pq93c9c7qv75v9pslgj49cjo.apps.googleusercontent.com"
         const val DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
         private const val ACCOUNT_KEY = "google_account"
-        private const val MAX_BYTES = 200L * 1024 * 1024 // Same explicit upper file bound as the existing complete local backup bridge.
+        private const val INLINE_LIMIT = 1024L * 1024 // Older callers may still send small direct requests.
     }
 }
 

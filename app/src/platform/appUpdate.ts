@@ -196,6 +196,29 @@ export type UpdateCheckResult =
 
 const unknown = (reason: UpdateUnknownReason): UpdateCheckResult => ({ status: 'unknown', available: false, reason });
 
+// The Play button can join this check. Budget the entire metadata lookup,
+// including redirects, checksum and pinned-tag retries, not the APK download.
+// Native connect/read timeouts alone don't bound DNS or an unresponsive bridge.
+const METADATA_BUDGET_MS = 4_000;
+function metadataClient(http: HttpClient): HttpClient {
+  const deadline = Date.now() + METADATA_BUDGET_MS;
+  return {
+    async request(req) {
+      const remaining = Math.min(METADATA_BUDGET_MS, deadline - Date.now());
+      if (remaining <= 0) throw new Error('Update check timed out');
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          http.request({ ...req, timeoutMs: remaining }),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('Update check timed out')), remaining);
+          }),
+        ]);
+      } finally { clearTimeout(timer); }
+    },
+  };
+}
+
 /**
  * One read-only GET of the latest release plus (only if newer) one GET of SHA256SUMS.txt. Never throws: offline,
  * rate limit (403/429), malformed data or a missing hash all yield `unknown` and the app carries on.
@@ -206,11 +229,12 @@ export async function checkForUpdate(
   device: { sdk: number | null } = { sdk: androidSdkFromUserAgent(typeof navigator === 'undefined' ? null : navigator.userAgent) },
   requiredVersion = 0,
 ): Promise<UpdateCheckResult> {
-  const latest = await readRelease(http, installed, device, requiredVersion);
+  const metadata = metadataClient(http);
+  const latest = await readRelease(metadata, installed, device, requiredVersion);
   if (latest.status !== 'needs-newer-android' || requiredVersion <= installed.versionCode) return latest;
   // The newer build may exclude this phone. Revalidate its previously confirmed compatible build.
   const tag = ['v' + Math.floor(requiredVersion / 1_000_000), Math.floor(requiredVersion / 1000) % 1000, requiredVersion % 1000].join('.');
-  const pinned = await readRelease(http, installed, device, requiredVersion, tag);
+  const pinned = await readRelease(metadata, installed, device, requiredVersion, tag);
   if (pinned.status === 'unknown' && pinned.reason === 'no-release') return latest;
   return pinned;
 }
@@ -222,7 +246,7 @@ async function readRelease(
   const url = tag ? LATEST_RELEASE_URL.replace(/latest$/, 'tags/' + tag) : LATEST_RELEASE_URL;
   let json: unknown;
   try {
-    const res = await http.request({ method: 'GET', url, headers: { Accept: 'application/vnd.github+json' }, timeoutMs: 15_000 });
+    const res = await http.request({ method: 'GET', url, headers: { Accept: 'application/vnd.github+json' } });
     if (res.status === 403 || res.status === 429) return unknown('rate-limited');
     if (res.status === 404) return unknown('no-release');
     if (res.status !== 200) return unknown('http-error');
@@ -244,7 +268,7 @@ async function readRelease(
   }
   let sha: string | null = null;
   try {
-    const res = await http.request({ method: 'GET', url: offer.sumsUrl, timeoutMs: 15_000 });
+    const res = await http.request({ method: 'GET', url: offer.sumsUrl });
     if (res.status === 200) sha = parseSha256Sums(res.body, apkAssetName(offer.versionName));
     else if (res.status === 403 || res.status === 429) return unknown('rate-limited');
   } catch {

@@ -42,11 +42,12 @@ it('authenticates live editor writes and queues each durable edit for Google whi
     async analyse(fen, limits) { return { fen, depth: limits.depth ?? 4, engine: 'STOCKFISH_WASM', engineVersion: 'editor-test',
       lines: [{ cp: 0, mate: null, depth: limits.depth ?? 4, multipv: 1, moves: [firstLegal(fen)] }] }; } };
   let googleUnavailable = false;
+  let failedRequests = 0;
   const handle = await createRealServices({ db, time, ids, engine: new EngineBridge({ wasm: async () => engine }), secrets: new MemorySecretStore(),
     http: { async request() { throw new Error('No Lichess network in this test'); } }, connectivity: { async isOnline() { return true; } },
     openBytes: (bytes) => openSqlJsDb(bytes), createTempDb: (bytes) => openSqlJsDb(bytes),
     googleAuth: { async signIn() { return { subject: 'test-editor', name: 'Player' }; }, async restore() { return null; }, async signOut() {},
-      request: (request) => { if (googleUnavailable) throw new Error('Google connection failed'); return server.request(request); } },
+      request: (request) => { if (googleUnavailable) { failedRequests++; throw new Error('Google connection failed'); } return server.request(request); } },
     analyseOnStart: false, maintenanceOnStart: false, seedDefaultSets: false, seedContent: async () => undefined,
     timers: { setInterval: () => 0, clearInterval: () => undefined } });
   try {
@@ -64,6 +65,9 @@ it('authenticates live editor writes and queues each durable edit for Google whi
     await api.pruneLeaf!(rep, node.id);
     expect(await api.tree!(rep)).toEqual([]);
     expect(await db.all('SELECT operation_key, revision FROM cloud_outbox')).toEqual([{ operation_key: 'save', revision: 4 }]);
+    expect(failedRequests).toBe(0);
+    await handle.idle();
+    expect(failedRequests).toBe(1);
   } finally {
     await handle.idle();
     handle.dispose();
