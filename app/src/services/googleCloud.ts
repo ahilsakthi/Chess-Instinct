@@ -84,10 +84,28 @@ export class GoogleCloudService {
   private resolving = false;
   private manualRequested = false;
   private autoShortCircuit = false;
+  private historyWarning?: { message: string; unsubscribe: () => void };
   private conflictHashes: { phone: string; cloud: string } | null = null;
   private resolution: ({ choice: 'PHONE' | 'CLOUD' } & { phone: string; cloud: string }) | null = null;
   constructor(private readonly deps: GoogleCloudServiceDeps) { this.time = deps.time ?? systemTime; this.ids = deps.ids ?? cryptoIds; }
-  status(): GoogleCloudStatus { return structuredClone(this.state); }
+  status(): GoogleCloudStatus {
+    const status = structuredClone(this.state);
+    if (this.historyWarning) status.message = this.historyWarning.message;
+    return status;
+  }
+  private clearHistoryWarning(): void {
+    this.historyWarning?.unsubscribe();
+    this.historyWarning = undefined;
+  }
+  private warnAboutHistory(playerId: string, message: string): void {
+    this.clearHistoryWarning();
+    const unsubscribe = this.deps.accounts.subscribe(account => {
+      if (account?.playerId === playerId) return;
+      this.clearHistoryWarning();
+      this.set({ phase: account ? 'PENDING' : 'SIGNED_OUT', pending: 0, savedAt: null, sheetUrl: null, message: undefined, conflict: undefined });
+    });
+    this.historyWarning = { message, unsubscribe };
+  }
   /** Root schedules at most one background retry; deadlines are also persisted per account across restarts. */
   nextRetryAt(): string | null { return this.retryUntil>this.time.nowMs() ? new Date(this.retryUntil).toISOString() : null; }
   subscribe(listener: (status: GoogleCloudStatus) => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
@@ -334,6 +352,7 @@ export class GoogleCloudService {
           && !state.restore_pending && !state.retry_until && !state.retry_attempts && !state.retry_mandatory
           && state.sheet_id && state.cloud_saved_at && localHash === state.base_hash;
         const result = await this.readRemote(playerId, state.file_id, clean ? state : undefined);
+        this.clearHistoryWarning();
         if (result === 'unchanged') {
           this.autoShortCircuit = true;
           const remaining = await this.pending(playerId);
@@ -408,6 +427,7 @@ export class GoogleCloudService {
           this.conflict(local, remote.envelope.snapshot, await snapshotHash(local), await snapshotHash(remote.envelope.snapshot));
           this.set({ message: 'Another phone just saved. Check both copies before choosing.' }); return this.status();
         }
+        if (error instanceof SaveHistoryError) this.warnAboutHistory(playerId,error.message);
         const first = batch[0];
         state.retry_attempts=Math.min(state.retry_attempts+1,31);
         // After three transient failures back off full snapshots to 1–15 minutes.

@@ -69,6 +69,9 @@ it('keeps complete immutable saves without tags, retries a lost response once an
     const partial=await cloud.sync({trigger:'AUTO'});
     expect(partial.phase).toBe('ERROR');
     expect(partial.message).toMatch(/Drive.*Trash/i);
+    await cloud.enqueueSave('EDIT');
+    expect(cloud.status().message).toBe(partial.message);
+    expect((await cloud.sync({trigger:'AUTO'})).message).toBe(partial.message);
     expect(await f.db.get('SELECT calibrated_rating FROM player_profile WHERE id=1')).toEqual({calibrated_rating:1777});
     f.server.files.delete(older!.id);
     expect((await cloud.sync()).phase).toBe('ERROR');
@@ -76,12 +79,15 @@ it('keeps complete immutable saves without tags, retries a lost response once an
     f.server.files.set(older!.id,older!);
     f.server.files.set(confirmed!.id,confirmed!);
     expect((await cloud.sync()).phase).toBe('IDLE');
+    expect(cloud.status().message).toBeUndefined();
     await f.db.run('UPDATE player_profile SET calibrated_rating=1800 WHERE id=1');
     fork=true;
     expect((await cloud.sync()).phase).toBe('ERROR');
     expect(cloud.status().message).toMatch(/both copies/i);
     expect((await cloud.sync()).phase).toBe('ERROR');
     expect(saves()).toHaveLength(4);expect(patches).toBe(0);
+    await f.accounts.signOut();
+    expect(cloud.status().message).toBeUndefined();
   } finally { await f.db.close(); }
 });
 
