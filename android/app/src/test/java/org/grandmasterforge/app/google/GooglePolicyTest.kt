@@ -4,6 +4,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class GooglePolicyTest {
+    @Test fun onlyMissingCredentialsCanOpenAnAlternateGooglePicker() {
+        assertTrue(needsGooglePicker(androidx.credentials.exceptions.NoCredentialException("missing")))
+        assertFalse(needsGooglePicker(androidx.credentials.exceptions.NoCredentialException("Developer console is not set up correctly")))
+        assertFalse(needsGooglePicker(androidx.credentials.exceptions.GetCredentialCancellationException("cancelled")))
+        assertFalse(needsGooglePicker(androidx.credentials.exceptions.GetCredentialInterruptedException("interrupted")))
+        assertFalse(needsGooglePicker(androidx.credentials.exceptions.GetCredentialUnknownException("unknown")))
+    }
     @Test fun credentialErrorsAreDistinctAndDoNotExposeProviderText() {
         val errors = listOf(
             androidx.credentials.exceptions.GetCredentialCancellationException("private"),

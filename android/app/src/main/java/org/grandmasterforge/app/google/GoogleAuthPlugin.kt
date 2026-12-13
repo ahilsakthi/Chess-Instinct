@@ -28,6 +28,7 @@ import com.getcapacitor.annotation.CapacitorPlugin
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.ClearTokenRequest
+import com.google.android.gms.auth.api.identity.GetSignInIntentRequest
 import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.common.api.Scope
 import com.google.android.gms.tasks.Tasks
@@ -65,10 +66,31 @@ class GoogleAuthPlugin : Plugin() {
     private var signInCall: PluginCall? = null
     private var authorizationComplete: ((AuthorizationResult) -> Unit)? = null
     private lateinit var authorizationLauncher: ActivityResultLauncher<IntentSenderRequest>
+    private lateinit var pickerLauncher: ActivityResultLauncher<IntentSenderRequest>
+    private var pendingPicker: Pair<Int, String>? = null
     private val credentialManager by lazy { CredentialManager.create(context) }
     private val authorizationClient by lazy { Identity.getAuthorizationClient(activity) }
 
     override fun load() {
+        pickerLauncher = bridge.registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+            val pending = pendingPicker ?: return@registerForActivityResult
+            pendingPicker = null
+            consentInFlight.set(false)
+            val (attempt, nonce) = pending
+            if (attempt != generation.get() || !signingIn.get()) return@registerForActivityResult
+            val data = result.data
+            if (result.resultCode != Activity.RESULT_OK || data == null) {
+                finishSignInError("Sign-in closed. Try again.", "GOOGLE_CANCELLED")
+                return@registerForActivityResult
+            }
+            try {
+                val google = Identity.getSignInClient(activity).getSignInCredentialFromIntent(data)
+                verifyIdentity(attempt, nonce, requireNotNull(google.googleIdToken), google.id,
+                    google.displayName, google.profilePictureUri?.toString())
+            } catch (_: Exception) {
+                finishSignInError("Google did not return an account", "GOOGLE_IDENTITY_FAILED")
+            }
+        }
         authorizationLauncher = bridge.registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
             consentInFlight.set(false)
             val callback = authorizationComplete
@@ -94,31 +116,74 @@ class GoogleAuthPlugin : Plugin() {
         val request = GetCredentialRequest.Builder().addCredentialOption(option).build()
         activity.runOnUiThread {
             credentialManager.getCredentialAsync(activity, request, signal, ContextCompat.getMainExecutor(context), object : CredentialManagerCallback<GetCredentialResponse, GetCredentialException> {
-                override fun onError(e: GetCredentialException) { if (attempt == generation.get()) credentialFailure(e).let { (message, code) -> finishSignInError(message, code) } }
+                override fun onError(e: GetCredentialException) {
+                    if (attempt != generation.get() || !signingIn.get()) return
+                    if (needsGooglePicker(e)) openGooglePicker(attempt, nonce)
+                    else credentialFailure(e).let { (message, code) -> finishSignInError(message, code) }
+                }
                 override fun onResult(result: GetCredentialResponse) {
                     if (attempt != generation.get()) return
                     val credential = result.credential
                     if (credential !is CustomCredential || credential.type != GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                         finishSignInError("Google did not return an account", "GOOGLE_IDENTITY_FAILED"); return
                     }
-                    executor.execute {
-                        try {
-                            val google = GoogleIdTokenCredential.createFrom(credential.data)
-                            val claims = GoogleIdTokenVerifier.verify(google.idToken, WEB_CLIENT_ID, nonce)
-                            require(claims.getString("email").equals(google.id, ignoreCase = true)) { "Google account did not match" }
-                            val profile = JSObject().apply {
-                                put("subject", claims.getString("sub"))
-                                put("email", claims.getString("email"))
-                                put("name", google.displayName ?: claims.optString("name").ifBlank { "Player" })
-                                val picture = google.profilePictureUri?.toString() ?: claims.optString("picture")
-                                if (safePhoto(picture)) put("photoUrl", picture)
-                            }
-                            if (attempt != generation.get()) return@execute
-                            activity.runOnUiThread { authorizeSignIn(profile, attempt) }
-                        } catch (_: Exception) { if (attempt == generation.get()) finishSignInError("Google could not check this account. Please try again when you are online.", "GOOGLE_IDENTITY_FAILED") }
+                    try {
+                        val google = GoogleIdTokenCredential.createFrom(credential.data)
+                        verifyIdentity(attempt, nonce, google.idToken, google.id, google.displayName, google.profilePictureUri?.toString())
+                    } catch (_: Exception) {
+                        finishSignInError("Google did not return an account", "GOOGLE_IDENTITY_FAILED")
                     }
                 }
             })
+        }
+    }
+
+    // Older Play services may expose only passwords and passkeys to Credential Manager.
+    private fun openGooglePicker(attempt: Int, nonce: String) {
+        fun failed() {
+            if (attempt == generation.get() && signingIn.get()) {
+                finishSignInError("Google couldn’t open sign-in. Check Google Play services.", "GOOGLE_PROVIDER_UNAVAILABLE")
+            }
+        }
+        try {
+            val request = GetSignInIntentRequest.builder().setServerClientId(WEB_CLIENT_ID).setNonce(nonce).build()
+            Identity.getSignInClient(activity).getSignInIntent(request)
+                .addOnCanceledListener { cancelCurrentAttempt(attempt) }
+                .addOnFailureListener { failed() }
+                .addOnSuccessListener { pending ->
+                    if (attempt != generation.get() || !signingIn.get()) return@addOnSuccessListener
+                    pendingPicker = attempt to nonce
+                    consentInFlight.set(true)
+                    try { pickerLauncher.launch(IntentSenderRequest.Builder(pending.intentSender).build()) }
+                    catch (_: Exception) { pendingPicker = null; consentInFlight.set(false); failed() }
+                }
+        } catch (_: Exception) { failed() }
+    }
+
+    // A cancelled Play services Task skips both the success and failure listeners.
+    private fun cancelCurrentAttempt(attempt: Int) {
+        if (attempt == generation.get() && signingIn.get()) {
+            finishSignInError("Sign-in closed. Try again.", "GOOGLE_CANCELLED")
+        }
+    }
+
+    private fun verifyIdentity(attempt: Int, nonce: String, token: String, email: String, name: String?, photo: String?) {
+        executor.execute {
+            if (attempt != generation.get()) return@execute
+            try {
+                val claims = GoogleIdTokenVerifier.verify(token, WEB_CLIENT_ID, nonce)
+                require(claims.getString("email").equals(email, ignoreCase = true)) { "Google account did not match" }
+                val profile = JSObject().apply {
+                    put("subject", claims.getString("sub"))
+                    put("email", claims.getString("email"))
+                    put("name", name ?: claims.optString("name").ifBlank { "Player" })
+                    val picture = photo ?: claims.optString("picture")
+                    if (safePhoto(picture)) put("photoUrl", picture)
+                }
+                activity.runOnUiThread { authorizeSignIn(profile, attempt) }
+            } catch (_: Exception) {
+                if (attempt == generation.get()) finishSignInError("Google could not check this account. Please try again when you are online.", "GOOGLE_IDENTITY_FAILED")
+            }
         }
     }
 
@@ -131,6 +196,7 @@ class GoogleAuthPlugin : Plugin() {
     private fun authorizeSignIn(profile: JSObject, attempt: Int) {
         if (attempt != generation.get()) return
         authorizationClient.authorize(authorizationRequest(requireNotNull(profile.getString("email"))))
+            .addOnCanceledListener { cancelCurrentAttempt(attempt) }
             .addOnSuccessListener { result ->
                 if (attempt != generation.get()) return@addOnSuccessListener
                 if (result.hasResolution()) {
@@ -285,6 +351,9 @@ class GoogleAuthPlugin : Plugin() {
         private const val MAX_BYTES = 200L * 1024 * 1024 // Same explicit upper file bound as the existing complete local backup bridge.
     }
 }
+
+internal fun needsGooglePicker(error: GetCredentialException): Boolean =
+    error is NoCredentialException && credentialFailure(error).second == "GOOGLE_NO_ACCOUNT"
 
 // Never send provider diagnostics or account information to the WebView.
 internal fun credentialFailure(error: GetCredentialException): Pair<String, String> = when {
