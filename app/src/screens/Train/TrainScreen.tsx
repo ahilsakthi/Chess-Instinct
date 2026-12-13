@@ -36,6 +36,9 @@ export function TrainScreen() {
   const due = d.data?.due ?? null;
   const topTheme = due && due.length ? plainTheme([...due].sort((a, b) => b.streak - a.streak)[0]!.theme).name.toLowerCase() : null;
   const alerts = d.data?.alerts ?? null;
+  const total = (dueLines ?? 0) + (due?.length ?? 0) + (alerts?.length ?? 0);
+  const incomplete = !d.loading && (dueLines === null || due === null || alerts === null);
+  const reviewCount = d.loading ? '…' : incomplete && !total ? '—' : total;
 
   const openingsNote = dueLines === null
     ? 'Your opening sets could not load. Try the practice list below.'
@@ -72,8 +75,9 @@ export function TrainScreen() {
 
   return (
     <Screen title="Train">
-      <details className="options" open={!!(dueLines || due?.length || alerts?.length) || !!d.error}>
-      <summary>Reviews due{dueLines || due?.length || alerts?.length ? ` · ${(dueLines ?? 0) + (due?.length ?? 0) + (alerts?.length ?? 0)}` : ''}</summary>
+      {/* Keep expansion user-controlled so late counts cannot move the practice buttons. */}
+      <details className="options">
+      <summary><span>Reviews due · {reviewCount}{incomplete && <span role="img" aria-label="Some reviews could not load"> ⚠</span>}</span></summary>
       <ul className="card-grid">
         {card('My openings', openingsNote, dueLines && dueLines > 0 ? 'openings' : null, !!d.loading && !d.data,'srs')}
         {card('After games', afterNote, due && due.length > 0 ? 'tactics' : null, !!d.loading && !d.data,'journal')}

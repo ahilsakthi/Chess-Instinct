@@ -1,4 +1,4 @@
-import { useEffect,useState } from 'react';
+import { useLayoutEffect,useState } from 'react';
 import type { AppSettings } from '../../ui/services';
 import { useServices } from '../../ui/ServicesContext';
 import { errorText } from '../../ui/hooks';
@@ -8,7 +8,8 @@ export function DailyPracticeSettings({ settings,onSaved }: { settings: AppSetti
   const s = useServices(), minutes = settings.dailyMinutes ?? 75;
   const [draft,setDraft] = useState(String(minutes)), [busy,setBusy] = useState(false);
   const [error,setError] = useState<string | null>(null), [saved,setSaved] = useState(false);
-  useEffect(() => { setDraft(String(minutes)); }, [minutes]);
+  // Apply loaded or restored minutes before the first edit can be overwritten.
+  useLayoutEffect(() => { setDraft(String(minutes)); }, [minutes]);
   return <Card title="Daily plan"><form noValidate onSubmit={(e) => {
     e.preventDefault(); setError(null); setSaved(false);
     const value = Number(draft);

@@ -145,6 +145,7 @@ test('BLUE-05 rejected legacy Skip remains visible and shows its error', async (
 test.each([['My openings','openings','srs'],['After games','tactics','journal'],['New ideas','openings','arsenals']])('BLUE-06 %s targets the exact counted legacy data with beginner services enabled',async (label,route,tab) => {
   const s = createDemoServices(); s.practice = {} as NonNullable<typeof s.practice>;
   renderUi(<TrainScreen />, { services: s });
+  fireEvent.click(screen.getByText(/^Reviews due/));
   fireEvent.click(await screen.findByRole('button',{ name: new RegExp(`^${label}`) }));
   expect(useNav.getState().route).toBe(route); expect(useNav.getState().params.tab).toBe(tab);
 });

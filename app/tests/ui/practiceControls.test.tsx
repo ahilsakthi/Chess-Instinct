@@ -64,8 +64,10 @@ test('F052 daily minutes save through Settings and reject an invalid budget',asy
   const s = createDemoServices(), prefs = await s.settings.get();
   s.settings.update = vi.fn(async (patch) => ({ ...prefs,...patch }));
   renderUi(<SettingsScreen />, { services: s });
-  const input = await screen.findByLabelText('Daily plan minutes');
-  fireEvent.change(input,{ target: { value: '14' } }); fireEvent.click(screen.getByRole('button',{ name: 'Save plan time' }));
+  const input = await screen.findByLabelText<HTMLInputElement>('Daily plan minutes');
+  fireEvent.change(input,{ target: { value: '14' } });
+  expect(input.value).toBe('14');
+  fireEvent.click(screen.getByRole('button',{ name: 'Save plan time' }));
   expect(await screen.findByText('Choose a whole number from 15 to 120 minutes.')).toBeTruthy();
   expect(s.settings.update).not.toHaveBeenCalled();
   fireEvent.change(input,{ target: { value: '30' } }); fireEvent.click(screen.getByRole('button',{ name: 'Save plan time' }));
