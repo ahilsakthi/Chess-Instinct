@@ -1,7 +1,10 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import generated from './app/src/generated/content.json';
+import { summarizeSeed, type SeedBundle } from './app/src/data/seedContent';
 export default defineConfig({
   root: 'app',
+  define: { __SEED_SUMMARY__: JSON.stringify(summarizeSeed(generated as unknown as SeedBundle)) },
   plugins: [react(), {
     name: 'preload-first-screen',
     apply: 'build',

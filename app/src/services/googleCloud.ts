@@ -133,7 +133,10 @@ export class GoogleCloudService {
     if ((await this.deps.accounts.current())?.playerId === result.playerId) this.set({ phase: this.state.phase === 'SYNCING' ? 'SYNCING' : 'PENDING', pending: result.pending, message: undefined });
     return result.value;
   }
-  async enqueueSave(_reason: string): Promise<void> { await this.localAccount(async (tx, playerId) => this.enqueue(tx, playerId, 'save')); }
+  async enqueueSave(reason: string): Promise<void> {
+    // A lifecycle checkpoint must survive offline restarts without masking a queued edit.
+    await this.localAccount(async (tx, playerId) => this.enqueue(tx, playerId, reason === 'APP_PAUSE' ? 'pause' : 'save'));
+  }
   /** Commits an account-bound local edit and its save request together, without waiting for Google. */
   async saveLocalEdit<T>(expectedPlayerId: string, edit: (tx: Db) => Promise<T>): Promise<T> {
     return this.localAccount(async (tx, playerId) => {
@@ -342,24 +345,32 @@ export class GoogleCloudService {
         this.set({ phase:'PENDING',pending:batch.length,savedAt:state.cloud_saved_at,sheetUrl:state.sheet_id ? `https://docs.google.com/spreadsheets/d/${state.sheet_id}/edit` : null,
           message:'Google is busy. Your games are saved on this phone; cloud saving will retry shortly.',conflict:undefined });return this.status();
       }
-      this.set({ phase: 'SYNCING', pending: batch.length, savedAt: state.cloud_saved_at, sheetUrl: state.sheet_id ? `https://docs.google.com/spreadsheets/d/${state.sheet_id}/edit` : null, message: undefined, conflict: undefined });
+      const details = { pending: batch.length, savedAt: state.cloud_saved_at, sheetUrl: state.sheet_id ? `https://docs.google.com/spreadsheets/d/${state.sheet_id}/edit` : null, message: undefined, conflict: undefined };
+      const checking = trigger === 'AUTO' && !this.manualRequested && batch.every(item => item.operation_key === 'pause')
+        && !this.resolution && !this.conflictHashes && !state.restore_pending && !state.retry_until
+        && !state.retry_attempts && !state.retry_mandatory && !!state.sheet_id && !!state.cloud_saved_at && !!state.etag;
+      // Do not announce a save while only checking for changes.
+      this.set({ ...details, phase: checking ? 'PENDING' : 'SYNCING' });
       if (!(await this.deps.connectivity.isOnline())) { this.set({ phase: 'OFFLINE', message: 'Offline. Your games will save when the internet comes back.' }); return this.status(); }
       let local: CloudSnapshot | null = null; let remote: RemoteSave | null = null;
       try {
         local = await session.capture();
         const localHash = await snapshotHash(local);
-        // An empty outbox alone cannot prove that local progress has not changed.
-        const clean = trigger === 'AUTO' && !this.manualRequested && !batch.length && !this.resolution && !this.conflictHashes
-          && !state.restore_pending && !state.retry_until && !state.retry_attempts && !state.retry_mandatory
-          && state.sheet_id && state.cloud_saved_at && localHash === state.base_hash;
+        // Even a pause-only outbox cannot prove local progress has not changed.
+        const clean = checking && !this.manualRequested && localHash === state.base_hash;
+        if (checking && !clean) this.set({ phase: 'SYNCING' });
         const result = await this.readRemote(playerId, state.file_id, clean ? state : undefined);
         this.clearHistoryWarning();
         if (result === 'unchanged') {
           this.autoShortCircuit = true;
+          // The only eligible row is the pause checkpoint. A newer revision must stay queued.
+          const checkpoint = batch[0];
+          if (checkpoint) await this.deps.db.run("DELETE FROM cloud_outbox WHERE player_id=? AND operation_key='pause' AND revision=?", [playerId, checkpoint.revision]);
           const remaining = await this.pending(playerId);
           this.set({ phase: remaining ? 'PENDING' : 'IDLE', pending: remaining });
           return this.status();
         }
+        if (clean) this.set({ phase: 'SYNCING' });
         remote = result;
         const remoteHash = remote ? await snapshotHash(remote.envelope.snapshot) : null;
         // These matching hashes mean no remote user rows will be applied. Changed remote state still

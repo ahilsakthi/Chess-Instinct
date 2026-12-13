@@ -13,7 +13,11 @@ function boot(services: AppServices = createDemoServices()) {
   render(<App services={services} />);
   return {
     tab: async (name: string) => { fireEvent.click(within(screen.getByRole('navigation', { name: 'Main' })).getByRole('button', { name })); },
-    tap: async (name: string | RegExp) => { fireEvent.click(await screen.findByRole('button', { name })); },
+    tap: async (name: string | RegExp) => {
+      fireEvent.click(await screen.findByRole('button', { name }));
+      // Vitest transforms a deferred route on first navigation under load.
+      await waitFor(() => expect(screen.queryByText('Opening screen…')).toBeNull(), { timeout: 5000 });
+    },
   };
 }
 

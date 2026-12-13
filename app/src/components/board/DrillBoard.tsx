@@ -122,8 +122,10 @@ export function DrillBoard({ fen, answerFen, playerColor, blind, fading, onAnswe
       {error && <p className="error" role="alert">{error}</p>}
       {pendingLine && !feedback && <button type="button" className="btn" disabled={busy} onClick={() => void retry()}>{busy ? 'Saving answer…' : 'Retry answer'}</button>}
       {feedback && (
-        <div ref={verdict} className={`feedback ${feedback.correct === null ? '' : feedback.correct ? 'ok' : 'bad'}`} role="status">
-          <strong>{feedback.correct === null ? 'Saved.' : feedback.correct ? '✓ Correct' : '✗ Not this time'}</strong> <span>{feedback.text}</span>
+        <div ref={verdict} className={`feedback ${feedback.correct === null ? '' : feedback.correct ? 'ok' : 'bad'}`}>
+          <div role="status">
+            <strong>{feedback.correct === null ? 'Saved.' : feedback.correct ? '✓ Correct' : '✗ Not this time'}</strong> <span>{feedback.text}</span>
+          </div>
           {onNext && <div><button type="button" className="btn btn-primary" onClick={onNext}>{nextLabel}</button></div>}
         </div>
       )}

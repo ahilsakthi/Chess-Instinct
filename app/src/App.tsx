@@ -1,29 +1,20 @@
 // App shell: state-based routing (no router lib), bottom navigation, light/dark theme via CSS variables.
-import { ScreenGuard, safeRenderErrorName } from './components/common/ScreenGuard';
+import { ScreenGuard, ScreenImportError, safeRenderErrorName } from './components/common/ScreenGuard';
 import { AccountBoundary } from './components/account/AccountBoundary';
 import { App as CapacitorApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
-import { useEffect, type ReactElement } from 'react';
+import { useEffect, useState, type ReactElement } from 'react';
+import { Loading } from './components/common/ui';
 import { ServicesProvider, useServices } from './ui/ServicesContext';
 import { useNav, useUi } from './ui/stores';
 import type { AppServices, RouteName } from './ui/services';
 import { PlayScreen } from './screens/Play/PlayScreen';
-import { SpecialGamesScreen } from './screens/Play/SpecialGamesScreen';
 import { TodayScreen } from './screens/Today/TodayScreen';
 import { TrainScreen } from './screens/Train/TrainScreen';
 import { LearnScreen } from './screens/Learn/LearnScreen';
 import { ProgressScreen } from './screens/Progress/ProgressScreen';
-import { OpeningsScreen } from './screens/Openings/OpeningsScreen';
-import { MiddlegameScreen } from './screens/Middlegame/MiddlegameScreen';
-import { TacticsScreen } from './screens/Tactics/TacticsScreen';
-import { EndgamesScreen } from './screens/Endgames/EndgamesScreen';
 import { WarRoomScreen } from './screens/WarRoom/WarRoomScreen';
-import { SettingsScreen } from './screens/Settings/SettingsScreen';
-import { ReviewScreen } from './screens/Review/ReviewScreen';
-import { AnalysisScreen } from './screens/Review/AnalysisScreen';
-import { ResearchScreen } from './screens/Research/ResearchScreen';
-import { PlanScreen } from './screens/Plan/PlanScreen';
-import { CalibrationScreen } from './screens/Calibration/CalibrationScreen';
+import { TacticsScreen } from './screens/Tactics/TacticsScreen';
 import { AboutScreen } from './screens/About/AboutScreen';
 import { UpdateGate } from './screens/Update/UpdateGate';
 import { Icon, type IconName } from './components/common/icons';
@@ -49,7 +40,41 @@ export const PARENT: Partial<Record<RouteName, { tab: RouteName; back?: RouteNam
   about: { tab: 'progress', back: 'settings', label: 'Settings' },
 };
 
-const SCREENS: Record<RouteName, () => ReactElement> = {
+type ScreenComponent = () => ReactElement;
+
+// Keep the main tabs and game recovery synchronous. Cache only successful imports
+// so ScreenGuard can retry a failed load by remounting the route.
+function onDemand(load: () => Promise<ScreenComponent>): ScreenComponent {
+  let cached: ScreenComponent | undefined;
+  return function DeferredScreen() {
+    const [Page, setPage] = useState(() => cached);
+    const [failed, setFailed] = useState(false);
+    useEffect(() => {
+      if (Page) return;
+      let active = true;
+      void load().then((component) => {
+        cached = component;
+        if (active) setPage(() => component);
+      }, () => { if (active) setFailed(true); });
+      return () => { active = false; };
+    }, [Page]);
+    if (failed) throw new ScreenImportError('Screen could not load');
+    return Page ? <Page /> : <Loading what="Opening screen" />;
+  };
+}
+
+const SpecialGamesScreen = onDemand(async () => (await import('./screens/Play/SpecialGamesScreen')).SpecialGamesScreen);
+const OpeningsScreen = onDemand(async () => (await import('./screens/Openings/OpeningsScreen')).OpeningsScreen);
+const MiddlegameScreen = onDemand(async () => (await import('./screens/Middlegame/MiddlegameScreen')).MiddlegameScreen);
+const EndgamesScreen = onDemand(async () => (await import('./screens/Endgames/EndgamesScreen')).EndgamesScreen);
+const SettingsScreen = onDemand(async () => (await import('./screens/Settings/SettingsScreen')).SettingsScreen);
+const ReviewScreen = onDemand(async () => (await import('./screens/Review/ReviewScreen')).ReviewScreen);
+const AnalysisScreen = onDemand(async () => (await import('./screens/Review/AnalysisScreen')).AnalysisScreen);
+const ResearchScreen = onDemand(async () => (await import('./screens/Research/ResearchScreen')).ResearchScreen);
+const PlanScreen = onDemand(async () => (await import('./screens/Plan/PlanScreen')).PlanScreen);
+const CalibrationScreen = onDemand(async () => (await import('./screens/Calibration/CalibrationScreen')).CalibrationScreen);
+
+const SCREENS: Record<RouteName, ScreenComponent> = {
   today: TodayScreen, play: PlayScreen, train: TrainScreen, progress: ProgressScreen,
   learn: LearnScreen,
   analysis: AnalysisScreen,
@@ -132,7 +157,11 @@ function Shell() {
         {parent && !locked && !parent.noBack && (
           <button type="button" className="back-link" onClick={() => go(parent.back ?? parent.tab)}><Icon name="back" />{parent.label}</button>
         )}
-        <ScreenGuard onError={(error) => { void s.reportError?.({ screen: route,action: 'render',message: `Unexpected ${safeRenderErrorName(error)}` }).catch(() => undefined); }}><Current /></ScreenGuard>
+        <ScreenGuard
+          {...(!locked && { onReload: () => { if (!useNav.getState().locked) window.location.reload(); } })}
+          onError={(error) => { void s.reportError?.({ screen: route,action: 'render',message: `Unexpected ${safeRenderErrorName(error)}` }).catch(() => undefined); }}>
+          <Current />
+        </ScreenGuard>
       </main>
       {!locked && (
         <nav className="bottom-nav" aria-label="Main">

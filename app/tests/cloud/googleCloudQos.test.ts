@@ -151,6 +151,88 @@ it('checks metadata when media has no tag, fences mutations, and honours manual 
   } finally { gate.resolve();await f.db.close(); }
 });
 
+it('checks unchanged pause checkpoints without a saving banner or rewriting Sheets, but uploads edits', async () => {
+  const f=await cloudFixture();
+  try {
+    const cloud=new GoogleCloudService({...f,buildNumber:'17'});
+    expect((await cloud.sync()).phase).toBe('IDLE');
+    const request=f.auth.request, phases:string[]=[];
+    let checks=0, sheets=0;
+    f.auth.request=async req=>{
+      if(req.headers?.['If-None-Match']) {
+        checks++;
+        return {status:304,body:'',headers:{}};
+      }
+      if(req.url.includes('sheets.googleapis.com')) sheets++;
+      return request(req);
+    };
+    cloud.subscribe(status=>phases.push(status.phase));
+    await cloud.enqueueSave('APP_PAUSE');
+    expect(await cloud.sync({trigger:'AUTO'})).toMatchObject({phase:'IDLE',pending:0});
+    await cloud.sync({trigger:'AUTO'});
+    expect({checks,sheets}).toEqual({checks:2,sheets:0});
+    expect(phases).not.toContain('SYNCING');
+    await f.db.run('UPDATE player_profile SET calibrated_rating=1777 WHERE id=1');
+    await cloud.enqueueSave('APP_PAUSE');
+    expect((await cloud.sync({trigger:'AUTO'})).phase).toBe('IDLE');
+    expect(JSON.parse(f.server.save()!.body!).snapshot.rating).toBe(1777);
+    expect(phases).toContain('SYNCING');
+    expect(sheets).toBeGreaterThan(0);
+  } finally { await f.db.close(); }
+});
+
+it('preserves newer pause revisions during checks and fully syncs a subsequent edit', async () => {
+  const f=await cloudFixture();
+  try {
+    const cloud=new GoogleCloudService({...f,buildNumber:'17'});
+    await cloud.sync();
+    const request=f.auth.request;
+    let checks=0;
+    f.auth.request=async req=>{
+      if(req.headers?.['If-None-Match']) {
+        checks++;
+        await cloud.enqueueSave('APP_PAUSE');
+        return {status:304,body:'',headers:{}};
+      }
+      return request(req);
+    };
+    await cloud.enqueueSave('APP_PAUSE');
+    expect(await cloud.sync({trigger:'AUTO'})).toMatchObject({phase:'PENDING',pending:1});
+    expect(checks).toBe(2);
+    expect(await f.db.get('SELECT revision FROM cloud_outbox')).toEqual({revision:3});
+    await cloud.enqueueSave('EDIT');
+    expect(await cloud.sync({trigger:'AUTO'})).toMatchObject({phase:'IDLE',pending:0});
+    expect(checks).toBe(2);
+  } finally { await f.db.close(); }
+});
+
+it('uploads an edit committed while a pause checkpoint waits for a Drive 304', async () => {
+  const f=await cloudFixture();
+  try {
+    const cloud=new GoogleCloudService({...f,buildNumber:'17'});
+    const playerId=(await f.accounts.current())!.playerId;
+    expect((await cloud.sync()).phase).toBe('IDLE');
+    expect(JSON.parse(f.server.save()!.body!).snapshot.rating).not.toBe(1777);
+    const request=f.auth.request;
+    let checks=0;
+    f.auth.request=async req=>{
+      if(req.headers?.['If-None-Match']) {
+        checks++;
+        await cloud.saveLocalEdit(playerId, async tx=>{
+          await tx.run('UPDATE player_profile SET calibrated_rating=1777 WHERE id=1');
+        });
+        return {status:304,body:'',headers:{}};
+      }
+      return request(req);
+    };
+    await cloud.enqueueSave('APP_PAUSE');
+    expect(await cloud.sync({trigger:'AUTO'})).toMatchObject({phase:'IDLE',pending:0});
+    expect(checks).toBe(1);
+    expect(JSON.parse(f.server.save()!.body!).snapshot.rating).toBe(1777);
+    expect(await f.db.all('SELECT operation_key FROM cloud_outbox')).toEqual([]);
+  } finally { await f.db.close(); }
+});
+
 it('uses a conditional Drive read only for unchanged automatic checks with a clean outbox', async () => {
   const f=await cloudFixture();
   try {

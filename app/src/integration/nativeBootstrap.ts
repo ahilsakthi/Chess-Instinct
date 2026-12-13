@@ -8,7 +8,6 @@ import stockfishJsUrl from 'stockfish/bin/stockfish-19-lite-single.js?url';
 import stockfishWasmUrl from 'stockfish/bin/stockfish-19-lite-single.wasm?url';
 import { openCapacitorDb } from '../data/capacitorDb';
 import { migrate } from '../data/migrate';
-import { openSqlJsDb } from '../data/sqljsDb';
 import { EngineBridge } from '../engine/engineBridge';
 import { wasmEngineFactory, type WorkerLike } from '../engine/wasmEngine';
 import {
@@ -28,6 +27,13 @@ import { useNav } from '../ui/stores';
 
 const DB_NAME = 'grandmaster_forge';
 const OAUTH_TIMEOUT_MS = 5 * 60_000;
+
+// The live database uses Capacitor SQLite. Load the bundled SQL.js adapter
+// only when a backup or cloud operation actually needs a disposable copy.
+async function openTemporaryDb(bytes?: Uint8Array) {
+  const { openSqlJsDb } = await import('../data/sqljsDb');
+  return openSqlJsDb(bytes, { locateFile: () => sqlWasmUrl });
+}
 
 /** Waits for the OAuth redirect deep link after opening the Lichess authorize page in the system browser. */
 function openAndWaitForRedirect(url: string): Promise<string> {
@@ -87,8 +93,8 @@ export async function createNativeServices(): Promise<{ services: AppServices & 
     },
     buildNumber: `${installed.versionName} (${installed.versionCode})`,
     secrets: createSecretStore(), http: createCapacitorHttpClient(), connectivity: createConnectivity(),
-    openBytes: (bytes) => openSqlJsDb(bytes, { locateFile: () => sqlWasmUrl }),
-    createTempDb: (bytes) => openSqlJsDb(bytes, { locateFile: () => sqlWasmUrl }),
+    openBytes: openTemporaryDb,
+    createTempDb: openTemporaryDb,
     watchLifecycle: (cb) => watchAppLifecycle(cb),
     drainStagedGames, resetBackgroundSync, configureBackgroundSync, setBackgroundSyncCursor,
     notifier: createBackgroundJobNotifier(), // permission request + Cancel / timeout aborts are wired inside createRealServices (H-5)

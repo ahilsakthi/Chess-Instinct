@@ -3,6 +3,8 @@ import { Card, ErrorNote, Loading, Screen } from '../common/ui';
 import { errorText, useAsync, useOnline } from '../../ui/hooks';
 import { useServices } from '../../ui/ServicesContext';
 import { APP_NAME } from '../../shared/branding';
+import { TrainingContentLoadError } from '../../data/seedContent';
+import { useNav } from '../../ui/stores';
 
 // Android can signal WebView connectivity before the native network is ready.
 // Back off over 15 seconds, then leave manual retry available.
@@ -10,8 +12,22 @@ const reconnectDelays = [1000, 2000, 4000, 8000];
 
 /** An account must be restored before mounting any screen that can read player data. */
 export function AccountBoundary({ children }: { children: ReactNode }) {
-  const { account, gameService } = useServices();
+  const { account, gameService, trainingRecovery } = useServices();
   const online = useOnline();
+  const locked = useNav(state => state.locked);
+  const [trainingError, setTrainingError] = useState(trainingRecovery?.message);
+  const [reloadSafe, setReloadSafe] = useState(false);
+  // The navigation lock is set by the board after mounting. Check the game
+  // service first and fail closed when game state is still unknown.
+  useEffect(() => {
+    setReloadSafe(false);
+    if (!trainingError || locked || !trainingRecovery) return;
+    let current = true;
+    void trainingRecovery.gameActive().then(active => {
+      if (current) setReloadSafe(!active);
+    }, () => { if (current) setReloadSafe(false); });
+    return () => { current = false; };
+  }, [trainingError, locked, trainingRecovery]);
   const data = useAsync(async () => account ? account.status() : null, [account, online]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -46,6 +62,7 @@ export function AccountBoundary({ children }: { children: ReactNode }) {
     if (busy) return;
     setBusy(true); setError(null);
     try { await fn(); setLegacyChoice(null); data.reload(); } catch (e) {
+      if (e instanceof TrainingContentLoadError) { setTrainingError(e.message); return; }
       const choice = e as { code?: string; playerId?: string; accountLabel?: string; activeGame?: boolean } | null;
       if (choice?.code === 'LEGACY_ACCOUNT_CHOICE' && choice.playerId && choice.accountLabel) {
         setLegacyChoice({ playerId: choice.playerId, label: choice.accountLabel, changed: !!legacyChoice && legacyChoice.playerId !== choice.playerId, activeGame: choice.activeGame === true });
@@ -57,6 +74,12 @@ export function AccountBoundary({ children }: { children: ReactNode }) {
       }
     } finally { setBusy(false); }
   };
+  // Sign-in can publish the player before catalogue loading completes. Keep the
+  // recovery action visible after that transition, without interrupting a live game.
+  if (trainingError && !locked && (!trainingRecovery || reloadSafe)) return <main className="start-failure" role="alert">
+    <p>{trainingError}</p>
+    <button type="button" className="btn btn-primary" onClick={() => window.location.reload()}>Try again</button>
+  </main>;
   if (data.loading && !data.data) return <main className="start-failure"><Loading what="Opening your account" /></main>;
   if (!data.data || !data.data.player) return <main className="start-failure sign-in">
     <img src="/favicon.svg" alt="" width="64" height="64" />

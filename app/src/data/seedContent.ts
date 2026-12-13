@@ -9,7 +9,6 @@
 //  * middlegame exercises are loaded only when their content item is published;
 //  * tablebase_verified receives ONLY rows that build_content took from a real tablebase MATCH. Endgame positions whose
 //    tablebase check is still pending are never written there, so the curriculum labels them engine/literature-verified.
-import generated from '../generated/content.json';
 import type { Db, TimeSource } from '../shared/platform';
 import { systemTime } from '../shared/platform';
 
@@ -38,7 +37,29 @@ export interface SeedReport {
 }
 
 const SEED_EVENT = 'CONTENT_SEEDED';
-const bundled = generated as unknown as SeedBundle;
+type SeedSummary = Pick<SeedReport, 'generatedAt' | 'contentItems' | 'published' | 'unpublished'>;
+declare const __SEED_SUMMARY__: SeedSummary;
+
+export class TrainingContentLoadError extends Error {
+  constructor() {
+    super('Training could not load. Close Chess Boy and open it again. Your games are safe.');
+  }
+}
+
+async function loadBundle(): Promise<SeedBundle> {
+  try {
+    return (await import('../generated/content.json')).default as unknown as SeedBundle;
+  } catch {
+    throw new TrainingContentLoadError();
+  }
+}
+
+/** Vite embeds only the fields needed to check and report an unchanged install. */
+export function summarizeSeed(bundle: SeedBundle): SeedSummary {
+  const unpublished = bundle.content_items.filter(item => !isPublishable(item)).map(item => item.id);
+  const contentItems = bundle.content_items.length;
+  return { generatedAt: bundle.generated_at, contentItems, published: contentItems - unpublished.length, unpublished };
+}
 
 /** True when the item may be shown in the app (mirrors the content_items CHECK plus the verification gate). */
 export function isPublishable(it: SeedContentItem): boolean {
@@ -62,12 +83,15 @@ const normFen = (fen: string) => fen.trim().split(/\s+/).slice(0, 4).join(' ');
  * intact. Pass `force` to re-apply anyway.
  */
 export async function seedContent(db: Db, opts: { bundle?: SeedBundle; time?: TimeSource; force?: boolean } = {}): Promise<SeedReport> {
-  const bundle = opts.bundle ?? bundled;
+  let bundle = opts.bundle;
+  // Custom catalogues and non-Vite callers must use their own publication totals.
+  const summary = !bundle && typeof __SEED_SUMMARY__ !== 'undefined'
+    ? __SEED_SUMMARY__
+    : summarizeSeed(bundle ??= await loadBundle());
   const time = opts.time ?? systemTime;
-  const publishable = bundle.content_items.filter(isPublishable);
   const report: SeedReport = {
-    generatedAt: bundle.generated_at, skippedUnchanged: false, contentItems: bundle.content_items.length, published: publishable.length,
-    unpublished: bundle.content_items.filter((c) => !isPublishable(c)).map((c) => c.id), middlegameExercises: 0, tablebaseRows: 0, briefingsAttached: 0,
+    ...summary, unpublished: [...summary.unpublished], skippedUnchanged: false,
+    middlegameExercises: 0, tablebaseRows: 0, briefingsAttached: 0,
   };
   if (!opts.force) {
     const last = await db.get<{ detail: string | null; published: number; exercises: number; verified: number }>(
@@ -77,14 +101,15 @@ export async function seedContent(db: Db, opts: { bundle?: SeedBundle; time?: Ti
               (SELECT COUNT(*) FROM tablebase_verified) AS verified`, [SEED_EVENT]);
     let seededAt: string | null = null;
     try { seededAt = last?.detail ? (JSON.parse(last.detail) as { generatedAt?: string }).generatedAt ?? null : null; } catch { seededAt = null; }
-    if (last && seededAt === bundle.generated_at && Number(last.published) === publishable.length) {
+    if (last && seededAt === summary.generatedAt && Number(last.published) === summary.published) {
       report.skippedUnchanged = true;
       report.middlegameExercises = Number(last.exercises);
       report.tablebaseRows = Number(last.verified);
       return report;
     }
   }
-  const publishedIds = new Set(publishable.map((c) => c.id));
+  bundle ??= await loadBundle();
+  const publishedIds = new Set(bundle.content_items.filter(isPublishable).map((c) => c.id));
   await db.transaction(async (db) => {
     // Bound bridge payloads and stay below SQLite's older 999-parameter limit
     // even on the widest (14-column) exercise rows.

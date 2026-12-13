@@ -69,7 +69,13 @@ export class LearningService {
     });
   }
   placement(): PlacementQuestion[] {
-    return QUESTIONS.map((q, i) => ({ id: `placement-${i + 1}`, prompt: q[0], choices: q.slice(1).map((label, n) => ({ id: String(n), label })) }));
+    // Balance the three columns by question weight (19, 18, 18). Keep IDs stable for scoring.
+    const correctSlots = [0, 1, 2, 0, 2, 0, 1, 0, 1, 2];
+    return QUESTIONS.map(([prompt, ...labels], i) => {
+      const choices = labels.map((label, n) => ({ id: String(n), label }));
+      choices.splice(correctSlots[i]!, 0, choices.shift()!);
+      return { id: `placement-${i + 1}`, prompt, choices };
+    });
   }
   async submitPlacement(answers: { questionId: string; answer: string }[]): Promise<{ level: number; score: number }> {
     if (answers.length !== QUESTIONS.length || new Set(answers.map((a) => a.questionId)).size !== QUESTIONS.length

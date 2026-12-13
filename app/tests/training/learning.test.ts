@@ -5,6 +5,19 @@ import { LearningService, LEARNING_LESSONS } from '../../src/domain/learning';
 import { positionFromFen, uciToMove } from '../../src/domain/featureExtractor';
 
 describe('R18 beginner curriculum', () => {
+  it('varies answer positions without changing the answer IDs or weighted scores', async () => {
+    const s = new LearningService({ db: await freshDb(), time: new FakeTime(), ids: seqIds() });
+    const questions = s.placement();
+    expect(s.placement()).toEqual(questions);
+    for (let index = 0; index < 3; index++) {
+      const sameButton = questions.map(q => ({ questionId: q.id, answer: q.choices[index]!.id }));
+      const result = await s.submitPlacement(sameButton);
+      expect(result.score).toBeGreaterThan(0);
+      expect(result.score).toBeLessThan(22);
+    }
+    const correct = questions.map(q => ({ questionId: q.id, answer: q.choices.find(c => c.id === '0')!.id }));
+    expect(await s.submitPlacement(correct)).toEqual({ level: 10, score: 55 });
+  });
   it('ships thirty completable lessons, three per named level, with legal accepted answers', () => {
     expect(LEARNING_LESSONS).toHaveLength(30);
     for (const lesson of LEARNING_LESSONS) {

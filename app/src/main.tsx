@@ -6,6 +6,7 @@ import './styles.css';
 import './styles/v15.css';
 import './styles/board-brand.css';
 import { APP_NAME } from './shared/branding';
+import { TrainingContentLoadError } from './data/seedContent';
 import type { AppServices } from './ui/services';
 import { resolveServices } from './integration/resolveServices';
 
@@ -59,6 +60,14 @@ function showApp(services: AppServices, App: typeof import('./App').App) {
 function startFailed(e: unknown) {
   performance.mark('chess:boot-failed');
   attempts += 1;
+  // A failed module import can stay cached for the lifetime of this WebView document.
+  if (e instanceof TrainingContentLoadError) {
+    root.render(<main className="start-failure" role="alert">
+      <p>{e.message}</p>
+      <button type="button" className="btn btn-primary" onClick={() => window.location.reload()}>Try again</button>
+    </main>);
+    return;
+  }
   root.render(<StartFailure message={e instanceof Error ? e.message : String(e)} attempts={attempts} onRetry={() => boot()} />);
 }
 

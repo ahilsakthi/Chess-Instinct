@@ -53,7 +53,7 @@ import type {
   AppServices, AppSettings, PgnImportSummary, BotGameView, CoachingPause, CreateGameOptions, GameResult, GameSummary, InterruptionReason, LichessStatus, LiveGameView,
   ReviewView, RootCauseLink, SandboxLine, StudySyncView,
 } from '../ui/services';
-import { attachOpeningBriefings, seedContent as seedShippedContent } from '../data/seedContent';
+import { attachOpeningBriefings, seedContent as seedShippedContent, TrainingContentLoadError } from '../data/seedContent';
 import { ensureDefaultArsenals } from '../domain/srsScheduler';
 import { recordCurriculumStart, recordSparringMetrics } from '../domain/endgames';
 import { lineTestBookMove, lineTestFor, recordLineTest } from '../domain/openingsLab';
@@ -277,8 +277,22 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
     if (deps.beginnerFeatures) await seedCompactPuzzleBank(d);
   };
   performance.mark('chess:profile');
+  const BOT_GAME_EVENT = 'LICHESS_BOT_GAME';
+  const openBotStarts = () => db.all<{ id: string; detail: string }>(
+    `SELECT s.id, s.detail FROM audit_log s WHERE s.event = ?
+     AND NOT EXISTS (SELECT 1 FROM audit_log e WHERE e.id = 'botgame-end-' ||
+       CASE WHEN substr(s.id,1,8) = 'botgame-' THEN substr(s.id,9) ELSE s.id END)
+     ORDER BY s.rowid DESC`, [BOT_GAME_EVENT]);
+  let deferredTrainingError: string | undefined;
   if (bootAllowed) {
-    try { await seedEverything(db); } catch { /* content failures leave the database intact and screens can retry */ }
+    try { await seedEverything(db); } catch (error) {
+      if (error instanceof TrainingContentLoadError) {
+        // Game recovery must run before any reload prompt, even on an upgrade.
+        if (!await gamesRepo.getActive() && !(await openBotStarts()).length) throw error;
+        deferredTrainingError = error.message;
+      }
+      // Other content failures leave the database intact and screens can retry.
+    }
   }
   performance.mark('chess:catalogue');
 
@@ -739,7 +753,6 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
   };
   // M-3: the bot game is persisted (start row, one row per move, end row) so that an app restart or a dropped stream can
   // never lift the analysis lock before Lichess confirms the game is over. Rows live in audit_log (no schema change).
-  const BOT_GAME_EVENT = 'LICHESS_BOT_GAME';
   const BOT_GAME_ENDED_EVENT = 'LICHESS_BOT_GAME_ENDED';
   /** Lock key of a start row: legacy rows are `botgame-<gameId>` (key = game id); intent rows are `botgame-intent-<uuid>`. */
   const lockKeyOf = (rowId: string) => rowId.replace(/^botgame-/, '');
@@ -774,11 +787,7 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
   const recoverBotGame = async () => {
     // Exclude closed challenges inside SQLite instead of a bridge round trip
     // per historical game at each launch. Legacy ids may lack the prefix.
-    const starts = await db.all<{ id: string; detail: string }>(
-      `SELECT s.id, s.detail FROM audit_log s WHERE s.event = ?
-       AND NOT EXISTS (SELECT 1 FROM audit_log e WHERE e.id = 'botgame-end-' ||
-         CASE WHEN substr(s.id,1,8) = 'botgame-' THEN substr(s.id,9) ELSE s.id END)
-       ORDER BY s.rowid DESC`, [BOT_GAME_EVENT]);
+    const starts = await openBotStarts();
     type Open = { key: string; lichessGameId: string | null; botName: string; botId: string; initialSec: number; incrementSec: number; startedAtMs: number };
     const open: Open[] = [];
     for (const r of starts) {
@@ -1278,6 +1287,7 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
 
   // ---------------------------------------------------------------- AppServices
   const services: Omit<AppServices, 'files' | 'puzzlePack' | 'syncReminders'> = {
+    trainingRecovery: { message: deferredTrainingError, gameActive: () => gameBlocksInstallation() },
     positionThreats(request) {
       return readOwnedAnalysis({ context: 'Showing opponent threats', signedOut: 'Sign in to see opponent threats.',
         accountChanged: 'The signed-in account changed. Reopen the analysis.', online: true }, async (source) => {

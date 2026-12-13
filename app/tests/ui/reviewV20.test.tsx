@@ -97,7 +97,8 @@ test('finished games open a dedicated board-first self-analysis page', async () 
   renderUi(<App services={s} />);
   fireEvent.click(await screen.findByRole('button', { name: 'Analyse yourself' }));
   expect(await screen.findByRole('heading', { name: 'Your analysis' })).toBeTruthy();
-  expect(screen.getByRole('button', { name: 'Show engine lines' })).toBeTruthy();
+  // The heading also appears while the game is being read.
+  expect(await screen.findByRole('button', { name: 'Show engine lines' })).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Back to review' })).toBeTruthy();
 });
 

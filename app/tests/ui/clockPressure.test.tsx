@@ -1,4 +1,4 @@
-import { act,fireEvent,screen } from '@testing-library/react';
+import { act,fireEvent,screen,waitFor } from '@testing-library/react';
 import { vi } from 'vitest';
 import { OnlyMoveSprint } from '../../src/screens/Play/OnlyMoveSprint';
 import { MiddlegameScreen } from '../../src/screens/Middlegame/MiddlegameScreen';
@@ -37,6 +37,8 @@ test('a short pressure deck keeps the final missed answer and explanation visibl
  f.check.mockResolvedValue({correct:false,expectedSan:'e4',explanation:'Take the centre.'});
  renderUi(<OnlyMoveSprint {...pressure} onDone={()=>{}} />,{services:f.s,adapter:r.factory});
  await screen.findByRole('timer');
+ // The timer can render before the board adapter has registered its input handler.
+ await waitFor(()=>expect(r.last()?.movable?.events?.after).toBeTypeOf('function'));
  await act(async()=>r.last().movable!.events!.after!('e2','e3',{} as never));
  expect(screen.getByRole('status').textContent).toContain('0 of 1');
  expect(screen.getByText('Answer: e4. Take the centre.')).toBeTruthy();

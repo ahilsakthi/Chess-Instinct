@@ -630,6 +630,8 @@ export interface AppUpdateService {
 }
 
 export interface AppServices {
+  /** A catalogue reload must wait for local and online game recovery. */
+  trainingRecovery?: { message?: string; gameActive(): Promise<boolean> };
   positionThreats?(request: PositionThreatRequest): Promise<import('../domain/opponentThreats').OpponentThreatReport>;
   reportError?(error: import('../services/errorReporter').ErrorReportInput): Promise<void>;
   watch?: Pick<import('../services/watchPlay').WatchPlay, 'start' | 'current' | 'step' | 'pause' | 'resume' | 'stop'>;
