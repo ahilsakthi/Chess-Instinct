@@ -19,7 +19,7 @@ import { isBlindSubmissionThreshold, normalizeBlindSubmissionThreshold } from '.
 import { CasualPlay } from '../services/casualPlay';
 import { StudyService } from '../services/studyService';
 import { LocalPlay } from '../services/localPlay';
-import { WatchPlay } from '../services/watchPlay';
+import { WatchPlay, type WatchState } from '../services/watchPlay';
 import { ErrorReporter, problemReport } from '../services/errorReporter';
 import { PlayerStatsService } from '../services/playerStats';
 import { readStoredOpeningDebrief } from './openingDebrief';
@@ -376,20 +376,41 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
   // Local edits are durable immediately. Batch the expensive account snapshots
   // in a fixed window so continuous edits cannot postpone a save indefinitely.
   let autoSave: ReturnType<typeof setTimeout> | undefined;
+  let watchCheckpoint = false;
+  let finalWatchSave = false;
   let awaitingInitialPaint = false;
   const clearAutoSave = () => {
     awaitingInitialPaint = false;
+    watchCheckpoint = false;
+    finalWatchSave = false;
     if (autoSave !== undefined) clearTimeout(autoSave);
     autoSave = undefined;
   };
-  const queueCloud = () => {
-    if (!googleCloud || disposed || autoSave !== undefined) return;
-    autoSave = setTimeout(() => { void track(syncCloud()); }, 1500);
+  const queueCloud = (watchOnly = false) => {
+    if (!googleCloud || disposed) return;
+    if (autoSave !== undefined) {
+      // New moves never slide the checkpoint. A normal save always takes priority.
+      if (!watchCheckpoint || watchOnly) return;
+      clearTimeout(autoSave);
+    }
+    watchCheckpoint = watchOnly;
+    // Watch moves are already committed locally. Checkpoint long simulations
+    // once a minute instead of exporting the full database every few plies.
+    autoSave = setTimeout(() => { void track(syncCloud()); }, watchOnly ? 60_000 : 1500);
   };
   const syncCloud = async (trigger: 'AUTO' | 'MANUAL' = 'AUTO'): Promise<void> => {
+    const drainWatch = finalWatchSave;
     clearAutoSave();
     if (!googleCloud || disposed) return;
-    try { await googleCloud.sync({ trigger }); } finally { scheduleCloudRetry(); }
+    try {
+      const result = await googleCloud.sync({ trigger });
+      // Stop can join the last coalesced pass after it captured its revision.
+      // Allow one more pass only for a successful save with outstanding edits.
+      if (drainWatch && !disposed && result.phase === 'PENDING' && result.pending > 0 &&
+          !result.message && !googleCloud.nextRetryAt() && autoSave === undefined) {
+        await googleCloud.sync({ trigger: 'AUTO' });
+      }
+    } finally { scheduleCloudRetry(); }
   };
   const waitForBackground = async (): Promise<void> => {
     while (pending.size || autoSave !== undefined) {
@@ -1035,14 +1056,14 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
     db, time, explorer, analysis: engine, isOnline: () => deps.connectivity.isOnline(), hasLichessToken: async () => !!(await getToken()),
     assertAnalysisAllowed: (what) => assertNoLiveGame(what), budgets: () => budgets, jobs: bg,
   });
-  async function saveAccountEdit<T>(edit: (tx: Db) => Promise<T>,prepare?:()=>Promise<void>): Promise<T> {
+  async function saveAccountEdit<T>(edit: (tx: Db) => Promise<T>,prepare?:()=>Promise<void>,watchOnly = false): Promise<T> {
     if (!accounts) { await prepare?.();return edit(db); }
     const owner = await accounts.current();
     await requirePlayer();
     await prepare?.();
     if (!owner || !googleCloud) throw new Error('Sign in to save your changes.');
     const result = await googleCloud.saveLocalEdit(owner.playerId, edit);
-    queueCloud();
+    queueCloud(watchOnly);
     return result;
   }
   async function requirePlayerConnection(): Promise<void> {
@@ -1179,11 +1200,12 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
       return value.bind(target);
     },
   }) : undefined;
-  const studyCore = deps.beginnerFeatures ? new StudyService({ db, time, ids, analysis: engine, cloud, explorer,
-    mutation: accounts ? saveAccountEdit : undefined,
+  const makeStudy = (watchOnly: boolean) => new StudyService({ db, time, ids, analysis: engine, cloud, explorer,
+    mutation: accounts ? (edit, prepare) => saveAccountEdit(edit, prepare, watchOnly) : undefined,
     limitedAnalysis: (fen, limits, elo) => engine.analyseWith(fen, limits, { UCI_LimitStrength: true, UCI_Elo: elo }),
     assertAnalysisAllowed: async (what) => { await requirePlayer(); await assertNoLiveGame(what); },
-  }) : undefined;
+  });
+  const studyCore = deps.beginnerFeatures ? makeStudy(false) : undefined;
   const study = studyCore ? new Proxy(studyCore, {
     get(target, key) {
       const value = Reflect.get(target, key);
@@ -1200,7 +1222,7 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
       return value.bind(target);
     },
   }) : undefined;
-  const watchCore = studyCore ? new WatchPlay({ db, time, ids, engine: { chooseMove: (request) => orchestrator.chooseMove(request) }, study: studyCore,
+  const watchCore = studyCore ? new WatchPlay({ db, time, ids, engine: { chooseMove: (request) => orchestrator.chooseMove(request) }, study: makeStudy(true),
     assertAnalysisAllowed: async (what) => { await requirePlayer(); await assertNoLiveGame(what); },
   }) : undefined;
   const watch = watchCore ? new Proxy(watchCore, {
@@ -1208,8 +1230,15 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
       const value = Reflect.get(target, key);
       if (typeof value !== 'function') return value;
       if (['start', 'step', 'pause', 'resume', 'stop'].includes(String(key))) return async (...args: unknown[]) => {
-        const result: unknown = await Reflect.apply(value, target, args);
-        await saveProgress('WATCH_PROGRESS'); return result;
+        const result: WatchState = await Reflect.apply(value, target, args);
+        if (googleCloud && await accounts?.current()) {
+          await googleCloud.enqueueSave('WATCH_PROGRESS');
+          // start creates a paused record immediately before the UI resumes it.
+          const checkpoint = result.status === 'RUNNING' || (key === 'start' && result.status === 'PAUSED');
+          if (!checkpoint) finalWatchSave = true;
+          queueCloud(checkpoint);
+        }
+        return result;
       };
       return value.bind(target);
     },
