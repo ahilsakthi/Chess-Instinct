@@ -231,6 +231,13 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
   let beforeAccountChange: (() => Promise<void>) | undefined;
   let accountChangeVersion = 0;
   if (deps.googleAuth && !deps.createTempDb) throw new Error('Google account storage needs a validated temporary database factory.');
+  // Both local update-policy stores are installation-wide. Read them alongside
+  // account restore and seeding, then wait for both before exposing services.
+  const requiredUpdateKey = 'required_update_version';
+  const updatePolicyStores = deps.updatePolicyStore && deps.updatePolicyStore !== deps.secrets
+    ? [deps.updatePolicyStore, deps.secrets] : [deps.secrets];
+  const loadingRequiredVersions = deps.updater?.available()
+    ? Promise.allSettled(updatePolicyStores.map(async (store) => store.get(requiredUpdateKey))) : [];
   const accounts = deps.googleAuth && deps.createTempDb ? new AccountService({ db, auth: deps.googleAuth, secrets: deps.secrets,
     createTempDb: deps.createTempDb, time, ids, beforeAccountChange: async () => { await beforeAccountChange?.(); },
     ...(deps.beginnerFeatures ? { seedLocalCatalog: seedCompactPuzzleBank } : {}) }) : undefined;
@@ -1730,12 +1737,8 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
 
   // ---- in-app update (D-26): let committed games finish and require compatible updates before starting another ----
   let updateOffer: Extract<UpdateCheckResult, { available: true }> | null = null;
-  const requiredUpdateKey = 'required_update_version';
   // A failed Preferences write must not let a known requirement disappear on reopen.
-  const updatePolicyStores = deps.updatePolicyStore && deps.updatePolicyStore !== deps.secrets
-    ? [deps.updatePolicyStore, deps.secrets] : [deps.secrets];
-  const savedRequiredVersions = deps.updater?.available()
-    ? await Promise.allSettled(updatePolicyStores.map(async (store) => store.get(requiredUpdateKey))) : [];
+  const savedRequiredVersions = await loadingRequiredVersions;
   let requiredUpdateVersion = Math.max(0, ...savedRequiredVersions.map((result) => {
     const saved = result.status === 'fulfilled' ? result.value : null;
     return saved && /^\d{1,10}$/.test(saved) ? Number(saved) : 0;

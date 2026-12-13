@@ -11,8 +11,8 @@ const reconnectDelays = [1000, 2000, 4000, 8000];
 /** An account must be restored before mounting any screen that can read player data. */
 export function AccountBoundary({ children }: { children: ReactNode }) {
   const { account, gameService } = useServices();
-  const data = useAsync(async () => account ? account.status() : null, [account]);
   const online = useOnline();
+  const data = useAsync(async () => account ? account.status() : null, [account, online]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [legacyChoice, setLegacyChoice] = useState<{ playerId: string; label: string; changed: boolean; activeGame: boolean } | null>(null);
@@ -39,7 +39,6 @@ export function AccountBoundary({ children }: { children: ReactNode }) {
     } catch (e) { setError(`Your game could not pause. ${errorText(e)}`); }
   };
   useEffect(() => account?.subscribe(data.reload), [account, data.reload]);
-  useEffect(() => { if (account) data.reload(); }, [account, online, data.reload]);
   useEffect(() => { if (account && data.data?.player && !connected) void pauseForConnection(); }, [account, data.data?.player?.playerId, connected]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (data.data?.cloud.phase === 'CONFLICT') conflictDialog.current?.querySelector<HTMLButtonElement>('button')?.focus(); }, [data.data?.cloud.phase]);
   if (!account) return <>{children}</>;

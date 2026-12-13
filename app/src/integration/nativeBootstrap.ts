@@ -59,19 +59,24 @@ function openAndWaitForRedirect(url: string): Promise<string> {
 }
 
 export async function createNativeServices(): Promise<{ services: AppServices & NativeServiceExtras; handle: RealServicesHandle }> {
-  const db = await openCapacitorDb({ sqlite: new SQLiteConnection(CapacitorSQLite), database: DB_NAME });
-  await migrate(db);
-  const nativeOk = await isNativeEngineAvailable('Stockfish');
+  const updater = createAppUpdater();
+  // These device probes are independent. Keep service creation behind migration
+  // and account setup, without serializing the bridge round trips.
+  const [db, nativeOk, installed, googleAuth] = await Promise.all([
+    openCapacitorDb({ sqlite: new SQLiteConnection(CapacitorSQLite), database: DB_NAME })
+      .then(async (connection) => { await migrate(connection); return connection; }),
+    isNativeEngineAvailable('Stockfish'),
+    updater.installedVersion().catch(() => ({ versionName: 'development', versionCode: 0 })),
+    nativeGoogleAuth(),
+  ]);
   const engine = new EngineBridge({
     ...(nativeOk ? { native: () => createNativeEngine({ engine: 'Stockfish' }) } : {}),
     wasm: wasmEngineFactory(() => new Worker(`${stockfishJsUrl}#${encodeURIComponent(stockfishWasmUrl)}`) as unknown as WorkerLike, { engineVersion: 'stockfish.js 19 lite-single' }),
   });
-  const updater = createAppUpdater();
-  const installed = await updater.installedVersion().catch(() => ({ versionName: 'development', versionCode: 0 }));
   const optionalPuzzlePackReader = createPuzzlePackReader();
   const handle = await createRealServices({
     db, engine, nativeEngineConfigured: nativeOk,
-    updater, googleAuth: await nativeGoogleAuth(), beginnerFeatures: true,
+    updater, googleAuth, beginnerFeatures: true,
     updatePolicyStore: {
       get: async (key) => (await Preferences.get({ key })).value,
       set: async (key, value) => Preferences.set({ key, value }),

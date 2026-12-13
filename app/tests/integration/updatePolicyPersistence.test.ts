@@ -55,6 +55,26 @@ async function fixture() {
   return { db, secrets, policy, state, boot };
 }
 
+it('starts independent local policy reads before account restoration finishes and still enforces the saved floor', async () => {
+  const f = await fixture();
+  f.state.latestStatus = 503;
+  await f.policy.set(VERSION_KEY, '1002000');
+  const get = f.policy.get.bind(f.policy);
+  let reading = false;
+  f.policy.get = async key => { if (key === VERSION_KEY) reading = true; return get(key); };
+  const boot = f.boot();
+  const overlapped = reading;
+  const handle = await boot;
+  try {
+    expect(overlapped).toBe(true);
+    await handle.services.account!.signIn();
+    await expect(handle.services.gameService.createGame(GAME)).rejects.toThrow(/Update Chess Boy/);
+    expect(await f.db.get('SELECT COUNT(*) count FROM games')).toEqual({ count: 0 });
+  } finally {
+    await handle.idle(); handle.dispose(); await f.db.close();
+  }
+});
+
 it('keeps updates mandatory after failed Preferences persistence, sign-out and reopening without a release response', async () => {
   const f = await fixture();
   f.policy.set = async () => { throw new Error('Native Preferences write failed'); };

@@ -5,7 +5,6 @@ import '@lichess-org/chessground/assets/chessground.base.css';
 import './styles.css';
 import './styles/v15.css';
 import './styles/board-brand.css';
-import { App } from './App';
 import { APP_NAME } from './shared/branding';
 import type { AppServices } from './ui/services';
 import { resolveServices } from './integration/resolveServices';
@@ -42,7 +41,7 @@ function StartFailure({ message, attempts, onRetry }: { message: string; attempt
   );
 }
 
-function showApp(services: AppServices) {
+function showApp(services: AppServices, App: typeof import('./App').App) {
   performance.mark('chess:services-ready');
   performance.measure('chess:services', 'chess:boot', 'chess:services-ready');
   // The account check can render a loading state first. Mark the first screen commit
@@ -63,9 +62,18 @@ function startFailed(e: unknown) {
   root.render(<StartFailure message={e instanceof Error ? e.message : String(e)} attempts={attempts} onRetry={() => boot()} />);
 }
 
+// Load the screens alongside the platform services. A screen import failure can
+// be retried without opening a second database or registering duplicate listeners.
+let servicesReady: Promise<AppServices> | undefined;
 function boot() {
   performance.mark('chess:boot');
-  void getServices().then(showApp, startFailed);
+  servicesReady ??= getServices().catch((error: unknown) => {
+    servicesReady = undefined;
+    throw error;
+  });
+  void Promise.all([servicesReady, import('./App')]).then(
+    ([services, { App }]) => showApp(services, App), startFailed,
+  );
 }
 
 boot();
