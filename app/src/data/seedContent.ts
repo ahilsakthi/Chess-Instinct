@@ -70,55 +70,64 @@ export async function seedContent(db: Db, opts: { bundle?: SeedBundle; time?: Ti
     unpublished: bundle.content_items.filter((c) => !isPublishable(c)).map((c) => c.id), middlegameExercises: 0, tablebaseRows: 0, briefingsAttached: 0,
   };
   if (!opts.force) {
-    const last = await db.get<{ detail: string | null }>(`SELECT detail FROM audit_log WHERE event = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`, [SEED_EVENT]);
-    const n = await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM content_items WHERE published = 1');
+    const last = await db.get<{ detail: string | null; published: number; exercises: number; verified: number }>(
+      `SELECT (SELECT detail FROM audit_log WHERE event = ? ORDER BY created_at DESC, rowid DESC LIMIT 1) AS detail,
+              (SELECT COUNT(*) FROM content_items WHERE published = 1) AS published,
+              (SELECT COUNT(*) FROM middlegame_exercises) AS exercises,
+              (SELECT COUNT(*) FROM tablebase_verified) AS verified`, [SEED_EVENT]);
     let seededAt: string | null = null;
     try { seededAt = last?.detail ? (JSON.parse(last.detail) as { generatedAt?: string }).generatedAt ?? null : null; } catch { seededAt = null; }
-    if (seededAt === bundle.generated_at && Number(n?.c ?? 0) === publishable.length) {
+    if (last && seededAt === bundle.generated_at && Number(last.published) === publishable.length) {
       report.skippedUnchanged = true;
-      report.middlegameExercises = Number((await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM middlegame_exercises'))?.c ?? 0);
-      report.tablebaseRows = Number((await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM tablebase_verified'))?.c ?? 0);
+      report.middlegameExercises = Number(last.exercises);
+      report.tablebaseRows = Number(last.verified);
       return report;
     }
   }
   const publishedIds = new Set(publishable.map((c) => c.id));
   await db.transaction(async (db) => {
-    for (const it of bundle.content_items) {
-      const pub = publishedIds.has(it.id) ? 1 : 0;
+    // Bound bridge payloads and stay below SQLite's older 999-parameter limit
+    // even on the widest (14-column) exercise rows.
+    const batchSize = 32;
+    for (let i = 0; i < bundle.content_items.length; i += batchSize) {
+      const items = bundle.content_items.slice(i, i + batchSize);
       await db.run(
         `INSERT INTO content_items (id, content_type, title, body, source, license, provenance_notes, rights_reviewed, quality_signed_off_by, published)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES ${items.map(() => '(?,?,?,?,?,?,?,?,?,?)').join(',')}
          ON CONFLICT(id) DO UPDATE SET content_type = excluded.content_type, title = excluded.title, body = excluded.body, source = excluded.source,
            license = excluded.license, provenance_notes = excluded.provenance_notes, rights_reviewed = excluded.rights_reviewed,
            quality_signed_off_by = excluded.quality_signed_off_by, published = excluded.published`,
-        [it.id, it.content_type, it.title, JSON.stringify(it.body), it.source, it.license, it.provenance_notes ?? null,
-          it.rights_reviewed === 1 ? 1 : 0, it.quality_signed_off_by ?? null, pub]);
+        items.flatMap((it) => [it.id, it.content_type, it.title, JSON.stringify(it.body), it.source, it.license, it.provenance_notes ?? null,
+          it.rights_reviewed === 1 ? 1 : 0, it.quality_signed_off_by ?? null, publishedIds.has(it.id) ? 1 : 0]));
     }
-    for (const ex of bundle.middlegame_exercises) {
-      if (!ex.content_item_id || !publishedIds.has(ex.content_item_id)) {
-        await db.run('DELETE FROM middlegame_exercises WHERE id = ? AND NOT EXISTS (SELECT 1 FROM middlegame_attempts WHERE exercise_id = ?)', [ex.id, ex.id]);
-        continue;
+    for (let i = 0; i < bundle.middlegame_exercises.length; i += batchSize) {
+      const exercises: SeedMiddlegameExercise[] = [];
+      for (const ex of bundle.middlegame_exercises.slice(i, i + batchSize)) {
+        if (ex.content_item_id && publishedIds.has(ex.content_item_id)) exercises.push(ex);
+        else await db.run('DELETE FROM middlegame_exercises WHERE id = ? AND NOT EXISTS (SELECT 1 FROM middlegame_attempts WHERE exercise_id = ?)', [ex.id, ex.id]);
       }
+      if (!exercises.length) continue;
       await db.run(
         `INSERT INTO middlegame_exercises (id, pillar, structure_tag, eco_code, difficulty_rating, calc_depth_plies, fen, side_to_move,
            prophylaxis_prompt, prophylaxis_answer, solution_tree, strategic_explanation, content_item_id, source_metadata)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES ${exercises.map(() => '(?,?,?,?,?,?,?,?,?,?,?,?,?,?)').join(',')}
          ON CONFLICT(id) DO UPDATE SET pillar = excluded.pillar, structure_tag = excluded.structure_tag, eco_code = excluded.eco_code,
            difficulty_rating = excluded.difficulty_rating, calc_depth_plies = excluded.calc_depth_plies, fen = excluded.fen,
            side_to_move = excluded.side_to_move, prophylaxis_prompt = excluded.prophylaxis_prompt, prophylaxis_answer = excluded.prophylaxis_answer,
            solution_tree = excluded.solution_tree, strategic_explanation = excluded.strategic_explanation, content_item_id = excluded.content_item_id,
            source_metadata = excluded.source_metadata`,
-        [ex.id, ex.pillar, ex.structure_tag, ex.eco_code, ex.difficulty_rating, ex.calc_depth_plies, ex.fen, ex.side_to_move,
+        exercises.flatMap((ex) => [ex.id, ex.pillar, ex.structure_tag, ex.eco_code, ex.difficulty_rating, ex.calc_depth_plies, ex.fen, ex.side_to_move,
           ex.prophylaxis_prompt, ex.prophylaxis_answer, JSON.stringify(ex.solution_tree), ex.strategic_explanation, ex.content_item_id,
-          JSON.stringify(ex.source_metadata ?? {})]);
-      report.middlegameExercises++;
+          JSON.stringify(ex.source_metadata ?? {})]));
+      report.middlegameExercises += exercises.length;
     }
-    for (const tb of bundle.tablebase_verified) {
+    for (let i = 0; i < bundle.tablebase_verified.length; i += batchSize) {
+      const verified = bundle.tablebase_verified.slice(i, i + batchSize);
       await db.run(
-        `INSERT INTO tablebase_verified (fen_normalized, wdl, dtz, best_moves, verified_at) VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO tablebase_verified (fen_normalized, wdl, dtz, best_moves, verified_at) VALUES ${verified.map(() => '(?,?,?,?,?)').join(',')}
          ON CONFLICT(fen_normalized) DO UPDATE SET wdl = excluded.wdl, dtz = excluded.dtz, best_moves = excluded.best_moves, verified_at = excluded.verified_at`,
-        [normFen(tb.fen_normalized), tb.wdl, tb.dtz, JSON.stringify(tb.best_moves ?? []), tb.verified_at]);
-      report.tablebaseRows++;
+        verified.flatMap((tb) => [normFen(tb.fen_normalized), tb.wdl, tb.dtz, JSON.stringify(tb.best_moves ?? []), tb.verified_at]));
+      report.tablebaseRows += verified.length;
     }
     await db.run('INSERT INTO audit_log (id, event, detail, created_at) VALUES (?, ?, ?, ?)',
       [`seed-${time.nowMs()}-${Math.random().toString(36).slice(2, 8)}`, SEED_EVENT,

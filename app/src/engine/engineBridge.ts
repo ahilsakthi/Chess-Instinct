@@ -21,7 +21,7 @@ export type EngineOptions = Record<string, EngineOptionValue>;
 /** What the orchestrator/benchmark need: analysis with atomically applied UCI options. */
 export interface OptionedEngine extends AnalysisProvider {
   readonly impl: EngineImpl;
-  analyseWith(fen: string, limits: SearchLimits, options: EngineOptions): Promise<EngineAnalysis>;
+  analyseWith(fen: string, limits: SearchLimits, options: EngineOptions, scope?: 'temporary-strength'): Promise<EngineAnalysis>;
 }
 
 export interface EngineBridgeDeps {
@@ -145,13 +145,26 @@ export class EngineBridge implements AnalysisProvider, UciEngine, OptionedEngine
   }
 
   /** Applies `options` (only those that changed) and searches, atomically within the queue. */
-  analyseWith(fen: string, limits: SearchLimits, options: EngineOptions): Promise<EngineAnalysis> {
-    return this.enqueue(() => {
+  analyseWith(fen: string, limits: SearchLimits, options: EngineOptions, scope?: 'temporary-strength'): Promise<EngineAnalysis> {
+    return this.enqueue(async () => {
+      const strength = scope === 'temporary-strength' ? {
+        UCI_LimitStrength: this.desired.get('UCI_LimitStrength') ?? false,
+        UCI_Elo: this.desired.get('UCI_Elo') ?? 1320,
+        'Skill Level': this.desired.get('Skill Level') ?? 20,
+      } : undefined;
       for (const [k, v] of Object.entries(options)) this.desired.set(k, v);
-      return this.run(async (e) => {
-        await this.applyOptions(e);
-        return (await e.analyse(fen, { ...limits, multiPv: limits.multiPv ?? 1 })) as EngineAnalysis;
-      });
+      try {
+        return await this.run(async (e) => {
+          await this.applyOptions(e);
+          return (await e.analyse(fen, { ...limits, multiPv: limits.multiPv ?? 1 })) as EngineAnalysis;
+        });
+      } finally {
+        // Restore inside the queue, including on failure. The next search flushes
+        // changes before "go", avoiding extra bridge calls between identical turns.
+        if (strength) for (const [name, value] of Object.entries(strength)) {
+          if (name in options) this.desired.set(name, value);
+        }
+      }
     });
   }
 

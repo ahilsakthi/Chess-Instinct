@@ -33,10 +33,10 @@ export async function stablePlayerId(subject: string): Promise<string> {
 
 /** These migrations add local controls and columns with defaults for older user rows. */
 export function compatibleCloudSnapshot(snapshot:CloudSnapshot):CloudSnapshot {
-  if (snapshot?.schemaVersion === 11 || snapshot?.schemaVersion === 12 || snapshot?.schemaVersion === 13 || snapshot?.schemaVersion === 14) {
-    return { ...snapshot, schemaVersion: 16 };
+  // Version 17 only widens allowed bot IDs. Existing rows need no conversion.
+  if (Number.isInteger(snapshot?.schemaVersion) && snapshot.schemaVersion >= 11 && snapshot.schemaVersion <= 16) {
+    return { ...snapshot, schemaVersion: 17 };
   }
-  if(snapshot?.schemaVersion===15) return {...snapshot,schemaVersion:16};
   return snapshot;
 }
 

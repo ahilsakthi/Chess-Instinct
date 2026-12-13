@@ -74,7 +74,9 @@ it('preserves exact pre-016 cloud hashes for missing, null and empty marks but h
     snapshot.tables.analysis_nodes[0]!.marks_json=null;expect(await snapshotHash(snapshot)).toBe(old);
     snapshot.tables.analysis_nodes[0]!.marks_json='[]';expect(await snapshotHash(snapshot)).toBe(old);
     snapshot.tables.analysis_nodes[0]!.marks_json=JSON.stringify(marks);expect(await snapshotHash(snapshot)).not.toBe(old);
-    expect(compatibleCloudSnapshot({...snapshot,schemaVersion:15}).schemaVersion).toBe(16);
+    for (const schemaVersion of [15, 16]) {
+      expect(compatibleCloudSnapshot({...snapshot,schemaVersion}).schemaVersion).toBe(17);
+    }
   }finally{await f.db.close();}
 });
 

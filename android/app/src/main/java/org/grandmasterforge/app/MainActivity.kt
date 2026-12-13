@@ -47,6 +47,22 @@ class MainActivity : BridgeActivity() {
         shareToImportIntent(intent)?.let { intent = it }
         super.onCreate(savedInstanceState)
         applySystemBarInsets()
+        // Opt-in local profiling only. No WebView debugging, URLs, route names
+        // or account data. Sample once after startup to avoid polling the UI.
+        if (android.util.Log.isLoggable("ChessStartup", android.util.Log.DEBUG)) {
+            val web = bridge.webView
+            web.postDelayed({
+                if (!isFinishing && !isDestroyed) {
+                    web.evaluateJavascript(
+                        """['boot','native','database','identity','profile','catalogue','linked','recovery','services-ready','screen-ready','playable'].map(s=>Math.round(performance.getEntriesByName('chess:'+s)[0]?.startTime??-1))"""
+                    ) { sample ->
+                        if (sample != null && sample.matches(Regex("""\[-?\d+(,-?\d+){10}\]"""))) {
+                            android.util.Log.d("ChessStartup", sample)
+                        }
+                    }
+                }
+            }, 20000L)
+        }
     }
 
     /**

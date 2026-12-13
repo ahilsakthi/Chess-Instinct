@@ -17,7 +17,10 @@ export const OFFSET_DELTA: Record<GameOutcome, number> = { WIN: 50, DRAW: 20, LO
 export const MASTER_FROM_OFFSET = 700;
 /** Offsets above this play Hard-Apex (full strength, longest search, draw refusal, tablebase). */
 export const APEX_FROM_OFFSET = 950;
-/** Stockfish's UCI_Elo ceiling (3190): a cap above ~3000 cannot be expressed, so that range is played unlimited instead. */
+/** Automatic difficulty promotes to the next profile past 3000. Manual play
+ * can use the entire Stockfish 19 UCI_Elo range. */
+export const MIN_MANUAL_ELO = 1320;
+export const MAX_MANUAL_ELO = 3190;
 const CLUB_PLUS_MAX_TARGET = 3000;
 const FALLBACK_RATING = 1608;
 const MIN_RATING = 400;
@@ -73,9 +76,7 @@ function clampRating(r: number): number {
  */
 export function opponentForTarget(playerRatingIn: number, targetIn: number): AdaptiveOpponent {
   const rating = clampRating(playerRatingIn);
-  const target = Math.min(MAX_RATING, Math.max(MIN_RATING, Math.round(Number.isFinite(targetIn) ? targetIn : rating)));
-  // Above the Club+ cap the engine cannot be limited to an Elo, so the same rule as the ladder applies: full strength.
-  if (target > CLUB_PLUS_MAX_TARGET) return { profile: 'LADDER_HARD_APEX', strengthCap: undefined, offset: target - rating, approxElo: Math.max(target, 2800) };
+  const target = Math.min(MAX_MANUAL_ELO, Math.max(MIN_RATING, Math.round(Number.isFinite(targetIn) ? targetIn : rating)));
   return { profile: 'LADDER_CLUB_PLUS', strengthCap: target, offset: target - rating, approxElo: target };
 }
 

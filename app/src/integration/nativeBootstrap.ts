@@ -22,6 +22,7 @@ import { createPuzzlePackReader } from '../platform/puzzlePackDownload';
 import type { AppServices } from '../ui/services';
 import { createRealServices, type NativeServiceExtras, type RealServicesHandle } from './realServices';
 import { nativeGoogleAuth } from './nativeGoogleAuth';
+import { firstPlayablePaint } from '../ui/firstPlayablePaint';
 import { safeRenderErrorName } from '../components/common/ScreenGuard';
 import { useNav } from '../ui/stores';
 
@@ -59,6 +60,7 @@ function openAndWaitForRedirect(url: string): Promise<string> {
 }
 
 export async function createNativeServices(): Promise<{ services: AppServices & NativeServiceExtras; handle: RealServicesHandle }> {
+  performance.mark('chess:native');
   const updater = createAppUpdater();
   // These device probes are independent. Keep service creation behind migration
   // and account setup, without serializing the bridge round trips.
@@ -69,6 +71,7 @@ export async function createNativeServices(): Promise<{ services: AppServices & 
     updater.installedVersion().catch(() => ({ versionName: 'development', versionCode: 0 })),
     nativeGoogleAuth(),
   ]);
+  performance.mark('chess:database');
   const engine = new EngineBridge({
     ...(nativeOk ? { native: () => createNativeEngine({ engine: 'Stockfish' }) } : {}),
     wasm: wasmEngineFactory(() => new Worker(`${stockfishJsUrl}#${encodeURIComponent(stockfishWasmUrl)}`) as unknown as WorkerLike, { engineVersion: 'stockfish.js 19 lite-single' }),
@@ -76,7 +79,7 @@ export async function createNativeServices(): Promise<{ services: AppServices & 
   const optionalPuzzlePackReader = createPuzzlePackReader();
   const handle = await createRealServices({
     db, engine, nativeEngineConfigured: nativeOk,
-    updater, googleAuth, beginnerFeatures: true,
+    updater, googleAuth, beginnerFeatures: true, firstPaint: firstPlayablePaint,
     updatePolicyStore: {
       get: async (key) => (await Preferences.get({ key })).value,
       set: async (key, value) => Preferences.set({ key, value }),

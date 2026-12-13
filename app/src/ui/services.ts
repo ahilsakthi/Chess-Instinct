@@ -647,7 +647,7 @@ export interface AppServices {
     'levels' | 'lesson' | 'submitStep' | 'placement' | 'submitPlacement' | 'skipPlacement' | 'changeLevel' | 'status' | 'next'>;
   practice?: Pick<import('../domain/practice').PracticeService,
     'themes' | 'next' | 'hint' | 'submit' | 'reply' | 'due' | 'startTimed' | 'timed' | 'daily' | 'streak' | 'weaknesses' | 'rating' | 'mistakes' | 'openings' | 'openingReply' | 'endgameDrills' | 'endgameResult' | 'startSurvival' | 'survival' | 'checkmates' | 'customs' | 'completedPuzzleIds'> &
-    Partial<Pick<import('../domain/practice').PracticeService, 'startRush' | 'rush' | 'rushStats' | 'nextRush' | 'replyRush' | 'submitRush' | 'openingDemo'>>;
+    Partial<Pick<import('../domain/practice').PracticeService, 'startRush' | 'rush' | 'rushStats' | 'nextRush' | 'replyRush' | 'submitRush' | 'openingDemo' | 'todaySummary'>>;
   study?: Pick<import('../services/studyService').StudyService,
     'collections' | 'createCollection' | 'addGames' | 'mergeCollections' | 'games' | 'studies' | 'createStudy' | 'tree' | 'addMove' | 'comment' | 'sources' | 'evaluate' | 'analysisSettings' | 'saveAnalysisSettings' | 'exportFen' | 'exportPgn' | 'research' | 'openingTrends' | 'plans' | 'playerDossier' | 'openingExplorer' | 'createExercise' | 'startGuess' | 'guess' | 'guessState'> & Partial<Pick<import('../services/studyService').StudyService,'saveMarks'>>;
   gameService: GameService;

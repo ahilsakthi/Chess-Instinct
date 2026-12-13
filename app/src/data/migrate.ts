@@ -15,9 +15,10 @@ import schemaV13 from './migrations/013_review_reflection.sql?raw';
 import schemaV14 from './migrations/014_compact_puzzle_start.sql?raw';
 import schemaV15 from './migrations/015_analysis_lab.sql?raw';
 import schemaV16 from './migrations/016_study_marks.sql?raw';
+import schemaV17 from './migrations/017_bot_strength.sql?raw';
 
-export const SCHEMA_VERSION = 16;
-const MIGRATIONS: Record<number, string> = { 1: schemaV1, 2: schemaV2, 3: schemaV3, 4: schemaV4, 5: schemaV5, 6: schemaV6, 7: schemaV7, 8: schemaV8, 9: schemaV9, 10: schemaV10, 11: schemaV11, 12: schemaV12, 13: schemaV13, 14: schemaV14, 15: schemaV15, 16: schemaV16 };
+export const SCHEMA_VERSION = 17;
+const MIGRATIONS: Record<number, string> = { 1: schemaV1, 2: schemaV2, 3: schemaV3, 4: schemaV4, 5: schemaV5, 6: schemaV6, 7: schemaV7, 8: schemaV8, 9: schemaV9, 10: schemaV10, 11: schemaV11, 12: schemaV12, 13: schemaV13, 14: schemaV14, 15: schemaV15, 16: schemaV16, 17: schemaV17 };
 
 /**
  * Applies pending migrations using PRAGMA user_version. `overrides` replace bundled migration texts by number

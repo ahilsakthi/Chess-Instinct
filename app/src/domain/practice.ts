@@ -51,6 +51,12 @@ const RATING_K = 24;
 const RUSH_MINUTES = [3, 5] as const;
 const dateOrdinal = (date: string): number => Date.parse(`${date}T00:00:00Z`) / 86400000;
 const playerMoves = (puzzle: PracticeDefinition): number => Math.ceil(puzzle.solutionUci.length / 2);
+function isDue(p: PracticeDefinition, state: State, now: number): boolean {
+  if (p.theme === 'custom') return false;
+  if (p.journal) return Date.parse(p.journal.srs_next_review_at) <= now;
+  const review = state.reviews[p.id];
+  return !!review && !review.graduated && Date.parse(review.dueAt) <= now;
+}
 const isPracticeTheme = (theme: string): theme is PracticeTheme => Object.hasOwn(PRACTICE_THEMES, theme);
 
 function validPracticeRange(min: number | undefined, max: number | undefined, bottom: number): boolean {
@@ -390,8 +396,20 @@ export class PracticeService {
   }
   async due(): Promise<PracticePuzzle[]> {
     const s = await this.state();
-    return (await this.definitions()).filter((p) => p.theme!=='custom').filter((p) => p.journal ? Date.parse(p.journal.srs_next_review_at) <= this.d.time.nowMs()
-      : s.reviews[p.id] && !s.reviews[p.id]!.graduated && Date.parse(s.reviews[p.id]!.dueAt) <= this.d.time.nowMs()).map((p) => this.view(p));
+    const definitions = await this.definitions(), now = this.d.time.nowMs();
+    return definitions.filter((p) => isDue(p, s, now)).map((p) => this.view(p));
+  }
+  /** Home needs a count, not every position, hint and move in the review queue. */
+  async todaySummary(): Promise<{ due: number; streak: Awaited<ReturnType<PracticeService['streak']>> }> {
+    const s = await this.state(), now = this.d.time.nowMs();
+    const journal = await this.d.db.get<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM mistake_journal j WHERE j.is_mastered=0
+       AND julianday(j.srs_next_review_at) <= julianday(?) AND ${ACTIVE_JOURNAL_GRADE}`,
+      [new Date(now).toISOString()],
+    );
+    let due = Number(journal?.n ?? 0);
+    for (const p of this.puzzles) if (isDue(p, s, now)) due++;
+    return { due, streak: this.streakFrom(s) };
   }
   async startTimed(minutes: 5 | 10 | 20): Promise<PracticeSession> {
     if (![5, 10, 20].includes(minutes)) throw new Error('Choose 5, 10 or 20 minutes.');
@@ -498,7 +516,10 @@ export class PracticeService {
     });
   }
   async streak(): Promise<{ count: number; lastPlayedDate: string | null; missed: boolean; message: string }> {
-    const s = await this.state(), dates = [...new Set(s.playedDates)].sort(), lastPlayedDate = dates.at(-1) ?? null;
+    return this.streakFrom(await this.state());
+  }
+  private streakFrom(s: State) {
+    const dates = [...new Set(s.playedDates)].sort(), lastPlayedDate = dates.at(-1) ?? null;
     const today = dateOrdinal(localDate(this.d.time.nowIso())), missed = lastPlayedDate !== null && today - dateOrdinal(lastPlayedDate) > 1;
     let count = 0;
     if (lastPlayedDate && !missed) { let day = dateOrdinal(lastPlayedDate); for (let i = dates.length - 1; i >= 0 && dateOrdinal(dates[i]!) === day; i--, day--) count++; }

@@ -21,13 +21,16 @@ test('only explicit casual bot games expose the allowance and actual engine hint
   await waitFor(() => expect(s.gameService.takeBack).toHaveBeenCalledWith(game.id));
 });
 
-test('a beginner chooses from six bots and a locked bot cannot start', async () => {
+test('the six beginner choices remain available at level one with Pip selected by default', async () => {
   const s = createDemoServices();
   s.learning = { status: async () => ({ placementDone: true, currentLevel: 1, completedLessonIds: [], nextLessonId: 'lesson-1', stepProgress: {} }) } as unknown as NonNullable<typeof s.learning>;
   const create = vi.spyOn(s.gameService, 'createGame');
   renderUi(<PlayScreen />, { services: s });
   const sage = await screen.findByRole('radio', { name: /Sage.*1600/ });
-  expect((sage as HTMLButtonElement).disabled).toBe(true);
+  expect((sage as HTMLButtonElement).disabled).toBe(false);
+  fireEvent.click(sage);
+  expect(sage.getAttribute('aria-checked')).toBe('true');
+  fireEvent.click(screen.getByRole('radio',{name:/Pip.*400/}));
   expect(screen.getAllByRole('radio', { name: /Pip|Milo|Luna|Robin|Nova|Sage/ })).toHaveLength(6);
   await waitFor(() => expect((screen.getByRole('button', { name: 'Play' }) as HTMLButtonElement).disabled).toBe(false));
   fireEvent.click(screen.getByRole('button', { name: 'Play' }));

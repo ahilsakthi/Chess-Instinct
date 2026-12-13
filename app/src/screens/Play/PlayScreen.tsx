@@ -9,9 +9,10 @@ import { BotGame } from './BotGame';
 import { ErrorNote, Loading, Screen } from '../../components/common/ui';
 import { LiveGame } from './LiveGame';
 import { GameOptions, resolveColor, timeControlOf, useAdaptiveOpponent, useGameOptions } from './gameOptions';
-import { MIN_OFFSET, OFFSET_DELTA, START_OFFSET } from '../../domain/adaptiveOpponent';
+import { MAX_MANUAL_ELO, MIN_MANUAL_ELO, MIN_OFFSET, OFFSET_DELTA, START_OFFSET } from '../../domain/adaptiveOpponent';
 import { BOT_PRESETS } from '../../domain/practice';
-import { errorText, useAsync } from '../../ui/hooks';
+import { errorText } from '../../ui/hooks';
+import { botLabel } from './botLabels';
 import { WatchGame } from './WatchGame';
 
 export function PlayScreen() {
@@ -34,9 +35,9 @@ export function PlayScreen() {
 }
 
 /** Rating the slider starts on when the player first switches from Automatic: his own rating, rounded to 25. */
-const sliderStart = (rating: number): number => Math.min(MAX_OPPONENT_ELO, Math.max(MIN_OPPONENT_ELO, Math.round(rating / 25) * 25));
-const MIN_OPPONENT_ELO = 600;
-const MAX_OPPONENT_ELO = 3000;
+const sliderStart = (rating: number): number => Math.min(MAX_MANUAL_ELO, Math.max(MIN_MANUAL_ELO, Math.round(rating / 25) * 25));
+const beginnerBots = BOT_PRESETS.filter(bot => bot.rating < 1800 && !bot.fullStrength);
+const strongerBots = BOT_PRESETS.filter(bot => !beginnerBots.includes(bot));
 
 function GameSetup({ onStarted }: { onStarted(): void }) {
   const s = useServices();
@@ -44,13 +45,14 @@ function GameSetup({ onStarted }: { onStarted(): void }) {
   const [manualElo, setManualElo] = useState<number | null>(null);
   const { opponent, rating, auto, error: opponentError, reload } = useAdaptiveOpponent(manualElo);
   const o = useGameOptions();
-  const level = useAsync(async () => s.learning ? (await s.learning.status()).currentLevel : null, [s.learning]);
   const [botId, setBotId] = useState<string | null>(s.learning ? 'pip' : null);
   const selectedBot = BOT_PRESETS.find((b) => b.id === botId);
   const [watching,setWatching] = useState(false);
   const onStart = async () => {
     if (selectedBot) {
-      await start({ mode: 'COACHING', casualBotId: selectedBot.id, engineProfile: 'LADDER_SPARRING_HUMANLIKE', engineStrengthCap: selectedBot.rating,
+      await start({ mode: 'COACHING', casualBotId: selectedBot.id,
+        engineProfile: selectedBot.fullStrength ? 'LADDER_HARD_APEX' : strongerBots.includes(selectedBot) ? 'LADDER_CLUB_PLUS' : 'LADDER_SPARRING_HUMANLIKE',
+        engineStrengthCap: selectedBot.fullStrength ? undefined : selectedBot.rating,
         playerColor: resolveColor(o.color), timeControl: timeControlOf(o), touchMoveStrict: o.touch });
       onStarted(); return;
     }
@@ -62,16 +64,21 @@ function GameSetup({ onStarted }: { onStarted(): void }) {
   return (
     <Screen title={APP_NAME}>
       <div className="hero">
-        <button type="button" className="btn btn-primary btn-hero" disabled={busy || (!selectedBot && !opponent) || (!!s.learning && level.loading)} onClick={() => void onStart()}>Play</button>
-        <p className="hero-note muted">{selectedBot ? `${selectedBot.name} · about ${selectedBot.rating}` : opponent ? opponent.strengthCap === undefined ? 'Opponent strength: full engine strength' : `Opponent strength: about ${Math.round(opponent.approxElo / 50) * 50}` : ' '}</p>
+        <button type="button" className="btn btn-primary btn-hero" disabled={busy || (!selectedBot && !opponent)} onClick={() => void onStart()}>Play</button>
+        <p className="hero-note muted">{selectedBot ? botLabel(selectedBot) : opponent ? opponent.strengthCap === undefined ? 'Opponent strength: full engine strength' : `Opponent strength: about ${manualElo ?? Math.round(opponent.approxElo / 50) * 50}` : ' '}</p>
       </div>
       {s.learning && <section className="card" aria-label="Practice bots"><h2>Choose a bot</h2>
-        <div className="bot-choices" role="radiogroup" aria-label="Choose a bot">{BOT_PRESETS.map((bot) => <button type="button" role="radio" aria-checked={botId === bot.id} key={bot.id}
-          disabled={bot.unlockLevel > (level.data ?? 1)} className={`choice${botId === bot.id ? ' selected' : ''}`} onClick={() => setBotId(bot.id)}>
-          <strong>{bot.name} · {bot.rating}</strong><span className="small muted">{bot.unlockLevel > (level.data ?? 1) ? `Level ${bot.unlockLevel}` : botId === bot.id ? 'Selected' : 'Choose'}</span>
+        <div className="bot-choices" role="radiogroup" aria-label="Choose a bot">{beginnerBots.map((bot) => <button type="button" role="radio" aria-checked={botId === bot.id} key={bot.id}
+          className={`choice${botId === bot.id ? ' selected' : ''}`} onClick={() => setBotId(bot.id)}>
+          <strong>{bot.name} · {bot.rating}</strong><span className="small muted">{botId === bot.id ? 'Selected' : `Level ${bot.unlockLevel}`}</span>
         </button>)}</div>
+        <label className="field">Stronger bots
+          <select value={selectedBot && strongerBots.includes(selectedBot) ? selectedBot.id : ''} onChange={e => setBotId(e.target.value)}>
+            <option disabled value="">1800 – Max</option>
+            {strongerBots.map(bot => <option key={bot.id} value={bot.id}>{botLabel(bot)}</option>)}
+          </select>
+        </label>
         {selectedBot && <p className="small muted">{selectedBot.personality} 3 take-backs · First hint free</p>}
-        <ErrorNote error={level.error} />{level.error && <button type="button" className="btn" onClick={level.reload}>Retry bots</button>}
         <button type="button" className="link-btn" onClick={() => setBotId(botId ? null : 'pip')}>{botId ? 'Other computer settings' : 'Back to practice bots'}</button>
       </section>}
       {!selectedBot && <section className="card" aria-label="Opponent strength">
@@ -90,10 +97,10 @@ function GameSetup({ onStarted }: { onStarted(): void }) {
         ) : (
           <>
             <label className="field" htmlFor="opponent-elo">Opponent rating: <strong>{manualElo}</strong>
-              <input id="opponent-elo" type="range" min={MIN_OPPONENT_ELO} max={MAX_OPPONENT_ELO} step={25} value={manualElo}
+              <input id="opponent-elo" type="range" min={MIN_MANUAL_ELO} max={MAX_MANUAL_ELO} step={5} value={manualElo}
                 onChange={(e) => setManualElo(Number(e.target.value))} />
             </label>
-            <p className="small muted">600 beginner · 3000 expert</p>
+            {s.learning && <p className="small muted">For easier games, choose Pip, Milo or Luna above.</p>}
           </>
         )}
       </section>}

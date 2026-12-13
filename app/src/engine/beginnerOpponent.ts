@@ -4,7 +4,7 @@ import type { OptionedEngine } from './engineBridge';
 import { legalUcis, positionFromFen } from '../domain/drawRules';
 import { uciToMove } from '../domain/featureExtractor';
 
-export interface BotPreset { id: string; name: string; rating: number; personality: string; unlockLevel: number }
+export interface BotPreset { id: string; name: string; rating: number; personality: string; unlockLevel: number; fullStrength?: boolean }
 /** These are approximate training levels, not an independently certified human Elo scale. */
 export const BOT_PRESETS: readonly BotPreset[] = [
   { id: 'pip', name: 'Pip', rating: 400, personality: 'I am learning too. We can try one idea at a time.', unlockLevel: 1 },
@@ -13,6 +13,11 @@ export const BOT_PRESETS: readonly BotPreset[] = [
   { id: 'robin', name: 'Robin', rating: 1000, personality: 'I keep my king safe and look for two threats at once.', unlockLevel: 6 },
   { id: 'nova', name: 'Nova', rating: 1200, personality: 'I make a plan and check what you might do next.', unlockLevel: 8 },
   { id: 'sage', name: 'Sage', rating: 1600, personality: 'I will make you work for each piece and each safe square.', unlockLevel: 10 },
+  ...[1800, 2000, 2200, 2400, 2600, 2800, 3000, 3190].map((rating) => ({
+    id: 'elo' + rating, name: 'Stockfish', rating, personality: 'Check for threats before each move.', unlockLevel: 1,
+  })),
+  // Max shares the top storage anchor but has no Elo limit or displayed rating.
+  { id: 'max', name: 'Max', rating: 3190, personality: 'I play my strongest move.', unlockLevel: 1, fullStrength: true },
 ];
 export interface BeginnerPolicy { skill: number; depth: number; nodes: number; bestChance: number; minErrorCp: number; maxLossCp: number }
 /** Lower bots deliberately choose evaluated inaccuracies. UCI_Elo cannot express anything below1320. */
@@ -31,10 +36,23 @@ const randomUnit = (rng: () => number): number => { const value = rng(); return 
 
 /** Explicit casual-game path only. The ordinary legacy UCI_Elo clamp remains unchanged. */
 export async function chooseBeginnerMove(d: { engine: OptionedEngine; fen: string; botId: string; rng?: () => number; remainingMs?: number }): Promise<MoveDecision> {
+  const preset = BOT_PRESETS.find((bot) => bot.id === d.botId);
+  if (!preset) throw new Error('That practice bot could not be found. Choose another bot.');
   const policy = BEGINNER_POLICIES[d.botId];
-  if (!policy) throw new Error('That practice bot could not be found. Choose another bot.');
   const pos = positionFromFen(d.fen), legal = legalUcis(pos), rng = d.rng ?? Math.random;
   if (!legal.length) throw new Error('This game is finished. There are no legal moves.');
+  if (!policy) {
+    // Spend at most one second, or a thirtieth of the remaining clock in time trouble.
+    // Stockfish applies its Elo handicap to bestmove, not necessarily to the first PV.
+    const movetimeMs = d.remainingMs != null && Number.isFinite(d.remainingMs)
+      ? Math.max(1, Math.min(1000, Math.floor(d.remainingMs / 30))) : 1000;
+    const analysis = await d.engine.analyseWith(d.fen, { multiPv: 1, movetimeMs },
+      preset.fullStrength ? { UCI_LimitStrength: false, 'Skill Level': 20 }
+        : { UCI_LimitStrength: true, UCI_Elo: preset.rating, 'Skill Level': 20 }, 'temporary-strength');
+    const uci = [analysis.bestMove, analysis.lines[0]?.moves[0]].find((move) => move && legal.includes(move));
+    if (!uci) throw new Error('The computer could not find a legal move. Try again.');
+    return { uci, impl: preset.fullStrength ? analysis.engine : 'STOCKFISH_LIMITED', analysis };
+  }
   const safe: string[] = [];
   // Keep search positions in memory. Serializing every reply to FEN stalls the mobile UI.
   const advance = (parent: typeof pos, uci: string): typeof pos => {
@@ -57,10 +75,9 @@ export async function chooseBeginnerMove(d: { engine: OptionedEngine; fen: strin
   const eligible = new Set(safe.length ? safe : legal);
   const limits: SearchLimits = { depth: policy.depth, nodes: policy.nodes, multiPv: legal.length,
     movetimeMs: Math.max(30, Math.min(400, d.remainingMs == null ? 400 : Math.floor(d.remainingMs / 30))) };
-  const preset = BOT_PRESETS.find((bot) => bot.id === d.botId)!;
   const analysis = await d.engine.analyseWith(d.fen, limits, preset.rating >= 1320
     ? { UCI_LimitStrength: true, UCI_Elo: preset.rating, 'Skill Level': 20 }
-    : { UCI_LimitStrength: false, 'Skill Level': policy.skill });
+    : { UCI_LimitStrength: false, 'Skill Level': policy.skill }, 'temporary-strength');
   const ranked = analysis.lines.filter((l) => l.moves[0] && eligible.has(l.moves[0]) && (l.cp != null || l.mate != null))
     .map((l) => ({ uci: l.moves[0]!, cp: score(l) })).sort((a, b) => b.cp - a.cp || a.uci.localeCompare(b.uci));
   // A very short search may produce no usable PV. Play a legal mate-safe move rather than stale engine output.

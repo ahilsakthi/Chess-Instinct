@@ -1,6 +1,6 @@
 import { makeFen } from 'chessops/fen';
 import { makeSan } from 'chessops/san';
-import { BOT_PRESETS } from '../engine/beginnerOpponent';
+import { BOT_PRESETS, type BotPreset } from '../engine/beginnerOpponent';
 import { evaluateDrawState, positionFromFen } from '../domain/drawRules';
 import { uciToMove } from '../domain/featureExtractor';
 import { stdUci } from '../domain/srsScheduler';
@@ -37,7 +37,8 @@ export class WatchPlay {
     const white = BOT_PRESETS.find((b) => b.id === input.whiteBotId), black = BOT_PRESETS.find((b) => b.id === input.blackBotId);
     if (!white || !black) throw new Error('Choose a computer for each side.');
     if (input.fen) positionFromFen(input.fen); // Validate before creating any saved content.
-    const study = await this.d.study.createStudy({ title: `${white.name} vs ${black.name}`, ...(input.fen ? { fen: input.fen } : {}) });
+    const label = (bot: BotPreset) => bot.name === 'Stockfish' && !bot.fullStrength ? `${bot.name} ${bot.rating}` : bot.name;
+    const study = await this.d.study.createStudy({ title: `${label(white)} vs ${label(black)}`, ...(input.fen ? { fen: input.fen } : {}) });
     const tree = await this.d.study.tree(study.id), root = tree.nodes.find((n) => n.parentId === null)!;
     const id = this.d.ids.newId(), now = this.d.time.nowIso();
     const end = evaluateDrawState([root.fen]).automatic;

@@ -110,6 +110,8 @@ export interface RealServicesDeps {
   openBytes: (bytes: Uint8Array) => Promise<Db>;
   createTempDb?: (bytes?: Uint8Array) => Promise<Db>;
   googleAuth?: GoogleAuth;
+  /** Let the native shell paint before the first automatic database snapshot. */
+  firstPaint?: () => Promise<void>;
   beginnerFeatures?: boolean;
   buildNumber?: string;
   time?: TimeSource;
@@ -241,7 +243,10 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
   const accounts = deps.googleAuth && deps.createTempDb ? new AccountService({ db, auth: deps.googleAuth, secrets: deps.secrets,
     createTempDb: deps.createTempDb, time, ids, beforeAccountChange: async () => { await beforeAccountChange?.(); },
     ...(deps.beginnerFeatures ? { seedLocalCatalog: seedCompactPuzzleBank } : {}) }) : undefined;
-  if (accounts) await accounts.restore();
+  // The services aren't published until boot finishes. Reuse this verified
+  // session for boot only. Calls after startup still read the current owner.
+  const bootAllowed = !accounts || !!await accounts.restore();
+  performance.mark('chess:identity');
   const googleCloud = accounts && deps.googleAuth ? new GoogleCloudService({ db, accounts, auth: deps.googleAuth,
     connectivity: deps.connectivity, buildNumber: deps.buildNumber ?? '1.0.17', time, ids }) : undefined;
   const errors = new ErrorReporter({ secrets: deps.secrets, time, ids, build: deps.buildNumber ?? 'development',
@@ -271,9 +276,11 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
     await seedArsenals(d);
     if (deps.beginnerFeatures) await seedCompactPuzzleBank(d);
   };
-  if (!accounts || await accounts.current()) {
+  performance.mark('chess:profile');
+  if (bootAllowed) {
     try { await seedEverything(db); } catch { /* content failures leave the database intact and screens can retry */ }
   }
+  performance.mark('chess:catalogue');
 
   // ---------------------------------------------------------------- Lichess (single global queue)
   const queue = new LichessQueue({ http: deps.http, connectivity: deps.connectivity, time, ...(deps.scheduler ? { scheduler: deps.scheduler } : {}) });
@@ -284,8 +291,8 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
   // Upgrade expiry metadata before native import/stream code can read the existing credential.
   await getToken();
   let interactiveLichessSignIn = false;
-  const configureLinkedSync = async (): Promise<void> => {
-    const allowed = !accounts || !!await accounts.current();
+  const configureLinkedSync = async (restored?: boolean): Promise<void> => {
+    const allowed = restored ?? (!accounts || !!await accounts.current());
     const account = allowed ? await oauth.getLinkedAccount() : null;
     const token = account ? await getToken() : null;
     const row = account ? await db.get<{ last_game_sync_ms: number }>('SELECT last_game_sync_ms FROM lichess_link WHERE id=1') : undefined;
@@ -293,7 +300,8 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
       ? { enabled: true, username: account.username, tokenKey: 'lichess_token', sinceMs: row?.last_game_sync_ms ?? 0 }
       : { enabled: false });
   };
-  await configureLinkedSync();
+  await configureLinkedSync(bootAllowed);
+  performance.mark('chess:linked');
   const explorer = new LichessExplorer({ queue, db, getToken, time });
   const tablebase = new LichessTablebase({ queue, db, time, ...(deps.scheduler ? { scheduler: deps.scheduler } : {}) });
   const cloud = new LichessCloudEval({ queue, db, time });
@@ -368,7 +376,9 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
   // Local edits are durable immediately. Batch the expensive account snapshots
   // in a fixed window so continuous edits cannot postpone a save indefinitely.
   let autoSave: ReturnType<typeof setTimeout> | undefined;
+  let awaitingInitialPaint = false;
   const clearAutoSave = () => {
+    awaitingInitialPaint = false;
     if (autoSave !== undefined) clearTimeout(autoSave);
     autoSave = undefined;
   };
@@ -538,10 +548,11 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
   // ---------------------------------------------------------------- start-up: recover, drain staged imports, analyse
   const startActive = await games.getActiveGame();
   if (startActive) setLive(startActive.gameId);
-  if (deps.drainStagedGames && (!accounts || await accounts.current())) {
+  performance.mark('chess:recovery');
+  if (deps.drainStagedGames && bootAllowed) {
     void track(deps.drainStagedGames(async (line) => { await gamesSync.ingestGameJson(line); }).catch(() => undefined)
       .then(() => { if (deps.analyseOnStart !== false) return runPipeline(() => pipeline.analysePending()); }));
-  } else if (deps.analyseOnStart !== false && (!accounts || await accounts.current())) {
+  } else if (deps.analyseOnStart !== false && bootAllowed) {
     void runPipeline(() => pipeline.analysePending());
   }
 
@@ -1260,13 +1271,15 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
         if (o.localPlayerGame && (o.casualBotId || o.mode !== 'COACHING')) throw new Error('Choose a two-player game without computer help.');
         { const lock = await botLockReason(); if (lock) throw new Error('Finish your Lichess bot game first (or confirm in Settings that it is over).'); }
         const bot = o.casualBotId ? BOT_PRESETS.find((b) => b.id === o.casualBotId) : undefined;
-        if (o.casualBotId && !bot) throw new Error('Choose one of the six practice bots.');
-        if (bot && learning && (await learning.status()).currentLevel < bot.unlockLevel) throw new Error('Finish your current learning level to unlock this bot.');
-        let cap = o.engineStrengthCap;
-        if (bot) cap = bot.rating;
+        if (o.casualBotId && !bot) throw new Error('Choose a practice bot.');
+        // A suggested lesson level never locks practice. Max has no nominal Elo
+        // in saved games, even if a previous manual choice supplied a cap.
+        let cap = bot ? (bot.fullStrength ? undefined : bot.rating) : o.engineStrengthCap;
+        const profile = !bot ? o.engineProfile : bot.fullStrength ? 'LADDER_HARD_APEX'
+          : bot.rating >= 1800 ? 'LADDER_CLUB_PLUS' : 'LADDER_SPARRING_HUMANLIKE';
         if (o.mode === 'CALIBRATION' && cap === undefined) cap = await cal.currentRating(db);
         const input: Parameters<typeof games.createGame>[0] = {
-          mode: bot ? 'COACHING' : o.mode, engineProfile: bot ? 'LADDER_SPARRING_HUMANLIKE' : o.engineProfile, ...(cap !== undefined ? { engineStrengthCap: cap } : {}), playerColor: o.playerColor,
+          mode: bot ? 'COACHING' : o.mode, engineProfile: profile, ...(cap !== undefined ? { engineStrengthCap: cap } : {}), playerColor: o.playerColor,
           ...(o.localPlayerGame ? { localPlayerGame: true } : {}),
           ...(bot ? { casualBotId: bot.id } : {}),
           timeControl: o.timeControl, ...(o.startingFen ? { startingFen: o.startingFen } : {}),
@@ -1957,7 +1970,18 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
       },
       subscribe(listener) { const a = accounts.subscribe(listener), c = googleCloud.subscribe(() => listener()); return () => { a(); c(); }; },
     };
-    if (await accounts.current()) queueCloud();
+    if (await accounts.current()) {
+      if (!deps.firstPaint) queueCloud();
+      else {
+        awaitingInitialPaint = true;
+        // A manual sync, ordinary save or disposal supersedes this initial request.
+        const afterPaint = () => {
+          if (awaitingInitialPaint) queueCloud();
+          awaitingInitialPaint = false;
+        };
+        void deps.firstPaint().then(afterPaint, afterPaint);
+      }
+    }
   }
   return {
     services: services as AppServices & NativeServiceExtras,

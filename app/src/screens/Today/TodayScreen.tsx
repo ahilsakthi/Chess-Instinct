@@ -18,10 +18,17 @@ function BeginnerToday() {
   const s = useServices();
   const go = useNav((n) => n.go);
   const data = useAsync(async () => {
-    const [next, streak, due] = await Promise.all([s.learning!.next(), s.practice!.streak(), s.practice!.due()]);
+    const next = await s.learning!.next();
     const lesson = next.kind === 'LESSON' ? LEARNING_LESSONS.find(item => item.id === next.lessonId) : undefined;
-    return { next, lesson, streak, due: due.length };
+    return { next, lesson };
   }, []);
+  const summary = useAsync(async () => {
+    const practice = s.practice!;
+    if (practice.todaySummary) return practice.todaySummary();
+    const [streak, due] = await Promise.all([practice.streak(), practice.due()]);
+    return { streak, due: due.length };
+  }, []);
+  const streak = summary.data?.streak, due = summary.data?.due ?? 0;
   return <Screen title="Today">
     {data.loading && <Loading />}
     <ErrorNote error={data.error} />
@@ -43,14 +50,16 @@ function BeginnerToday() {
           if (next.kind === 'LESSON') go('learn', { lessonId: next.lessonId }); else go('tactics', { tab: 'daily' });
         }}>{data.data.next.kind === 'LESSON' ? 'Continue' : 'Play daily puzzle'}</button>
       </div>
-      <p className="streak-line small"><Icon name="today" />{data.data.streak.count > 0
-        ? <strong>{data.data.streak.count} {data.data.streak.count === 1 ? 'day' : 'days'} in a row</strong>
-        : data.data.streak.missed ? 'Start a new streak with one puzzle.' : 'Play a puzzle to start your streak.'}</p>
+      {streak && <p className="streak-line small"><Icon name="today" />{streak.count > 0
+        ? <strong>{streak.count} {streak.count === 1 ? 'day' : 'days'} in a row</strong>
+        : streak.missed ? 'Start a new streak with one puzzle.' : 'Play a puzzle to start your streak.'}</p>}
       <div className="today-links">
         {data.data.next.kind === 'LESSON' && <button type="button" onClick={() => go('tactics', { tab: 'daily' })}><Icon name="train" />Daily puzzle<Icon name="chevron" /></button>}
-        {data.data.due > 0 && <button type="button" onClick={() => go('tactics', { tab: 'review' })}><Icon name="back" />Review {data.data.due} {data.data.due === 1 ? 'puzzle' : 'puzzles'}<Icon name="chevron" /></button>}
+        {due > 0 && <button type="button" onClick={() => go('tactics', { tab: 'review' })}><Icon name="back" />Review {due} {due === 1 ? 'puzzle' : 'puzzles'}<Icon name="chevron" /></button>}
         <button type="button" onClick={() => go('review', { from: 'today' })}><Icon name="progress" />Game history<Icon name="chevron" /></button>
       </div>
+      <ErrorNote error={summary.error} />
+      {summary.error && <button type="button" className="btn" onClick={summary.reload}>Try again</button>}
     </>}
   </Screen>;
 }

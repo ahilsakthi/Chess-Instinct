@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { BOT_PRESETS } from '../../engine/beginnerOpponent';
+import { botLabel } from './botLabels';
 import type { WatchState } from '../../services/watchPlay';
 import type { AppServices } from '../../ui/services';
 import { useNav } from '../../ui/stores';
@@ -8,6 +9,10 @@ import { IronChessboard } from '../../components/board/IronChessboard';
 import { ErrorNote, Screen } from '../../components/common/ui';
 
 type Watch = NonNullable<AppServices['watch']>;
+function computerName(id: string): string {
+  const bot = BOT_PRESETS.find(b => b.id === id);
+  return bot ? botLabel(bot) : 'Computer';
+}
 export function WatchGame({ watch, onBack }: { watch: Watch; onBack(): void }) {
   const [white,setWhite] = useState('pip'), [black,setBlack] = useState('milo');
   const [state,setState] = useState<WatchState | null>(null);
@@ -38,7 +43,7 @@ export function WatchGame({ watch, onBack }: { watch: Watch; onBack(): void }) {
   };
   return <Screen title="Watch computers" actions={<button type="button" className="btn btn-small" onClick={() => void back()}>Back</button>}>
     {state ? <>
-      <p className="small muted">{BOT_PRESETS.find((b) => b.id === state.whiteBotId)?.name} as White · {BOT_PRESETS.find((b) => b.id === state.blackBotId)?.name} as Black</p>
+      <p className="small muted">White · {computerName(state.whiteBotId)}<br />Black · {computerName(state.blackBotId)}</p>
       <IronChessboard mode="STUDY" fen={state.fen} interactive={false} />
       <p role="status">{state.reason ?? (state.status === 'RUNNING' ? `${state.fen.split(' ')[1] === 'w' ? 'White' : 'Black'} is thinking…` : 'Paused. Continue when you are ready.')}</p>
       <div className="row">
@@ -52,8 +57,8 @@ export function WatchGame({ watch, onBack }: { watch: Watch; onBack(): void }) {
       </div>
       <p className="small muted">{state.plies} moves by both sides. Saved as analysis; your rating stays the same.</p>
     </> : <>
-      <label className="field">White computer<select value={white} onChange={(e) => setWhite(e.target.value)}>{BOT_PRESETS.map((b) => <option key={b.id} value={b.id}>{b.name} · about {b.rating}</option>)}</select></label>
-      <label className="field">Black computer<select value={black} onChange={(e) => setBlack(e.target.value)}>{BOT_PRESETS.map((b) => <option key={b.id} value={b.id}>{b.name} · about {b.rating}</option>)}</select></label>
+      <label className="field">White computer<select value={white} onChange={(e) => setWhite(e.target.value)}>{BOT_PRESETS.map((b) => <option key={b.id} value={b.id}>{botLabel(b)}</option>)}</select></label>
+      <label className="field">Black computer<select value={black} onChange={(e) => setBlack(e.target.value)}>{BOT_PRESETS.map((b) => <option key={b.id} value={b.id}>{botLabel(b)}</option>)}</select></label>
       <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void run(async () => { const created = await watch.start({ whiteBotId: white,blackBotId: black }); return created.status === 'COMPLETED' ? created : watch.resume(created.id); })}>{busy ? 'Starting…' : 'Watch'}</button>
     </>}
     <ErrorNote error={error} />

@@ -122,7 +122,8 @@ describe('an opponent rating the player picks himself', () => {
   it('rounds, clamps and survives nonsense input', () => {
     expect(opponentForTarget(1608, 1234.6).strengthCap).toBe(1235);
     expect(opponentForTarget(1608, 100).strengthCap).toBe(400);
-    expect(opponentForTarget(1608, 9999).strengthCap).toBe(3000);
+    expect(opponentForTarget(1608, 3100).strengthCap).toBe(3100);
+    expect(opponentForTarget(1608, 9999).strengthCap).toBe(3190);
     expect(opponentForTarget(1608, Number.NaN).strengthCap).toBe(1608);
   });
 

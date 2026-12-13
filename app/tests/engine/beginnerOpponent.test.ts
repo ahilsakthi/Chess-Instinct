@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { chooseBeginnerMove, BEGINNER_POLICIES, BOT_PRESETS, estimateBotStrength } from '../../src/engine/beginnerOpponent';
-import { StubEngine, line } from './helpers';
+import { StubEngine, StubUci, line } from './helpers';
+import { EngineBridge } from '../../src/engine/engineBridge';
+import { createNodeEngine } from '../../src/engine/nodeEngine';
 import { legalUcis, positionFromFen } from '../../src/domain/drawRules';
 import { Orchestrator } from '../../src/engine/orchestrator';
 const START = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
@@ -18,7 +20,7 @@ describe('R21.5 genuinely different beginner opponent policies', () => {
     expect((await chooseBeginnerMove({ engine: eng, fen: START, botId: 'sage', rng: () => 0 })).uci).toBe('e2e4');
     expect(eng.calls[0]!.options.UCI_LimitStrength).toBe(false);
     expect(eng.calls[0]!.options.UCI_Elo).toBeUndefined();
-    expect(BOT_PRESETS.map((b) => b.rating)).toEqual([400, 600, 800, 1000, 1200, 1600]);
+    expect(BOT_PRESETS.filter((b) => BEGINNER_POLICIES[b.id]).map((b) => b.rating)).toEqual([400, 600, 800, 1000, 1200, 1600]);
     expect(BEGINNER_POLICIES.pip!.maxLossCp).toBeGreaterThan(BEGINNER_POLICIES.sage!.maxLossCp);
   });
   it('preserves Stockfish actual weakened bestmove instead of replacing it with full-strength PV1', async () => {
@@ -59,4 +61,60 @@ describe('R21.5 genuinely different beginner opponent policies', () => {
     expect(move.uci).toBe(uci);
     expect(engine.calls[0]?.fen).toBe(fen);
   });
+});
+
+describe('higher practice strengths', () => {
+  it.each([1800, 2000, 2200, 2400, 2600, 2800, 3000, 3190])('uses the actual limited bestmove at %i', async (rating) => {
+    const botId = 'elo' + rating;
+    expect(BOT_PRESETS.find((bot) => bot.id === botId)).toMatchObject({ rating, unlockLevel: 1 });
+    const engine = new StubEngine(() => ({ lines: [line('e2e4', 80, 1)], bestMove: 'd2d4' }));
+    const result = await chooseBeginnerMove({ engine, botId, fen: START, remainingMs: 3000 });
+    expect(result.uci).toBe('d2d4');
+    expect(engine.calls[0]).toMatchObject({
+      options: { UCI_Elo: rating, UCI_LimitStrength: true, 'Skill Level': 20 },
+      limits: { multiPv: 1, movetimeMs: 100 },
+    });
+  });
+  it('plays Max uncapped at full skill with a bounded response time and no artificial error', async () => {
+    const engine = new StubEngine(() => [line('d2d4', 80, 1)]);
+    const decision = await chooseBeginnerMove({ engine, botId: 'max', fen: START });
+    expect(decision).toMatchObject({ uci: 'd2d4', impl: 'STOCKFISH_WASM' });
+    expect(engine.calls[0]!.options).toEqual({ UCI_LimitStrength: false, 'Skill Level': 20 });
+    expect(engine.calls[0]!.limits).toEqual({ multiPv: 1, movetimeMs: 1000 });
+  });
+  it('restores strength after limited and beginner play before queued analysis', async () => {
+    const low = new StubUci('STOCKFISH_WASM');
+    const engine = new EngineBridge({ wasm: async () => low });
+    for (const botId of ['pip', 'elo2800', 'max']) {
+      await chooseBeginnerMove({ engine, botId, fen: START });
+      await engine.analyse(START, { depth: 1 });
+      expect(Object.fromEntries(low.options)).toMatchObject({ UCI_LimitStrength: false, 'Skill Level': 20 });
+    }
+  });
+  it('does not return an illegal move after a timed out search', async () => {
+    const engine = new StubEngine(() => ({ lines: [], bestMove: 'a1a8' }));
+    await expect(chooseBeginnerMove({ engine, botId: 'max', fen: START })).rejects.toThrow(/legal move/);
+  });
+  it('restores prior settings on a failed temporary search before the queued search', async () => {
+    const low = new StubUci('STOCKFISH_WASM');
+    low.failOnAnalyse = [1, 2];
+    const previous = { UCI_LimitStrength: true, UCI_Elo: 1850, 'Skill Level': 17 };
+    const engine = new EngineBridge({ wasm: async () => low, options: previous });
+    const turn = chooseBeginnerMove({ engine, botId: 'elo3000', fen: START });
+    const next = engine.analyseWith(START, { depth: 1 }, {});
+    await expect(turn).rejects.toThrow(/crashed/);
+    await next;
+    expect(Object.fromEntries(low.options)).toEqual(previous);
+  });
+  it('plays legal moves with real Stockfish from beginner through Max', async () => {
+    const engine = new EngineBridge({ wasm: () => createNodeEngine() });
+    try {
+      for (const botId of ['pip', 'elo1800', 'elo3190', 'max']) {
+        const result = await chooseBeginnerMove({ engine, botId, fen: START, remainingMs: 6000 });
+        expect(legalUcis(positionFromFen(START))).toContain(result.uci);
+      }
+    } finally {
+      await engine.quit();
+    }
+  }, 60000);
 });

@@ -83,7 +83,7 @@ it('upgrades the populated v1.0.16 schema6 database in place without replacing s
   try {
     const before = await legacyRows(db);
     expect(await db.get('PRAGMA user_version')).toEqual({user_version:6});
-    expect(await migrate(db)).toBe(16); expect(SCHEMA_VERSION).toBe(16);
+    expect(await migrate(db)).toBe(17); expect(SCHEMA_VERSION).toBe(17);
     await expectLegacyPreserved(db, before);
     expect(await db.get("SELECT setup_plies FROM puzzles WHERE puzzle_id='puzzle-old'")).toEqual({setup_plies:1});
     expect(await db.get("SELECT player_reflection FROM game_moves WHERE id='history-1'")).toEqual({player_reflection:null});

@@ -125,14 +125,13 @@ export interface KpiTargetRow { id: string; kpi_id: KpiId; baseline_value: numbe
 
 /** Writes the spec-default targets once (status BASELINING during days 1-30). */
 export async function seedSpecDefaults(db: Db, ids: IdSource, time: TimeSource): Promise<number> {
-  let n = 0;
-  for (const id of KPI_IDS) {
-    if (await db.get('SELECT 1 FROM kpi_targets WHERE kpi_id = ?', [id])) continue;
-    await db.run("INSERT INTO kpi_targets (id, kpi_id, target_value, status, set_by, effective_from) VALUES (?, ?, ?, 'BASELINING', 'SPEC_DEFAULT', ?)",
-      [ids.newId(), id, KPI_SPECS[id].specTarget, time.nowIso()]);
-    n++;
-  }
-  return n;
+  const existing = new Set((await db.all<{ kpi_id: string }>('SELECT DISTINCT kpi_id FROM kpi_targets')).map((row) => row.kpi_id));
+  const missing = KPI_IDS.filter((id) => !existing.has(id));
+  if (!missing.length) return 0;
+  await db.run(`INSERT INTO kpi_targets (id, kpi_id, target_value, status, set_by, effective_from) VALUES
+    ${missing.map(() => "(?, ?, ?, 'BASELINING', 'SPEC_DEFAULT', ?)").join(',')}`,
+    missing.flatMap((id) => [ids.newId(), id, KPI_SPECS[id].specTarget, time.nowIso()]));
+  return missing.length;
 }
 
 export async function currentTargets(db: Db): Promise<Partial<Record<KpiId, KpiTargetRow>>> {

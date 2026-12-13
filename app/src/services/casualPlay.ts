@@ -20,7 +20,7 @@ export class CasualPlay {
   constructor(private readonly d: { db: Db; time: TimeSource; ids: IdSource; engine: AnalysisProvider; gameCore: CoreLock; assertFairPlay(): Promise<void> }) {}
 
   async setup(gameId: string, botId: string): Promise<void> {
-    if (!BOT_PRESETS.some((b) => b.id === botId)) throw new Error('Choose one of the six practice bots.');
+    if (!BOT_PRESETS.some((b) => b.id === botId)) throw new Error('Choose a practice bot.');
     await this.d.db.transaction(async (tx) => {
       const game = await tx.get<GameRow>('SELECT * FROM games WHERE id = ?', [gameId]);
       if (!game || game.source !== 'IN_APP_COACHING' || game.status !== 'ACTIVE') throw new Error('Help is only available in a casual coaching game against a local bot.');
