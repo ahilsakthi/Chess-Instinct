@@ -42,6 +42,10 @@ export function ReviewScreen() {
   if (selected) return <GameReview key={selected} gameId={selected} onBack={() => { setSelected(null); list.reload(); go('review', params.from ? { from: params.from } : {}); }} />;
   return (
     <Screen title="Game history">
+      <details className="options hist-import" open={!!shared || params.import === 'true' || undefined}>
+        <summary>Import a game</summary>
+        <div className="options-body"><OtbImportCard onImported={list.reload} /></div>
+      </details>
       {list.loading && <Loading />}
       <ErrorNote error={list.error} />
       {list.error && <button type="button" className="btn" disabled={list.loading} onClick={list.reload}>Retry loading games</button>}
@@ -64,10 +68,6 @@ export function ReviewScreen() {
         ))}
       </ul>
       {list.data?.hasOlder && <button type="button" className="btn" disabled={list.loading || !!list.error} onClick={() => setLimit((current) => current + HISTORY_PAGE_SIZE)}>Load older games</button>}
-      <details className="options hist-import" open={!!shared || params.import === 'true' || undefined}>
-        <summary>Import a game</summary>
-        <div className="options-body"><OtbImportCard onImported={list.reload} /></div>
-      </details>
     </Screen>
   );
 }

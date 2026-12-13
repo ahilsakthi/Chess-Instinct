@@ -26,6 +26,27 @@ it('allows a lesson before a slow review queue completes', async () => {
   await screen.findByRole('button', {name:'Review 1 puzzle'});
 });
 
+it.each([0, 2])('keeps both shortcut targets ahead of late streak and review content (%i due)', async (count) => {
+  let finish!: (rows: unknown[]) => void;
+  const pending = new Promise<unknown[]>(resolve => { finish = resolve; });
+  setup(() => pending);
+  const daily = await screen.findByRole('button', { name: 'Daily puzzle' });
+  const history = screen.getByRole('button', { name: 'Game history' });
+  const links = history.parentElement!;
+  const preceding = links.previousElementSibling;
+  expect(history.previousElementSibling).toBe(daily);
+
+  finish(Array(count).fill({}));
+  await screen.findByText('3 days in a row');
+  expect(links.previousElementSibling).toBe(preceding);
+  expect(screen.getByRole('button', { name: 'Daily puzzle' })).toBe(daily);
+  expect(screen.getByRole('button', { name: 'Game history' })).toBe(history);
+  expect(history.previousElementSibling).toBe(daily);
+  if (count) expect(history.nextElementSibling).toBe(screen.getByRole('button', { name: 'Review 2 puzzles' }));
+  fireEvent.click(history);
+  expect(useNav.getState()).toMatchObject({ route: 'review', params: { from: 'today' } });
+});
+
 it('keeps the primary action available while retrying a failed secondary read', async () => {
   const due = vi.fn(async () => [{}]).mockRejectedValueOnce(new Error('Reviews unavailable'));
   const next = setup(due);

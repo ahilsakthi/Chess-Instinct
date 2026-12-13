@@ -50,14 +50,15 @@ function BeginnerToday() {
           if (next.kind === 'LESSON') go('learn', { lessonId: next.lessonId }); else go('tactics', { tab: 'daily' });
         }}>{data.data.next.kind === 'LESSON' ? 'Continue' : 'Play daily puzzle'}</button>
       </div>
+      {/* Late summary rows must not displace a shortcut under a player's finger. */}
+      <div className="today-links">
+        {data.data.next.kind === 'LESSON' && <button type="button" onClick={() => go('tactics', { tab: 'daily' })}><Icon name="train" />Daily puzzle<Icon name="chevron" /></button>}
+        <button type="button" onClick={() => go('review', { from: 'today' })}><Icon name="progress" />Game history<Icon name="chevron" /></button>
+        {due > 0 && <button type="button" onClick={() => go('tactics', { tab: 'review' })}><Icon name="back" />Review {due} {due === 1 ? 'puzzle' : 'puzzles'}<Icon name="chevron" /></button>}
+      </div>
       {streak && <p className="streak-line small"><Icon name="today" />{streak.count > 0
         ? <strong>{streak.count} {streak.count === 1 ? 'day' : 'days'} in a row</strong>
         : streak.missed ? 'Start a new streak with one puzzle.' : 'Play a puzzle to start your streak.'}</p>}
-      <div className="today-links">
-        {data.data.next.kind === 'LESSON' && <button type="button" onClick={() => go('tactics', { tab: 'daily' })}><Icon name="train" />Daily puzzle<Icon name="chevron" /></button>}
-        {due > 0 && <button type="button" onClick={() => go('tactics', { tab: 'review' })}><Icon name="back" />Review {due} {due === 1 ? 'puzzle' : 'puzzles'}<Icon name="chevron" /></button>}
-        <button type="button" onClick={() => go('review', { from: 'today' })}><Icon name="progress" />Game history<Icon name="chevron" /></button>
-      </div>
       <ErrorNote error={summary.error} />
       {summary.error && <button type="button" className="btn" onClick={summary.reload}>Try again</button>}
     </>}
