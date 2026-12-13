@@ -37,8 +37,10 @@ export function PracticeScreen({ onAdvanced }: { onAdvanced?(): void } = {}) {
   if (rush) return <RushSession practice={practice} initial={rush} onExit={() => setRush(null)} />;
   if (missed && services.training.tactics.failedReview) return <Screen title="Missed puzzles" actions={<button type="button" className="btn btn-small" onClick={()=>setMissed(false)}>All puzzles</button>}><MissedPuzzlePractice review={services.training.tactics.failedReview} onGoSolve={()=>setMissed(false)} /></Screen>;
   if (choice) return <PuzzleSession practice={practice} choice={choice} session={session} survival={survival} onBack={leave} />;
+  // Review cards and themes can move a pressed control under the player's finger.
+  // Wait for the initial layout, keeping the previous choices during refresh.
+  if (!data.data && data.loading) return <Screen title="Puzzles"><Loading /></Screen>;
   return <Screen title="Puzzles">
-    {data.loading && <Loading />}
     <ErrorNote error={data.error ?? error} />
     {data.error && <button type="button" className="btn" onClick={data.reload}>Try again</button>}
     {!!data.data?.due.length && <Card title={`Review these: ${data.data.due.length}`}><button type="button" className="btn btn-primary" onClick={() => setChoice({ dueOnly: true })}>Review puzzles</button></Card>}
@@ -51,7 +53,7 @@ export function PracticeScreen({ onAdvanced }: { onAdvanced?(): void } = {}) {
       </span>
     </button>)}</div>
     {data.data?.themes.length === 0 && <EmptyState title="No puzzles ready"><p>Try reopening the app to load the bundled puzzles.</p></EmptyState>}
-    <PracticeFilters themes={data.data?.themes ?? []} initial={lastFilters} onStart={(filters) => { setLastFilters(filters); setChoice(filters); }} />
+    {data.data && <PracticeFilters themes={data.data.themes} initial={lastFilters} onStart={(filters) => { setLastFilters(filters); setChoice(filters); }} />}
     <RushSetup practice={practice} onStart={setRush} />
     <Card title="Timed practice"><p>A short burst of puzzles. Choose how long.</p><div className="row">{([5, 10, 20] as const).map((minutes) => <button type="button" className="btn" key={minutes} disabled={busy} onClick={() => void start(minutes)}>{minutes} minutes</button>)}</div></Card>
     <details className="options"><summary>More practice</summary><div className="options-body">

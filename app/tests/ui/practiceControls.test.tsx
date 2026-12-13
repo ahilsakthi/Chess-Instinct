@@ -38,6 +38,23 @@ test.each([[60001, '1:01'], [60000, '1:00'], [59500, '1:00'], [59000, '0:59'], [
   },
 );
 
+test('puzzle filters stay hidden until the cards above them are ready, including after a retry', async () => {
+  const { s } = practiceFixture();
+  let resume!: () => void;
+  const delay = new Promise<void>(resolve => { resume = resolve; });
+  const themes = s.practice!.themes;
+  s.practice!.themes = vi.fn(themes).mockRejectedValueOnce(new Error('Could not load themes'))
+    .mockImplementationOnce(async () => { await delay; return themes(); });
+  renderUi(<PracticeScreen />, { services: s });
+  expect(screen.queryByText('Choose puzzle filters')).toBeNull();
+  expect(await screen.findByText('Could not load themes')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+  expect(screen.queryByText('Choose puzzle filters')).toBeNull();
+  resume();
+  fireEvent.click(await screen.findByText('Choose puzzle filters'));
+  expect(screen.getByRole('option', { name: 'Forks' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Practise with these filters' })).toBeTruthy();
+});
 test('F040 filters pass inclusive rating and player-move bounds to actual selection',async () => {
   const { s,next } = practiceFixture(); renderUi(<PracticeScreen />, { services: s });
   fireEvent.click(await screen.findByText('Choose puzzle filters'));
