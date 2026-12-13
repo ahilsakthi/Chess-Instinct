@@ -84,27 +84,28 @@ export class GoogleCloudService {
   private resolving = false;
   private manualRequested = false;
   private autoShortCircuit = false;
-  private historyWarning?: { message: string; unsubscribe: () => void };
+  private historyWarning?: string;
+  private unsubscribeOwner?: () => void;
   private conflictHashes: { phone: string; cloud: string } | null = null;
   private resolution: ({ choice: 'PHONE' | 'CLOUD' } & { phone: string; cloud: string }) | null = null;
   constructor(private readonly deps: GoogleCloudServiceDeps) { this.time = deps.time ?? systemTime; this.ids = deps.ids ?? cryptoIds; }
   status(): GoogleCloudStatus {
     const status = structuredClone(this.state);
-    if (this.historyWarning) status.message = this.historyWarning.message;
+    if (this.historyWarning) status.message = this.historyWarning;
     return status;
   }
-  private clearHistoryWarning(): void {
-    this.historyWarning?.unsubscribe();
-    this.historyWarning = undefined;
-  }
-  private warnAboutHistory(playerId: string, message: string): void {
-    this.clearHistoryWarning();
-    const unsubscribe = this.deps.accounts.subscribe(account => {
+  private trackStatusOwner(playerId: string): void {
+    this.unsubscribeOwner?.();
+    this.unsubscribeOwner = this.deps.accounts.subscribe(account => {
       if (account?.playerId === playerId) return;
-      this.clearHistoryWarning();
+      this.unsubscribeOwner?.();
+      this.unsubscribeOwner = undefined;
+      this.historyWarning = undefined;
+      this.conflictHashes = null;
+      this.resolution = null;
+      this.retryUntil = 0;
       this.set({ phase: account ? 'PENDING' : 'SIGNED_OUT', pending: 0, savedAt: null, sheetUrl: null, message: undefined, conflict: undefined });
     });
-    this.historyWarning = { message, unsubscribe };
   }
   /** Root schedules at most one background retry; deadlines are also persisted per account across restarts. */
   nextRetryAt(): string | null { return this.retryUntil>this.time.nowMs() ? new Date(this.retryUntil).toISOString() : null; }
@@ -130,7 +131,11 @@ export class GoogleCloudService {
       return { playerId: owner.player_id, pending, value };
     });
     this.localRevision++;
-    if ((await this.deps.accounts.current())?.playerId === result.playerId) this.set({ phase: this.state.phase === 'SYNCING' ? 'SYNCING' : 'PENDING', pending: result.pending, message: undefined });
+    if ((await this.deps.accounts.current())?.playerId === result.playerId) {
+      // A durable edit (including ACCOUNT_READY) is not a successful retry or a conflict choice.
+      if (['SYNCING', 'CONFLICT', 'ERROR'].includes(this.state.phase)) this.set({ pending: result.pending });
+      else this.set({ phase: 'PENDING', pending: result.pending, message: undefined });
+    }
     return result.value;
   }
   async enqueueSave(reason: string): Promise<void> {
@@ -337,11 +342,14 @@ export class GoogleCloudService {
     if (!(await this.deps.accounts.current())) { this.retryUntil=0;this.set({ phase: 'SIGNED_OUT', pending: 0, savedAt: null, sheetUrl: null, conflict: undefined, message: undefined }); return this.status(); }
     return this.deps.accounts.withAccount(async (session) => {
       const playerId = session.account.playerId;
+      this.trackStatusOwner(playerId);
+      if (trigger === 'AUTO' && this.state.phase === 'CONFLICT') return this.status();
       const batch = await this.deps.db.all<OutboxRow>('SELECT operation_key,revision FROM cloud_outbox WHERE player_id=? ORDER BY created_at,operation_key', [playerId]);
       const state = await this.readState(playerId);
       this.retryUntil=state.retry_until ? Date.parse(state.retry_until) : 0;
       if(this.retryUntil>this.time.nowMs() && (state.retry_mandatory===1 || trigger==='AUTO' && !this.manualRequested)) {
         this.autoShortCircuit=state.retry_mandatory!==1;
+        if (this.state.phase === 'ERROR') return this.status();
         this.set({ phase:'PENDING',pending:batch.length,savedAt:state.cloud_saved_at,sheetUrl:state.sheet_id ? `https://docs.google.com/spreadsheets/d/${state.sheet_id}/edit` : null,
           message:'Google is busy. Your games are saved on this phone; cloud saving will retry shortly.',conflict:undefined });return this.status();
       }
@@ -360,7 +368,7 @@ export class GoogleCloudService {
         const clean = checking && !this.manualRequested && localHash === state.base_hash;
         if (checking && !clean) this.set({ phase: 'SYNCING' });
         const result = await this.readRemote(playerId, state.file_id, clean ? state : undefined);
-        this.clearHistoryWarning();
+        this.historyWarning = undefined;
         if (result === 'unchanged') {
           this.autoShortCircuit = true;
           // The only eligible row is the pause checkpoint. A newer revision must stay queued.
@@ -439,7 +447,7 @@ export class GoogleCloudService {
           this.conflict(local, remote.envelope.snapshot, await snapshotHash(local), await snapshotHash(remote.envelope.snapshot));
           this.set({ message: 'Another phone just saved. Check both copies before choosing.' }); return this.status();
         }
-        if (error instanceof SaveHistoryError) this.warnAboutHistory(playerId,error.message);
+        if (error instanceof SaveHistoryError) this.historyWarning = error.message;
         const first = batch[0];
         state.retry_attempts=Math.min(state.retry_attempts+1,31);
         // After three transient failures back off full snapshots to 1–15 minutes.

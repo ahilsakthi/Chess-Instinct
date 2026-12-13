@@ -29,7 +29,8 @@ export function AccountBoundary({ children }: { children: ReactNode }) {
     return () => { current = false; };
   }, [trainingError, locked, trainingRecovery]);
   const data = useAsync(async () => account ? account.status() : null, [account, online]);
-  const [busy, setBusy] = useState(false);
+  const [operation, setOperation] = useState<'sign-in' | 'sync' | null>(null);
+  const busy = operation !== null;
   const [error, setError] = useState<string | null>(null);
   const [legacyChoice, setLegacyChoice] = useState<{ playerId: string; label: string; changed: boolean; activeGame: boolean } | null>(null);
   const conflictDialog = useRef<HTMLDivElement>(null);
@@ -56,11 +57,16 @@ export function AccountBoundary({ children }: { children: ReactNode }) {
   };
   useEffect(() => account?.subscribe(data.reload), [account, data.reload]);
   useEffect(() => { if (account && data.data?.player && !connected) void pauseForConnection(); }, [account, data.data?.player?.playerId, connected]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { if (data.data?.cloud.phase === 'CONFLICT') conflictDialog.current?.querySelector<HTMLButtonElement>('button')?.focus(); }, [data.data?.cloud.phase]);
+  // A conflict may arrive while the sign-in gate still hides its choices.
+  useEffect(() => {
+    if (connected && !busy && data.data?.cloud.phase === 'CONFLICT') {
+      conflictDialog.current?.querySelector<HTMLButtonElement>('button')?.focus();
+    }
+  }, [data.data?.cloud.phase, busy, connected]);
   if (!account) return <>{children}</>;
   const act = async (fn: () => Promise<void>) => {
     if (busy) return;
-    setBusy(true); setError(null);
+    setOperation(data.data?.player ? 'sync' : 'sign-in'); setError(null);
     try { await fn(); setLegacyChoice(null); data.reload(); } catch (e) {
       if (e instanceof TrainingContentLoadError) { setTrainingError(e.message); return; }
       const choice = e as { code?: string; playerId?: string; accountLabel?: string; activeGame?: boolean } | null;
@@ -72,7 +78,7 @@ export function AccountBoundary({ children }: { children: ReactNode }) {
           ? 'Check Google Play services. If this phone has no Google account, add one in Android Settings. Then try again.'
           : errorText(e));
       }
-    } finally { setBusy(false); }
+    } finally { setOperation(null); }
   };
   // Sign-in can publish the player before catalogue loading completes. Keep the
   // recovery action visible after that transition, without interrupting a live game.
@@ -100,6 +106,9 @@ export function AccountBoundary({ children }: { children: ReactNode }) {
       {data.error && <button type="button" className="btn" onClick={data.reload}>Try again</button>}
     </Screen>
   </main>;
+  // Identity arrives before Drive recovery finishes. Mount readers only after
+  // sign-in settles, without interrupting an existing game for ordinary saves.
+  if (operation === 'sign-in') return <main className="start-failure"><Loading what="Restoring your games" /></main>;
   if (!connected) return <main className="start-failure"><Screen title="Connect to keep playing">
     <p>Your games and progress are safe on this phone.</p>
     <ErrorNote error={error} />

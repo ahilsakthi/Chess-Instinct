@@ -22,6 +22,20 @@ it('keeps a deduplicated outbox offline and replays after reopening the service'
   } finally { await f.db.close(); }
 });
 
+it('keeps a failed restore visible across account-ready and automatic cooldown until retry', async () => {
+  const f = await cloudFixture();
+  try {
+    const cloud = new GoogleCloudService({ ...f, buildNumber: 'v17' });
+    f.server.failSheetOnce = true;
+    const failed = await cloud.sync();
+    expect(failed.phase).toBe('ERROR');
+    await cloud.enqueueSave('ACCOUNT_READY');
+    expect(cloud.status()).toMatchObject({ phase: 'ERROR', message: failed.message, pending: 2 });
+    expect(await cloud.sync({ trigger: 'AUTO' })).toMatchObject({ phase: 'ERROR', message: failed.message });
+    expect((await cloud.sync()).phase).toBe('IDLE');
+  } finally { await f.db.close(); }
+});
+
 it('writes nine game columns once per game after a lost Drive response and Sheet retry', async () => {
   const f = await cloudFixture();
   try {
@@ -86,6 +100,12 @@ it('asks on divergent saves even when timestamps and game counts match, then rem
     await cloudA.enqueueSave('MANUAL'); await cloudA.sync();
     await cloudB.enqueueSave('MANUAL'); await cloudB.sync();
     expect(cloudB.status().phase).toBe('CONFLICT');
+    const conflict = cloudB.status();
+    const calls = server.calls.length;
+    await cloudB.enqueueSave('ACCOUNT_READY');
+    expect(cloudB.status()).toMatchObject(conflict);
+    expect(await cloudB.sync({ trigger: 'AUTO' })).toMatchObject(conflict);
+    expect(server.calls).toHaveLength(calls);
     expect(await b.db.get('SELECT calibrated_rating FROM player_profile')).toEqual({ calibrated_rating: 1500 });
     await cloudB.resolveConflict('CLOUD'); await cloudB.sync();
     expect(cloudB.status().phase).toBe('IDLE');
@@ -104,6 +124,12 @@ it('uses the cloud ETag so another phone cannot be overwritten between compariso
     expect(cloud.status().phase).toBe('CONFLICT');
     expect(JSON.parse(f.server.save()!.body!).snapshot.rating).toBe(1608);
     expect(await f.db.all('SELECT * FROM cloud_outbox')).not.toHaveLength(0);
+    f.setIdentity({ subject: 'other-google-player', name: 'Other player' });
+    await f.accounts.signIn();
+    await cloud.enqueueSave('ACCOUNT_READY');
+    expect(cloud.status()).toMatchObject({ phase: 'PENDING', savedAt: null, sheetUrl: null });
+    expect(cloud.status().conflict).toBeUndefined();
+    await expect(cloud.resolveConflict('PHONE')).rejects.toThrow(/check the cloud save/i);
   } finally { await f.db.close(); }
 });
 
