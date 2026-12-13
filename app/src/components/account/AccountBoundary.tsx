@@ -82,14 +82,15 @@ export function AccountBoundary({ children }: { children: ReactNode }) {
     <button type="button" className="btn btn-primary" onClick={() => { setError(null); data.reload(); void pauseForConnection(); }}>Try again</button>
   </Screen></main>;
   const { player, cloud } = data.data;
-  const saveError = error || cloud.message || 'Your games are safe on this phone. Saving to Drive failed.';
+  const saveError = cloud.message || error || 'Your games are safe on this phone. Saving to Drive failed.';
   return <div className="account-shell">
-    <header className="account-header">
+    <header className="account-header" style={cloud.phase === 'ERROR' ? { flexWrap: 'wrap', rowGap: 0 } : undefined}>
       {player.photoUrl && <img src={player.photoUrl} alt={player.name} referrerPolicy="no-referrer" />}
-      <span>{player.name}</span>
+      <span style={{ flex: 1 }}>{player.name}</span>
       {cloud.phase === 'ERROR' ? <>
-        <span id="account-save-reason" role="alert">{saveError}</span>
-        <button type="button" className="account-retry" aria-describedby="account-save-reason" title={saveError}
+        <span id="account-save-warning" role="alert"
+          style={{ order: 1, flexBasis: '100%', overflowWrap: 'anywhere', paddingBottom: '0.5em' }}>{saveError}</span>
+        <button type="button" className="account-retry" aria-describedby="account-save-warning" title={saveError}
           disabled={busy || !online} onClick={() => void act(account.sync)}>Try saving again</button>
       </> : <span className="small muted" role="status">{cloud.phase === 'SYNCING' ? 'Saving your games…' : cloud.phase === 'PENDING' ? 'Waiting to save' : cloud.savedAt ? '✓ Saved' : ''}</span>}
     </header>

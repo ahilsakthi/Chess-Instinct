@@ -70,8 +70,9 @@ it('keeps complete immutable saves without tags, retries a lost response once an
     expect(partial.phase).toBe('ERROR');
     expect(partial.message).toMatch(/Drive.*Trash/i);
     await cloud.enqueueSave('EDIT');
+    expect(cloud.status().phase).toBe('ERROR');
     expect(cloud.status().message).toBe(partial.message);
-    expect((await cloud.sync({trigger:'AUTO'})).message).toBe(partial.message);
+    expect(await cloud.sync({trigger:'AUTO'})).toMatchObject({phase:'ERROR',message:partial.message});
     expect(await f.db.get('SELECT calibrated_rating FROM player_profile WHERE id=1')).toEqual({calibrated_rating:1777});
     f.server.files.delete(older!.id);
     expect((await cloud.sync()).phase).toBe('ERROR');

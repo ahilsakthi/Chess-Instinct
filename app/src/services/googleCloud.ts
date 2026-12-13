@@ -111,6 +111,7 @@ export class GoogleCloudService {
   subscribe(listener: (status: GoogleCloudStatus) => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
   private set(patch: Partial<GoogleCloudStatus>): void {
     this.state = { ...this.state, ...patch };
+    if (this.historyWarning && this.state.phase === 'PENDING') this.state.phase = 'ERROR';
     for (const listener of this.listeners) { try { listener(this.status()); } catch { /* a view cannot interrupt a durable save */ } }
   }
   private async currentPlayer(): Promise<string> { const current = await this.deps.accounts.current(); if (!current) throw new Error('Sign in to save your games'); return current.playerId; }

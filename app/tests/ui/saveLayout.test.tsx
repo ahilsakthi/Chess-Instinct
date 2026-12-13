@@ -24,10 +24,14 @@ test('save failure and retry keep the same header and game area without a footer
   const content = header.nextElementSibling;
   const nav = screen.getByRole('navigation');
   expect(within(header).getByText('Waiting to save')).toBeTruthy();
-  const reason = 'Drive could not finish this save. Check your connection.';
+  const reason = 'Drive is missing your last save. Check Drive Trash, restore any missing save, then sync again.';
   await act(async () => { cloud = { ...cloud, phase: 'ERROR', message: reason }; notify(); });
   const retry = within(header).getByRole('button', { name: 'Try saving again', description: reason });
   expect(within(header).getByRole('alert').textContent).toBe(reason);
+  const warning = within(header).getByRole('alert');
+  expect(warning.id).not.toBe('account-save-reason'); // Legacy CSS clips this ID to one pixel.
+  expect(warning.style.flexBasis).toBe('100%');
+  expect(header.style.flexWrap).toBe('wrap');
   expect(header.parentElement?.children.length).toBe(2);
   expect(header.nextElementSibling).toBe(content);
   expect(screen.getByRole('navigation')).toBe(nav);
