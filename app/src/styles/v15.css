@@ -397,9 +397,10 @@ input[type='range'] { height: 44px; }
   .today-links button, .nav-btn, .btn { transition: background-color 140ms ease, transform 110ms ease; }
   .today-links button:active, .btn.btn-primary:active { transform: scale(.985); }
 }
-.sign-in > img { margin-top: auto; border-radius: 16px; }
+.sign-in > img { margin-top: auto; align-self: center; border-radius: 16px; }
 .sign-in .screen { margin-top: 0; }
-.sign-in .screen-head { margin: 0; }
+.sign-in .screen-head { margin: 0; justify-content: center; text-align: center; }
+.sign-in .screen > p { text-align: center; }
 .sign-in .screen-head .icon-btn { display: none; }
 .sign-in .screen p { color: var(--muted); }
 .sign-in .screen .btn-primary { margin-top: 14px; }

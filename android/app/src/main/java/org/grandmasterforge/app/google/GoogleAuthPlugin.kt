@@ -2,7 +2,6 @@ package org.grandmasterforge.app.google
 
 import android.accounts.Account
 import android.app.Activity
-import android.content.MutableContextWrapper
 import android.os.CancellationSignal
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.IntentSenderRequest
@@ -16,6 +15,11 @@ import androidx.credentials.GetCredentialRequest
 import androidx.credentials.GetCredentialResponse
 import androidx.credentials.exceptions.ClearCredentialException
 import androidx.credentials.exceptions.GetCredentialException
+import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialInterruptedException
+import androidx.credentials.exceptions.GetCredentialProviderConfigurationException
+import androidx.credentials.exceptions.GetCredentialUnsupportedException
+import androidx.credentials.exceptions.NoCredentialException
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
@@ -89,8 +93,8 @@ class GoogleAuthPlugin : Plugin() {
         val option = GetSignInWithGoogleOption.Builder(WEB_CLIENT_ID).setNonce(nonce).build()
         val request = GetCredentialRequest.Builder().addCredentialOption(option).build()
         activity.runOnUiThread {
-            credentialManager.getCredentialAsync(MutableContextWrapper(activity), request, signal, ContextCompat.getMainExecutor(context), object : CredentialManagerCallback<GetCredentialResponse, GetCredentialException> {
-                override fun onError(e: GetCredentialException) { if (attempt == generation.get()) finishSignInError("Google sign-in was cancelled or is unavailable. Please try again.", "GOOGLE_SIGN_IN_FAILED") }
+            credentialManager.getCredentialAsync(activity, request, signal, ContextCompat.getMainExecutor(context), object : CredentialManagerCallback<GetCredentialResponse, GetCredentialException> {
+                override fun onError(e: GetCredentialException) { if (attempt == generation.get()) credentialFailure(e).let { (message, code) -> finishSignInError(message, code) } }
                 override fun onResult(result: GetCredentialResponse) {
                     if (attempt != generation.get()) return
                     val credential = result.credential
@@ -280,4 +284,16 @@ class GoogleAuthPlugin : Plugin() {
         private const val ACCOUNT_KEY = "google_account"
         private const val MAX_BYTES = 200L * 1024 * 1024 // Same explicit upper file bound as the existing complete local backup bridge.
     }
+}
+
+// Never send provider diagnostics or account information to the WebView.
+internal fun credentialFailure(error: GetCredentialException): Pair<String, String> = when {
+    error.message?.contains("Developer console is not set up correctly", ignoreCase = true) == true ->
+        "Google sign-in needs app setup." to "GOOGLE_CLIENT_CONFIGURATION"
+    error is GetCredentialCancellationException -> "Sign-in closed. Try again." to "GOOGLE_CANCELLED"
+    error is NoCredentialException -> "Choose a Google account on this device." to "GOOGLE_NO_ACCOUNT"
+    error is GetCredentialInterruptedException -> "Sign-in stopped. Try again." to "GOOGLE_INTERRUPTED"
+    error is GetCredentialProviderConfigurationException || error is GetCredentialUnsupportedException ->
+        "Check Google Play services on this device." to "GOOGLE_PROVIDER_UNAVAILABLE"
+    else -> "Couldn’t sign in. Check your connection and retry." to "GOOGLE_SIGN_IN_FAILED"
 }

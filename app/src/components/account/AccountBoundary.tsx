@@ -60,9 +60,9 @@ export function AccountBoundary({ children }: { children: ReactNode }) {
   if (!data.data || !data.data.player) return <main className="start-failure sign-in">
     <img src="/favicon.svg" alt="" width="64" height="64" />
     <Screen title={APP_NAME}>
-      <p>Sign in to save your games and progress to Google Drive.</p>
-      {!connected && <p className="small muted">Connect to the internet to sign in.</p>}
-      <ErrorNote error={error ?? data.error} />
+      {!connected ? <p role="status">Connect to the internet to sign in.</p>
+        : error || data.error ? <ErrorNote error={error || data.error} />
+        : !legacyChoice && <p>Sign in to the game.</p>}
       {legacyChoice ? <Card title="Keep the games on this phone?">
         <p role="status">{legacyChoice.changed ? 'Account changed. Choose again for ' : 'Selected account · '}<strong>{legacyChoice.label}</strong></p>
         <p>There are games here from before sign-in. Use them now or keep a copy for this account in Settings → Backup.</p>

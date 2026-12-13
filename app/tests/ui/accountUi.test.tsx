@@ -20,7 +20,11 @@ test('signed-out account gates screens, then restores and shows the player', asy
   };
   const gameRead = vi.spyOn(s.gameService, 'getActiveGame');
   renderUi(<App services={s} />);
-  fireEvent.click(await screen.findByRole('button', { name: 'Sign in with Google' }));
+  const signIn = await screen.findByRole('button', { name: 'Sign in with Google' });
+  expect(screen.getByRole('heading', { name: 'Chess Boy' })).toBeTruthy();
+  expect(screen.getByText('Sign in to the game.')).toBeTruthy();
+  expect(screen.queryByText(/save your games and progress to Google Drive/i)).toBeNull();
+  fireEvent.click(signIn);
   expect(gameRead).not.toHaveBeenCalled();
   expect(await screen.findByText('Alex')).toBeTruthy();
   expect(screen.getByRole('img', { name: 'Alex' })).toBeTruthy();
@@ -77,4 +81,19 @@ test('legacy prompt shows the new account and requires another choice before con
   fireEvent.click(screen.getByText('Use this account’s saved games'));
   expect(await screen.findByText('Sign in with Google')).toBeTruthy();
   expect(signIn).toHaveBeenLastCalledWith({ expectedPlayerId: 'b', adoptLocalData: false });
+});
+
+test('offline guidance takes priority over a previous sign-in error', async () => {
+  const s = createDemoServices();
+  s.account = {
+    status: async () => ({ player: null, cloud: { phase: 'IDLE', pending: 0, savedAt: null, sheetUrl: null } }),
+    subscribe: () => () => undefined, signIn: async () => { throw new Error('Sign-in closed. Try again.'); },
+    signOut: async () => undefined, sync: async () => undefined, resolveConflict: async () => undefined,
+  };
+  renderUi(<App services={s} />);
+  fireEvent.click(await screen.findByText('Sign in with Google'));
+  expect(await screen.findByText('Sign-in closed. Try again.')).toBeTruthy();
+  fireEvent(window, new Event('offline'));
+  expect(screen.getByText('Connect to the internet to sign in.')).toBeTruthy();
+  expect(screen.queryByText('Sign-in closed. Try again.')).toBeNull();
 });

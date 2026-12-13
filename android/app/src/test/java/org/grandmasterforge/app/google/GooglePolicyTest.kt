@@ -4,6 +4,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class GooglePolicyTest {
+    @Test fun credentialErrorsAreDistinctAndDoNotExposeProviderText() {
+        val errors = listOf(
+            androidx.credentials.exceptions.GetCredentialCancellationException("private"),
+            androidx.credentials.exceptions.NoCredentialException("private"),
+            androidx.credentials.exceptions.GetCredentialInterruptedException("private"),
+            androidx.credentials.exceptions.GetCredentialUnsupportedException("private"),
+            androidx.credentials.exceptions.GetCredentialUnknownException("private"),
+            androidx.credentials.exceptions.GetCredentialCancellationException("10: Developer console is not set up correctly private")
+        ).map { credentialFailure(it) }
+        assertTrue(errors.none { it.first.contains("private") })
+        assertEquals(listOf("GOOGLE_CANCELLED", "GOOGLE_NO_ACCOUNT", "GOOGLE_INTERRUPTED",
+            "GOOGLE_PROVIDER_UNAVAILABLE", "GOOGLE_SIGN_IN_FAILED", "GOOGLE_CLIENT_CONFIGURATION"), errors.map { it.second })
+    }
     @Test fun onlyGoogleDataPathsCanReceiveCredentials() {
         assertNotNull(GoogleUrlPolicy.parseAllowed("https://www.googleapis.com/drive/v3/files?q=x"))
         assertNotNull(GoogleUrlPolicy.parseAllowed("https://www.googleapis.com/upload/drive/v3/files/id?uploadType=media"))
