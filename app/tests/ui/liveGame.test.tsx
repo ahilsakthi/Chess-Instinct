@@ -65,7 +65,8 @@ test('draw claim shown when claimable and calls the service', async () => {
   fireEvent.click(screen.getByRole('button', { name: /claim draw \(50-move rule\)/i }));
   await waitFor(() => expect(s.gameService.claimDraw).toHaveBeenCalledWith('g1', 'FIFTY_MOVE'));
   expect(await screen.findByRole('button', { name: /review this game/i })).toBeTruthy();
-  expect(useNav.getState().locked).toBe(false);
+  // LiveGame releases the navigation lock in an effect after rendering the result.
+  await waitFor(() => expect(useNav.getState().locked).toBe(false));
 });
 
 test('engine fallback banner is shown when the WASM engine took over', () => {
