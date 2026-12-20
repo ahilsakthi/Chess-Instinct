@@ -545,7 +545,38 @@ async function crawlScreen(sc) {
       continue;
     }
     const before = await snapshot();
-    await page.touchscreen.tap(target.x, target.y);
+    const saveNow = sc.name === 'Settings' && entry.label === 'Save now';
+    if (saveNow) {
+      // QA's Google provider always returns 503. A quick retry can start and
+      // finish between snapshots, leaving the same error on both screens.
+      await page.evaluate(({ x, y }) => {
+        const button = document.elementFromPoint(x, y)?.closest('button');
+        if (!button || button.disabled || button.textContent.trim() !== 'Save now') throw Error('Save now target changed');
+        let started = false, finished = false;
+        const observer = new MutationObserver(records => {
+          for (const record of records) {
+            if (record.oldValue === null) started = true;
+            else if (started) finished = true;
+          }
+        });
+        observer.observe(button, { attributes: true, attributeFilter: ['disabled'], attributeOldValue: true });
+        window.__qaSaveRetry = {
+          done: () => finished && button.isConnected && !button.disabled &&
+            document.body.innerText.includes('Your last save did not finish. Your games are still on this phone.'),
+          stop: () => observer.disconnect(),
+        };
+      }, { x: target.x, y: target.y });
+    }
+    try {
+      await page.touchscreen.tap(target.x, target.y);
+      if (saveNow) await until(() => page.evaluate(() => window.__qaSaveRetry?.done() === true),
+        'Save now must disable, re-enable and report the failed QA save');
+    } finally {
+      if (saveNow) await page.evaluate(() => {
+        window.__qaSaveRetry?.stop();
+        delete window.__qaSaveRetry;
+      });
+    }
     await sleep(300);
     const handoff = await checkNativeHandoff(entry.label);
     if (!(await appAlive())) {
@@ -558,14 +589,14 @@ async function crawlScreen(sc) {
     // could not leave - the board that then broke every later screen.
     const startsGame = (sc.name === 'Play' && ['Play', 'Two players on this phone'].includes(entry.label)) ||
       (sc.name === 'Train > Endgames' && entry.label === 'Practise') || (sc.name === 'Train > Special games' && entry.label === 'Start game');
-    let startedGame = false, after = before, why = handoff;
+    let startedGame = false, after = before, why = saveNow ? 'verified save retry and local data warning' : handoff;
     if (handoff) await snapshot();
     if (startsGame) {
       // A loading message during game creation is not proof that the board opened.
       await until(liveGame, 'No playable board after ' + label, 30000);
       startedGame = true;
     }
-    for (let i = 0; !startedGame && !handoff && i < 10; i++) {
+    for (let i = 0; !startedGame && !handoff && !saveNow && i < 10; i++) {
       await sleep(500);
       if (await liveGame()) { startedGame = true; break; }
       after = await snapshot();

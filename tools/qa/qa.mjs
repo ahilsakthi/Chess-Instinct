@@ -110,29 +110,35 @@ const waitText = async (re, ms = 20000) => { const t0 = Date.now(); while (Date.
 const geom = () => page.$eval('cg-board', (e) => { const r = e.getBoundingClientRect(); return { x: r.x, y: r.y, s: r.width / 8, sc: r.width / e.offsetWidth }; });
 async function sendMove(from, to, white = true) {
   const g = await geom(); const xy = (k) => { let f = 'abcdefgh'.indexOf(k[0]), r = +k[1] - 1; if (!white) { f = 7 - f; r = 7 - r; } return [g.x + f * g.s + g.s / 2, g.y + (7 - r) * g.s + g.s / 2]; };
-  await page.touchscreen.tap(...xy(from));
-  // Wait for the app to paint the legal destinations instead of guessing a fixed delay; the low-end emulator is slow.
-  for (let i = 0; i < 30; i++) { if (await page.evaluate(() => !!document.querySelector('cg-board square.move-dest'))) break; await sleep(100); }
-  await page.touchscreen.tap(...xy(to));
+  const [x, y] = xy(from);
+  const key = [x - g.x - g.s / 2, y - g.y - g.s / 2].map(Math.round).join(',');
+  if (await selectedKey() !== key) await page.touchscreen.tap(x, y);
+  if (!(await waitDestsChanged([], key)).length) return false;
+  Object.assign(g, await geom());
+  const [tx, ty] = xy(to);
+  const legal = await page.evaluate((x, y) => [...document.querySelectorAll('cg-board square.move-dest')].some(e => {
+    const r = e.getBoundingClientRect();
+    return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+  }), tx, ty);
+  if (!legal) return false;
+  await page.touchscreen.tap(tx, ty);
+  return true;
 }
-async function randomMove(color) {
-  // A tap that only selects a piece must not count as a move.
-  const before = await occSquares();
-  const g = await geom();
-  const own = await page.evaluate((c) => [...document.querySelectorAll(`cg-board piece.${c}`)].map((e) => { const m = e.style.transform.match(/translate\(([-\d.]+)px,\s*([-\d.]+)px\)/); return m ? [+m[1], +m[2]] : null; }).filter(Boolean), color);
-  for (const [px, py] of own.sort(() => Math.random() - 0.5)) {
-    await page.touchscreen.tap(g.x + px * g.sc + g.s / 2, g.y + py * g.sc + g.s / 2);
-    let d = [];
-    for (let i = 0; i < 4; i++) { d = await page.evaluate(() => [...document.querySelectorAll('cg-board square.move-dest')].map((e) => { const m = e.style.transform.match(/translate\(([-\d.]+)px,\s*([-\d.]+)px\)/); return m ? [+m[1], +m[2]] : null; }).filter(Boolean)); if (d.length) break; await sleep(100); }
-    if (d.length) { const [dx, dy] = d[Math.floor(Math.random() * d.length)]; await page.touchscreen.tap(g.x + dx * g.sc + g.s / 2, g.y + dy * g.sc + g.s / 2); await sleep(300);
-      await page.evaluate(() => { const b = [...document.querySelectorAll('button,piece')].find((e) => /queen/i.test(e.getAttribute('aria-label') || '')); b?.click(); });
-      for (let poll=0; poll<8; poll++) {
-        const after = await occSquares();
-        if (JSON.stringify(before) !== JSON.stringify(after) || await resultCard()) return true;
-        await sleep(100);
-      }
-      return false;
-    }
+import { chooseLegal } from './choose-legal.mjs';
+function activePosition() {
+  const sql = "SELECT current_fen,(SELECT count(*) FROM game_moves WHERE game_id=games.id) FROM games WHERE status='ACTIVE' ORDER BY rowid DESC LIMIT 1";
+  return execFileSync('adb', ['shell', 'run-as org.grandmasterforge.app sqlite3 -readonly databases/grandmaster_forgeSQLite.db "' + sql + '"'], { encoding: 'utf8', timeout: 10000 }).trim().split('|');
+}
+async function playLegalMove() {
+  const [fen, count] = activePosition();
+  if (!fen.includes(' w ')) return false;
+  const move = chooseLegal(fen);
+  if (!move) return false;
+  if (!await sendMove(move.from, move.to)) return false;
+  for (let i = 0; i < 12; i++) {
+    await sleep(200);
+    await page.evaluate(() => document.querySelector('button[aria-label*="queen" i]')?.click());
+    if (await resultCard() || Number(activePosition()[1]) > Number(count)) return true;
   }
   return false;
 }
@@ -175,7 +181,7 @@ async function clearSelection() {
   if (!showing) return;
   const g = await geom();
   // d5: no first move can reach it, so this tap can only clear and never play a move.
-  await page.touchscreen.tap(g.x + 3 * g.sc + g.s / 2, g.y + 3 * g.sc + g.s / 2);
+  await page.touchscreen.tap(g.x + 3 * g.s + g.s / 2, g.y + 3 * g.s + g.s / 2);
   for (let i = 0; i < 10; i++) {
     if (!(await page.evaluate(() => !!document.querySelector('cg-board square.selected')))) return;
     await sleep(100);
@@ -196,16 +202,31 @@ async function waitDestsChanged(beforeKeys, expectKey) {
 }
 /** Play one move and measure how long the board took to show it, so "the piece moves at once" is a number, not an impression. */
 async function timedMove(from, to, white = true) {
-  const g = await geom();
+  await clearSelection();
+  let g = await geom();
+  for (let n = 0; n < 10; n++) {
+    await sleep(200);
+    const next = await geom();
+    if (next.x === g.x && next.y === g.y && next.s === g.s && n >= 2) break;
+    g = next;
+  }
   const pt = (k) => { let f = 'abcdefgh'.indexOf(k[0]), r = +k[1] - 1; if (!white) { f = 7 - f; r = 7 - r; } // key is the square's top-left offset, the same form occSquares reads off a piece's transform, so "did the piece
     // land on that square" is a string comparison of like with like; x/y are the tap point in the middle of the square.
     return { key: `${Math.round(f * g.s)},${Math.round((7 - r) * g.s)}`, x: g.x + f * g.s + g.s / 2, y: g.y + (7 - r) * g.s + g.s / 2 }; };
-  const a = pt(from), b = pt(to);
-  await clearSelection();
+  let a = pt(from), b = pt(to);
   const before = await turnStatus();
   const stale = await destKeys();
   await page.touchscreen.tap(a.x, a.y);
-  const dests = await waitDestsChanged(stale, a.key);
+  let dests = await waitDestsChanged(stale, a.key);
+  if (!dests.length) {
+    await clearSelection();
+    g = await geom();
+    a = pt(from);
+    await page.touchscreen.tap(a.x, a.y);
+    dests = await waitDestsChanged([], a.key);
+  }
+  g = await geom();
+  b = pt(to);
   // No dots means the tap did not select that piece, so there is nothing to move: report it instead of tapping a
   // destination that would land on an empty square and read as "the app ignored the move".
   if (!dests.length) return { after: await occSquares(), st: await turnStatus(), before, elapsed: 0, fromKey: a.key, toKey: b.key, dests: 0, noSelection: true, tapFrom: { x: Math.round(a.x), y: Math.round(a.y) }, tapTo: { x: Math.round(b.x), y: Math.round(b.y) } };
@@ -295,41 +316,49 @@ const setStrength = async (v) => {
   if (!(await onSetupScreen())) { check(`rating stage is still on the setup screen before setting ${v}`, false, (await txt()).slice(0, 140)); return txt(); }
   if (!await pickManual()) { check('manual rating opens', false); return txt(); }
   await page.evaluate((v) => { const el = document.querySelector('#opponent-elo'); if (!el) return false; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, String(v)); el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); return true; }, v); await sleep(800); return txt(); };
-const st600 = await setStrength(600); await shot('19-strength-600');
-check('rating control takes 600 and the screen says so', pickedRating && /about 600/.test(st600) && /Opponent rating:[\s|]*600/.test(st600), (st600.match(/Opponent strength: about \d+|Opponent rating: \d+/g) || []).join(' / ') || st600.slice(0, 140));
+await click('Back to practice bots');
+await sleep(400);
+await page.evaluate(() => [...document.querySelectorAll('button strong')].find(e => /Milo.*600/.test(e.textContent))?.closest('button')?.click());
+await sleep(400);
+check('Milo is selectable at 600', await page.evaluate(() => [...document.querySelectorAll('button[aria-checked=true] strong')].some(e => /Milo.*600/.test(e.textContent))));
+const st1320 = await setStrength(1320); await shot('19-strength-1320');
+check('rating control takes 1320 and the screen says so', pickedRating && /about 1320/.test(st1320) && /Opponent rating:[\s|]*1320/.test(st1320), (st1320.match(/Opponent strength: about \d+|Opponent rating: \d+/g) || []).join(' / ') || st1320.slice(0, 140));
 const st3000 = await setStrength(3000); await shot('19b-strength-3000');
 check('rating control takes 3000 and the screen says so', /about 3000/.test(st3000) && /Opponent rating:[\s|]*3000/.test(st3000), (st3000.match(/Opponent strength: about \d+|Opponent rating: \d+/g) || []).join(' / ') || st3000.slice(0, 140));
-// Play one move against the 600 opponent and keep the board after its reply, so the two strengths can be compared.
+// Play one move against the 1320 opponent and keep the board after its reply, so the two strengths can be compared.
 // QA_SKIP_600_GAME=1 skips this block: a targeted diagnostic run on one API level, where this game start is the step
 // that has stalled twice.
 // Identical legal opening replies are common even at very different strengths.
 async function verifyReply(elo) {
   const until = Date.now() + 30000;
-  while (Date.now() < until && !/Your turn/i.test(await turnStatus())) await sleep(200);
   const sql = 'SELECT engine_strength_cap, (SELECT count(*) FROM game_moves WHERE game_id=games.id) FROM games WHERE status=\'ACTIVE\' ORDER BY rowid DESC LIMIT 1';
-  const game = execFileSync('adb',['shell','run-as org.grandmasterforge.app sqlite3 -readonly databases/grandmaster_forgeSQLite.db "' + sql + '"'], {encoding:'utf8',timeout:10000}).trim();
+  let game;
+  do {
+    await sleep(200);
+    game = execFileSync('adb',['shell','run-as org.grandmasterforge.app sqlite3 -readonly databases/grandmaster_forgeSQLite.db "' + sql + '"'], {encoding:'utf8',timeout:10000}).trim();
+  } while (Date.now() < until && (game !== elo + '|2' || !/Your turn/i.test(await turnStatus())));
   check('the ' + elo + ' game stored the requested cap and the engine replied', game === elo + '|2' && /Your turn/i.test(await turnStatus()), game);
 }
-let occAt600 = null;
-const skip600 = process.env.QA_SKIP_600_GAME === '1';
-if (skip600) { report.notes.push('600-strength game skipped (QA_SKIP_600_GAME=1)'); console.log('SKIP 600-strength game'); }
+let occAt1320 = null;
+const skip1320 = process.env.QA_SKIP_600_GAME === '1';
+if (skip1320) { report.notes.push('1320-strength game skipped (QA_SKIP_600_GAME=1)'); console.log('SKIP 1320-strength game'); }
 else {
-await setStrength(600);
+await setStrength(1320);
 if (await startGame('White')) {
   await sleep(2000);
-  // The comparison below is only worth making if both boards actually moved, so the 600 game's move is proved here
+  // The comparison below is only worth making if both boards actually moved, so the 1320 game's move is proved here
   // first. It uses the same fixed-squares helper as the instant-move check: the old "tap whatever piece comes first"
   // path never played a move, which is how a board that had not moved got compared to another that had not moved.
-  const m600 = await timedMove('e2', 'e4');
-  const moved600 = m600.after.includes(m600.toKey) && !m600.after.includes(m600.fromKey);
-  report.notes.push('600 game first move e2-e4: ' + JSON.stringify({ moved: moved600, elapsed: m600.elapsed, dests: m600.dests, noSelection: !!m600.noSelection }));
-  check('the 600-strength game accepts the first move e2-e4', moved600,
-    `moved=${moved600} elapsed=${m600.elapsed}ms dests=${m600.dests} tapFrom=${m600.tapFrom.x},${m600.tapFrom.y} tapTo=${m600.tapTo.x},${m600.tapTo.y} status=${JSON.stringify(m600.st)}`);
-  await verifyReply(600);
-  occAt600 = await occSquares(); await shot('19c-reply-600');
-  report.notes.push('600 opponent replied to 1.e4: ' + JSON.stringify(occAt600));
+  const m1320 = await timedMove('e2', 'e4');
+  const moved1320 = m1320.after.includes(m1320.toKey) && !m1320.after.includes(m1320.fromKey);
+  report.notes.push('1320 game first move e2-e4: ' + JSON.stringify({ moved: moved1320, elapsed: m1320.elapsed, dests: m1320.dests, noSelection: !!m1320.noSelection }));
+  check('the 1320-strength game accepts the first move e2-e4', moved1320,
+    `moved=${moved1320} elapsed=${m1320.elapsed}ms dests=${m1320.dests} tapFrom=${m1320.tapFrom.x},${m1320.tapFrom.y} tapTo=${m1320.tapTo.x},${m1320.tapTo.y} status=${JSON.stringify(m1320.st)}`);
+  await verifyReply(1320);
+  occAt1320 = await occSquares(); await shot('19c-reply-1320');
+  report.notes.push('1320 opponent replied to 1.e4: ' + JSON.stringify(occAt1320));
   await click('Resign'); await sleep(500); await click('Yes, resign'); await sleep(2000); await click('Done'); await sleep(1500);
-} else { check('a game at 600 starts', false, 'Play did not start at 600'); }
+} else { check('a game at 1320 starts', false, 'Play did not start at 1320'); }
 await setStrength(3000);
 }
 // Game 1 runs first on purpose: the long crawl below can starve a slow CI emulator, and a full game is the key proof.
@@ -376,6 +405,7 @@ while (Date.now() - t0 < GAME1_BUDGET_MIN * 60 * 1000 && hangs < 2) {
       console.log('INSTANT-MOVE attempts', JSON.stringify({ first: describe(first), retry: retry ? describe(retry) : 'not needed' }));
       check('move shows at once (piece on its new square while the opponent thinks)', landed(m) && m.elapsed < 600,
         `first: ${describe(first)} | retry: ${retry ? describe(retry) : 'not needed'}`);
+      if (!landed(m)) break;
       moves++; report.notes.push('instant move at 3000: ' + JSON.stringify({ elapsed: m?.elapsed ?? null, status: m?.st ?? null, piecesOnBoard: m?.pieces ?? null }));
       await verifyReply(3000);
       check('both clocks remain visible after the opening reply', await clocksVisible());
@@ -383,7 +413,7 @@ while (Date.now() - t0 < GAME1_BUDGET_MIN * 60 * 1000 && hangs < 2) {
       report.notes.push('3000 opponent replied to 1.e4: ' + JSON.stringify(occAt3000));
       continue;
     }
-    if (await randomMove('white')) {
+    if (await playLegalMove()) {
       moves++;
       if (moves === 8) await shot('05-midgame');
       if (moves % 10 === 0) console.log('Confirmed player moves', moves);
@@ -435,7 +465,7 @@ try {
   await sleep(3000);
   const resumed = () => sh('adb shell dumpsys activity activities').split('\n').filter(l => /topResumedActivity|mResumedActivity/.test(l)).join(' ');
   const foreground = resumed();
-  const logs = [sh('adb logcat -d -t 3000 -b all'), sh('adb shell dumpsys activity activities'), sh('adb shell dumpsys activity recents')];
+  const logs = [sh('adb logcat -d -b all -s ActivityTaskManager:I'), sh('adb shell dumpsys activity activities'), sh('adb shell dumpsys activity recents')];
   const intent = logs.flatMap(t => t.split('\n')).find(l =>
     /act=android\.intent\.action\.VIEW/.test(l) && /dat=https:\/\/lichess\.org\//i.test(l) &&
     /cmp=(com\.android\.chrome|org\.chromium\.webview_shell)\//.test(l));
@@ -644,13 +674,13 @@ try {
         input.dispatchEvent(new Event('input', { bubbles: true }));
         return true;
       }, card.san) && await waitDeviceState(() => !!document.querySelector('.drill .keypad button[type=submit]:not(:disabled)')) && await click('Submit move');
-      const answered = moved && await waitDeviceState(() => !!document.querySelector('.drill .feedback.ok[role=status] button'));
+      const answered = moved && await waitDeviceState(() => !!document.querySelector('.drill .feedback.ok > [role=status] + div button'));
       if (!answered) throw Error('Missing correct grade at step ' + (index+1));
       if (!target && !await click('Next')) throw Error('Opening recall did not advance');
     }
     await shot('16d-drill-after');
     check('A live opening drill grades the submitted move', match.path.length > 0 &&
-      await page.evaluate(() => !!document.querySelector('.drill .feedback.ok[role=status] button')),
+      await page.evaluate(() => !!document.querySelector('.drill .feedback.ok > [role=status] + div button')),
       match.path.length + ' correct recall moves');
   }
 } catch (e) { check('Opening demonstration and recall completed', false, e.message.slice(0, 150)); await shot('16b-drill-error'); }
@@ -793,7 +823,7 @@ async function playBlackMove() {
 }
 
 // Game 2: avoid a teaching pause in the middle of the restart test. Black moves after each engine reply.
-await setStrength(600);
+await setStrength(1320);
 const blackStarted = await playReady() && await startGame('Black') && await readyForMove();
 const startedGame = lastGame();
 check('game 2 starts (Black)', blackStarted && startedGame.status === 'ACTIVE' && startedGame.color === 'BLACK' && startedGame.plies === 1);
@@ -847,7 +877,7 @@ await navTab('Play');
 check('Play setup is ready for the clock test', await playReady());
 
 // Game 3: flag fall on a 1-minute clock
-await setStrength(600);
+await setStrength(1320);
 await openGameSettings(); await click('Custom');
 await waitDeviceState(() => [...document.querySelectorAll('main label')].some(l => l.textContent.trim() === 'Increment (s)' && l.querySelector('input')));
 const customClock = await page.evaluate(async () => {
