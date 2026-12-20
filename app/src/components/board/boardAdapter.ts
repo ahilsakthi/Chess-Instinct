@@ -30,7 +30,20 @@ export const BOARD_MARK_LABELS = { green: 'Teal', red: 'Avoid (red)', blue: 'Mid
 
 export const chessgroundAdapter: BoardAdapterFactory = (el, config) => {
   const api = Chessground(el, config);
-  return { set: (c) => api.set(c), destroy: () => api.destroy(),cancelPremove:()=>api.cancelPremove() };
+  // A collapsing save banner moves the board without a scroll or resize.
+  // Refresh hit testing before Chessground reads its cached rectangle.
+  const clearBounds = () => api.state.dom.bounds.clear();
+  el.addEventListener('touchstart', clearBounds, { capture: true, passive: true });
+  el.addEventListener('mousedown', clearBounds, true);
+  return {
+    set: (c) => api.set(c),
+    cancelPremove: () => api.cancelPremove(),
+    destroy: () => {
+      el.removeEventListener('touchstart', clearBounds, true);
+      el.removeEventListener('mousedown', clearBounds, true);
+      api.destroy();
+    },
+  };
 };
 
 export const BoardAdapterContext = createContext<BoardAdapterFactory>(chessgroundAdapter);

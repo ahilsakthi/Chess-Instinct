@@ -134,10 +134,25 @@ async function playLegalMove() {
   if (!fen.includes(' w ')) return false;
   const move = chooseLegal(fen);
   if (!move) return false;
-  if (!await sendMove(move.from, move.to)) return false;
+  if (!await sendMove(move.from, move.to)) {
+    console.log('Board tap rejected', count, move, await selectedKey(), await destKeys(), await geom());
+    return false;
+  }
   for (let i = 0; i < 12; i++) {
     await sleep(200);
-    await page.evaluate(() => document.querySelector('button[aria-label*="queen" i]')?.click());
+    const promoted = await page.evaluate(() => {
+      const queen = [...document.querySelectorAll('.promotion-choice button:not(:disabled)')]
+        .find(button => button.textContent.trim() === 'Queen');
+      queen?.click();
+      return !!queen;
+    });
+    if (promoted) {
+      for (let attempt = 0; attempt < 30; attempt++) {
+        if (!await page.evaluate(() => !!document.querySelector('.promotion-choice'))) break;
+        await sleep(100);
+      }
+      if (await page.evaluate(() => !!document.querySelector('.promotion-choice'))) throw Error('Promotion chooser stayed open');
+    }
     if (await resultCard() || Number(activePosition()[1]) > Number(count)) return true;
   }
   return false;
@@ -362,7 +377,7 @@ if (await startGame('White')) {
 await setStrength(3000);
 }
 // Game 1 runs first on purpose: the long crawl below can starve a slow CI emulator, and a full game is the key proof.
-// Game 1: random-ish player (White) against the engine at 3000 until a result
+// Game 1: play legal moves as White against the engine at 3000 until a result.
 check('game 1 starts from the Play setup screen', await onSetupScreen(), (await txt()).slice(0, 120));
 check('game 1 starts', await startGame('White')); await shot('04-game-start');
 const clocksVisible = () => page.evaluate(() => {
