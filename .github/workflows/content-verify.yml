@@ -51,7 +51,8 @@ env:
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # Match the release job so a cold depth-24 verification can finish and save its cache.
+    timeout-minutes: 120
     steps:
       - name: Checkout (token not persisted)
         uses: actions/checkout@v5.0.0
