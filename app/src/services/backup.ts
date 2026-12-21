@@ -263,9 +263,14 @@ const q = (ident: string) => `"${ident.replace(/"/g, '""')}"`;
 
 export async function tableCounts(db: Db): Promise<Record<string, number>> {
   const out: Record<string, number> = {};
-  for (const t of await listTables(db)) {
-    const r = await db.get<{ c: number }>(`SELECT COUNT(*) AS c FROM ${q(t)}`);
-    out[t] = Number(r?.c ?? 0);
+  const tables = await listTables(db);
+  // Bound compound queries below SQLite's term limit and avoid a native round trip per table.
+  for (let i = 0; i < tables.length; i += 64) {
+    const group = tables.slice(i, i + 64);
+    const counts = await db.all<{ idx: number; c: number }>(group.map((table, idx) =>
+      `SELECT ${idx} AS idx, COUNT(*) AS c FROM ${q(table)}`).join(' UNION ALL '));
+    if (counts.length !== group.length) throw new Error('Incomplete backup table counts');
+    for (const row of counts) out[group[row.idx]!] = Number(row.c);
   }
   return out;
 }
@@ -317,13 +322,17 @@ async function userVersion(db: Db): Promise<number> {
  * ON DELETE CASCADE removes children (deleting children of a locked Woodpecker set directly is blocked
  * by trg_wp_no_delete_locked); FK checks are deferred to COMMIT.
  */
-async function wipeAllTables(db: Db, tables: string[]): Promise<void> {
+export async function wipeAllTables(db: Db, tables: string[]): Promise<void> {
   await db.exec('PRAGMA defer_foreign_keys = ON');
   // Migration 005 forbids deleting a locked Woodpecker set row by row. The whole-database wipe is the one allowed exit, so the
   // guard is dropped and put back (same SQL, read from sqlite_master) inside the caller's transaction: a failure rolls both back.
   const guards = await db.all<{ name: string; sql: string }>("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_wp_no_delete_locked_set'");
   for (const g of guards) await db.exec(`DROP TRIGGER ${q(g.name)}`);
-  for (const t of tables) await db.run(`DELETE FROM ${q(t)}`);
+  // Clear the two catalog indexes in bulk before removing their parent puzzles.
+  // Otherwise SQLite cascades into hundreds of thousands of child rows individually.
+  const catalogChildren = new Set(['puzzle_themes', 'puzzle_openings']);
+  for (const t of tables) if (catalogChildren.has(t)) await db.run(`DELETE FROM ${q(t)}`);
+  for (const t of tables) if (!catalogChildren.has(t)) await db.run(`DELETE FROM ${q(t)}`);
   for (const g of guards) await db.exec(g.sql);
 }
 

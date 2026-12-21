@@ -1,0 +1,51 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { expect, it } from 'vitest';
+import { cloudFixture } from './helpers';
+import { freshDb } from '../shared/testDb';
+import { AccountService, stablePlayerId } from '../../src/services/accountService';
+import { seedCompactPuzzleBank } from '../../src/data/compactPuzzleBank';
+import { GoogleCloudService } from '../../src/services/googleCloud';
+import { openSqlJsDb } from '../../src/data/sqljsDb';
+import { MemorySecretStore, seqIds } from '../data/helpers';
+import { importPuzzlePack } from '../../src/data/puzzlePack';
+import { seedContent } from '../../src/data/seedContent';
+
+it.runIf(Boolean(process.env.RESTORE_PACK_DIR))('measures simulated remote recovery over an unbound v16 puzzle catalog', async () => {
+  const path = process.env.RESTORE_PACK_DIR!;
+  const source = await cloudFixture();
+  const db = await freshDb();
+  const { auth, time, connectivity } = source;
+  try {
+    const origin = new GoogleCloudService({ ...source, buildNumber: 'v17' });
+    await seedContent(source.db, { time });
+    await seedCompactPuzzleBank(source.db);
+    for (let i=0;i<5;i++) await origin.enqueueGame(await source.addGame());
+    await origin.sync();
+    expect(origin.status().phase).toBe('IDLE');
+    const manifest = JSON.parse(readFileSync(join(path,'puzzles.manifest.json'),'utf8'));
+    const bytes = new Uint8Array(readFileSync(join(path,'puzzles.ndjson.bin')));
+    const begin = performance.now();
+    const imported = await importPuzzlePack(db, manifest, bytes);
+    expect(imported.puzzles).toBe(56510);
+    await seedContent(db,{ time });
+    await db.run("INSERT INTO rating_history(id,source,rating) VALUES('r','APP_CALIBRATED',1800)");
+    const counts = () => db.get('SELECT (SELECT count(*) FROM games) games,(SELECT count(*) FROM puzzles) puzzles,(SELECT count(*) FROM puzzle_themes) themes');
+    console.log('legacy',await counts(), 'seedMs',performance.now()-begin);
+    const accounts = new AccountService({ db,auth,time,ids:seqIds('target'),secrets:new MemorySecretStore(),createTempDb:(data)=>openSqlJsDb(data) });
+    const cloud = new GoogleCloudService({ db,auth,accounts,connectivity,time,buildNumber:'v17' });
+    const expectedPlayerId = await stablePlayerId('google-player');
+    await expect(accounts.signIn()).rejects.toMatchObject({playerId: expectedPlayerId});
+    source.setIdentity({subject:'google-player', name:'Player'});
+    const start=performance.now();
+    await accounts.signIn({expectedPlayerId,adoptLocalData:false});
+    const signed=performance.now();
+    console.log('signInMs',signed-start);
+    await cloud.sync();
+    const pulled=performance.now();
+    console.log('after pull',await counts(),'pullMs',pulled-signed,'totalMs',pulled-start,'phase',cloud.status().phase);
+    expect(cloud.status().phase).toBe('IDLE');
+    expect(await counts()).toMatchObject({games:5});
+    expect(await db.all('PRAGMA foreign_key_check')).toEqual([]);
+  } finally { await source.db.close(); await db.close(); }
+},240000);

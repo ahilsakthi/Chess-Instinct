@@ -205,8 +205,8 @@ export class GoogleCloudService {
     return id;
   }
   private async readState(playerId: string): Promise<SyncRow> { return await this.deps.db.get<SyncRow>('SELECT folder_id,file_id,sheet_id,base_hash,etag,cloud_saved_at,retry_until,retry_mandatory,retry_attempts,restore_pending FROM cloud_sync_state WHERE player_id=?', [playerId]) ?? { folder_id: null, file_id: null, sheet_id: null, base_hash: null, etag: null, cloud_saved_at: null, retry_until:null,retry_mandatory:0,retry_attempts:0,restore_pending:0 }; }
-  private async saveState(playerId: string, state: SyncRow): Promise<void> {
-    await this.deps.db.run(`INSERT INTO cloud_sync_state(player_id,folder_id,file_id,sheet_id,base_hash,etag,cloud_saved_at,retry_until,retry_mandatory,retry_attempts,restore_pending) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+  private async saveState(playerId: string, state: SyncRow, db = this.deps.db): Promise<void> {
+    await db.run(`INSERT INTO cloud_sync_state(player_id,folder_id,file_id,sheet_id,base_hash,etag,cloud_saved_at,retry_until,retry_mandatory,retry_attempts,restore_pending) VALUES(?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(player_id) DO UPDATE SET folder_id=excluded.folder_id,file_id=excluded.file_id,sheet_id=excluded.sheet_id,base_hash=excluded.base_hash,etag=excluded.etag,cloud_saved_at=excluded.cloud_saved_at,retry_until=excluded.retry_until,retry_mandatory=excluded.retry_mandatory,retry_attempts=excluded.retry_attempts,restore_pending=excluded.restore_pending`, [playerId, state.folder_id, state.file_id, state.sheet_id, state.base_hash, state.etag, state.cloud_saved_at,state.retry_until,state.retry_mandatory,state.retry_attempts,state.restore_pending]);
   }
   private async driveVersion(id: string): Promise<DriveVersion> {
@@ -321,24 +321,24 @@ export class GoogleCloudService {
       this.resolution = { choice,...hashes };return await this.sync({ trigger:'MANUAL' });
     } finally { this.resolving=false; }
   }
-  sync(options: { trigger?: 'AUTO' | 'MANUAL' } = {}): Promise<GoogleCloudStatus> {
+  sync(options: { trigger?: 'AUTO' | 'MANUAL'; afterSignIn?: boolean } = {}): Promise<GoogleCloudStatus> {
     const trigger=options.trigger ?? 'MANUAL';
     if(this.inFlight) { if(trigger==='MANUAL') this.manualRequested=true;return this.inFlight; }
-    const run=this.coalescedSync(trigger);
+    const run=this.coalescedSync(trigger, options.afterSignIn === true);
     const tracked=run.finally(() => { if(this.inFlight===tracked) this.inFlight=null; });
     this.inFlight=tracked;return tracked;
   }
-  private async coalescedSync(trigger: 'AUTO' | 'MANUAL'): Promise<GoogleCloudStatus> {
+  private async coalescedSync(trigger: 'AUTO' | 'MANUAL', afterSignIn: boolean): Promise<GoogleCloudStatus> {
     this.manualRequested=trigger==='MANUAL';this.autoShortCircuit=false;
     const revision=this.localRevision;
-    const first=await this.syncImpl(trigger);
+    const first=await this.syncImpl(trigger, afterSignIn);
     if(this.autoShortCircuit && this.manualRequested) return this.syncImpl('MANUAL');
     // Exactly one follow-up absorbs new durable revisions. Continuing writes remain pending for the next
     // pause/reconnect/result/manual trigger; request storms cannot create an unbounded promise queue.
     if(this.localRevision!==revision && ['IDLE','PENDING'].includes(first.phase) && !this.nextRetryAt()) return this.syncImpl(this.manualRequested ? 'MANUAL':trigger);
     return first;
   }
-  private async syncImpl(trigger: 'AUTO' | 'MANUAL'): Promise<GoogleCloudStatus> {
+  private async syncImpl(trigger: 'AUTO' | 'MANUAL', afterSignIn = false): Promise<GoogleCloudStatus> {
     if (!(await this.deps.accounts.current())) { this.retryUntil=0;this.set({ phase: 'SIGNED_OUT', pending: 0, savedAt: null, sheetUrl: null, conflict: undefined, message: undefined }); return this.status(); }
     return this.deps.accounts.withAccount(async (session) => {
       const playerId = session.account.playerId;
@@ -362,12 +362,26 @@ export class GoogleCloudService {
       if (!(await this.deps.connectivity.isOnline())) { this.set({ phase: 'OFFLINE', message: 'Offline. Your games will save when the internet comes back.' }); return this.status(); }
       let local: CloudSnapshot | null = null; let remote: RemoteSave | null = null;
       try {
-        local = await session.capture();
-        const localHash = await snapshotHash(local);
+        // A newly separated player has only starter data. Avoid reading, sorting
+        // and hashing the entire v16 catalog twice just to discard it on pull.
+        const initial = !state.base_hash && !state.file_id && !state.restore_pending &&
+          !batch.length && !this.resolution && !this.conflictHashes ? await session.initialPull?.() : undefined;
+        const first = initial ? await this.readRemote(playerId, null) : undefined;
+        let localHash: string;
+        if (initial && first && first !== 'unchanged') {
+          const incoming = first.envelope.snapshot;
+          localHash = await snapshotHash(incoming);
+          // Full validation and the writer-version check precede any replacement.
+          await initial(incoming);
+          local = incoming;
+        } else {
+          local = await session.capture();
+          localHash = await snapshotHash(local);
+        }
         // Even a pause-only outbox cannot prove local progress has not changed.
         const clean = checking && !this.manualRequested && localHash === state.base_hash;
         if (checking && !clean) this.set({ phase: 'SYNCING' });
-        const result = await this.readRemote(playerId, state.file_id, clean ? state : undefined);
+        const result = first !== undefined ? first : await this.readRemote(playerId, state.file_id, clean ? state : undefined);
         this.historyWarning = undefined;
         if (result === 'unchanged') {
           this.autoShortCircuit = true;
@@ -380,24 +394,27 @@ export class GoogleCloudService {
         }
         if (clean) this.set({ phase: 'SYNCING' });
         remote = result;
-        const remoteHash = remote ? await snapshotHash(remote.envelope.snapshot) : null;
-        // These matching hashes mean no remote user rows will be applied. Changed remote state still
-        // receives full schema/FK/legal-position validation before any pull or conflict choice.
-        if(remote && remoteHash!==localHash && remoteHash!==state.base_hash) await session.validate(remote.envelope.snapshot);
+        const remoteHash = remote ? (remote.envelope.snapshot === local ? localHash : await snapshotHash(remote.envelope.snapshot)) : null;
         let accepted = local; let acceptedHash = localHash;
         let shouldWrite = !remote || remote.needsSchemaUpgrade;
         if (remote && remoteHash !== localHash) {
           const remoteChanged = !state.base_hash || remoteHash !== state.base_hash;
           const localChanged = !state.base_hash || localHash !== state.base_hash;
           const resolution = this.resolution; this.resolution = null;
-          if (resolution && resolution.phone === localHash && resolution.cloud === remoteHash) {
-            if (resolution.choice === 'CLOUD') { accepted = remote.envelope.snapshot; acceptedHash = remoteHash!; await session.apply(accepted, localHash); }
-            else shouldWrite = true;
-          } else if(state.restore_pending===1) { this.conflict(local,remote.envelope.snapshot,localHash,remoteHash!);return this.status();
-          } else if ((!state.base_hash && !(await session.hasProgress())) || (remoteChanged && !localChanged)) {
+          const choice = resolution?.phone === localHash && resolution.cloud === remoteHash ? resolution.choice : undefined;
+          const pull = choice ? choice === 'CLOUD' : state.restore_pending !== 1 &&
+            ((!state.base_hash && !(await session.hasProgress())) || (remoteChanged && !localChanged));
+          if (pull) {
+            // Apply validates schema, keys and game history before the guarded local replacement.
             accepted = remote.envelope.snapshot; acceptedHash = remoteHash!; await session.apply(accepted, localHash);
-          } else if (remoteChanged && localChanged) { this.conflict(local, remote.envelope.snapshot, localHash, remoteHash!); return this.status(); }
-          else shouldWrite = true;
+          } else {
+            // Validate changed data before offering a choice or overwriting the cloud copy.
+            if (remoteChanged) await session.validate(remote.envelope.snapshot);
+            if (!choice && (state.restore_pending === 1 || (remoteChanged && localChanged))) {
+              this.conflict(local, remote.envelope.snapshot, localHash, remoteHash!); return this.status();
+            }
+            shouldWrite = true;
+          }
         }
         const localErrors = await this.deps.db.all<CloudErrorEvent>('SELECT id,time,build,screen,action,message FROM cloud_errors WHERE player_id=?', [playerId]);
         const errors = errorsById(remote?.envelope.errors ?? [], localErrors);
@@ -408,6 +425,22 @@ export class GoogleCloudService {
         // changed backup. A lost POST response must not generate a clone.
         const backupErrors = (events:CloudErrorEvent[]) => remote?.etag.startsWith('version:') ? events.filter(e=>!e.id.startsWith('sync:')) : events;
         shouldWrite ||= canonicalJson(backupErrors(errors)) !== canonicalJson(backupErrors(remote?.envelope.errors ?? [])) || canonicalJson(gameRatings) !== canonicalJson(remote?.envelope.gameRatings ?? {});
+        // For a completed first download, the account-ready background sync can
+        // populate Sheets. Persist its job and the baseline together before showing
+        // the home screen. A null etag prevents skipping repair after a restart.
+        if (afterSignIn && remote && accepted === remote.envelope.snapshot && !shouldWrite &&
+            !state.base_hash && !state.restore_pending && !batch.length) {
+          state.file_id = remote.id;
+          state.etag = null;
+          state.base_hash = acceptedHash;
+          state.cloud_saved_at = accepted.savedAt;
+          await this.deps.db.transaction(async tx => {
+            await this.saveState(playerId, state, tx);
+            await this.enqueue(tx, playerId, 'save');
+          });
+          this.set({ phase: 'PENDING', pending: await this.pending(playerId), savedAt: accepted.savedAt });
+          return this.status();
+        }
         if (!state.folder_id) {
           const folders = await this.files(`mimeType = '${FOLDER_MIME}' and name = 'Chess Instinct'`);
           state.folder_id = folders.map((file) => file.id).sort()[0] ?? await this.createMetadata({ name: 'Chess Instinct', mimeType: FOLDER_MIME, appProperties: { chessInstinctApp: '1' } });

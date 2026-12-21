@@ -412,12 +412,12 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
     // once a minute instead of exporting the full database every few plies.
     autoSave = setTimeout(() => { void track(syncCloud()); }, watchOnly ? 60_000 : 1500);
   };
-  const syncCloud = async (trigger: 'AUTO' | 'MANUAL' = 'AUTO'): Promise<void> => {
+  const syncCloud = async (trigger: 'AUTO' | 'MANUAL' = 'AUTO', afterSignIn = false): Promise<void> => {
     const drainWatch = finalWatchSave;
     clearAutoSave();
     if (!googleCloud || disposed) return;
     try {
-      const result = await googleCloud.sync({ trigger });
+      const result = await googleCloud.sync({ trigger, afterSignIn });
       // Stop can join the last coalesced pass after it captured its revision.
       // Allow one more pass only for a successful save with outstanding edits.
       if (drainWatch && !disposed && result.phase === 'PENDING' && result.pending > 0 &&
@@ -1989,7 +1989,7 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
         await waitForBackground();
         await accounts.signIn(options);
         // Restore before starter sets are seeded, so an empty new phone never looks like a competing history.
-        await syncCloud('MANUAL');
+        await syncCloud('MANUAL', true);
         await errors.flush();
         await seedEverything(db);
         await refreshOrchestrator();
