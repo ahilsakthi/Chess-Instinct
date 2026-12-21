@@ -186,16 +186,31 @@ export class AccountService {
       });
     });
   }
-  async hasProgress(): Promise<boolean> {
-    for (const table of PROGRESS) if (await this.deps.db.get(`SELECT 1 FROM ${ident(table)} LIMIT 1`)) return true;
-    const audit = await this.deps.db.all<{ event: string }>('SELECT DISTINCT event FROM audit_log');
+  async hasProgress(db: Db = this.deps.db): Promise<boolean> {
+    const audit = await db.all<{ event: string }>('SELECT DISTINCT event FROM audit_log');
     if (audit.some((row) => !TECHNICAL_AUDIT_EVENTS.has(row.event))) return true;
-    const profile = await this.deps.db.get<{ calibrated_rating: number | null; calibrated_puzzle_rating: number | null }>('SELECT calibrated_rating,calibrated_puzzle_rating FROM player_profile WHERE id=1');
+    const profile = await db.get<{ calibrated_rating: number | null; calibrated_puzzle_rating: number | null }>('SELECT calibrated_rating,calibrated_puzzle_rating FROM player_profile WHERE id=1');
     if (profile?.calibrated_rating != null || profile?.calibrated_puzzle_rating != null) return true;
     // New account-owned training/research tables must not become invisible when an additive migration lands.
     const known = new Set([...PROGRESS, ...CONTROL, ...SHIPPED, 'player_profile', 'audit_log', 'lichess_link', 'calibration_runs', 'kpi_targets', 'repertoires', 'fen_eval_cache', 'explorer_cache', 'template_events']);
-    for (const table of await listTables(this.deps.db)) if (!known.has(table) && await this.deps.db.get(`SELECT 1 FROM ${ident(table)} LIMIT 1`)) return true;
+    return this.anyRows(db, [...PROGRESS, ...(await listTables(db)).filter(table => !known.has(table))]);
+  }
+  private async anyRows(db: Db, tables: string[]): Promise<boolean> {
+    // Batch existence probes across the native SQLite bridge, below SQLite's compound select limit.
+    for (let i = 0; i < tables.length; i += 100) {
+      const sql = tables.slice(i, i + 100).map(table => `SELECT 1 AS present FROM ${ident(table)}`).join(' UNION ALL ');
+      if (await db.get(sql + ' LIMIT 1')) return true;
+    }
     return false;
+  }
+  private async pristine(tx: Db): Promise<boolean> {
+    // Any existing account, unsent work, catalog or unrecognised row takes the normal conflict path.
+    if (await this.anyRows(tx, (await listTables(tx)).filter(t => t !== 'player_profile' && t !== 'audit_log'))) return false;
+    const row = await tx.get(`SELECT 1 FROM player_profile WHERE display_name <> 'Player'
+      OR reported_lichess_rapid IS NOT 1608 OR fide_id IS NOT NULL OR aicf_id IS NOT NULL
+      OR calibration_status <> 'PENDING' OR baseline_started_at IS NOT NULL OR phase_ratings <> '{}'
+      OR quote(settings) IS NOT (SELECT dflt_value FROM pragma_table_info('player_profile') WHERE name='settings')`);
+    return !row;
   }
   private async hasActiveGame(): Promise<boolean> { return !!await this.deps.db.get("SELECT id FROM games WHERE status = 'ACTIVE'"); }
   private async noActiveGame(): Promise<void> { if (await this.hasActiveGame()) throw new ActiveAccountGameError(); }
@@ -282,16 +297,23 @@ export class AccountService {
       switchingFence = { ownerId: null, snapshotPlayerId: legacy.playerId, hash: await snapshotHash(legacy),
         legacy: { ...legacy, playerId: 'legacy-' + playerId } };
     }
-    await this.saveIdentity(identity, playerId);
     if (owner && owner.playerId !== playerId || separateLegacy) {
+      await this.saveIdentity(identity, playerId);
       const cached = await readSnapshotPayload(this.deps.db, playerId);
       const state = cached === undefined ? await this.emptySnapshot(playerId, identity.name) : JSON.parse(cached) as CloudSnapshot;
       await this.applyFor(state, playerId, false, undefined, switchingFence);
     } else {
-      await this.deps.db.transaction(async (tx) => {
+      const first = !owner && !legacyProgress && !await this.deps.secrets.get(LICHESS_TOKEN_KEY);
+      const stamp = await this.deps.db.transaction(async (tx) => {
+        if (!owner && await tx.get('SELECT 1 FROM cloud_session')) throw new LocalProgressChangedError();
+        if (!owner && !legacyProgress && await this.hasProgress(tx)) throw new LocalProgressChangedError();
+        const fresh = first && await this.pristine(tx);
+        await this.saveIdentity(identity, playerId, tx);
         await tx.run('INSERT OR IGNORE INTO player_profile(id,display_name,reported_lichess_rapid) VALUES(1,?,1608)', [identity.name || 'Player']);
         await tx.run('INSERT INTO cloud_session(id,player_id,signed_in) VALUES(1,?,1) ON CONFLICT(id) DO UPDATE SET player_id=excluded.player_id,signed_in=1', [playerId]);
+        return fresh ? this.writeStamp(tx) : undefined;
       });
+      if (stamp) this.freshProfile = { playerId, stamp };
     }
     return { ...identity, playerId };
   }

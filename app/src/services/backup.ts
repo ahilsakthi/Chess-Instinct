@@ -622,6 +622,7 @@ export class BackupService {
    * their puzzle lists are copied (before woodpecker_cycles, which require a locked set).
    */
   private async copyAll(src: Db, tables: string[], target: Db): Promise<void> {
+    let jsonAvailable: boolean | undefined;
     const pendingLocks: Array<{ id: unknown; lockedAt: unknown }> = [];
     for (const t of tables) {
       if (t === 'cloud_snapshots') {
@@ -634,7 +635,19 @@ export class BackupService {
       }
       const cols = (await columnsOf(src, t)).map((c) => c.name);
       if (cols.length === 0) continue;
-      const chunk = Math.max(1, Math.floor(900 / cols.length));
+      const bindRows = Math.max(1, Math.floor(900 / cols.length));
+      // One JSON parameter avoids thousands of bridge round trips for legacy catalogs.
+      const catalog = t === 'puzzles' || t === 'puzzle_themes' || t === 'puzzle_openings';
+      if (catalog && jsonAvailable === undefined) {
+        try {
+          jsonAvailable = (await target.get<{ ok: number }>("SELECT json_extract(value,'$[0]') AS ok FROM json_each('[[1]]')"))?.ok === 1;
+        } catch (error) {
+          if (!/no such (table|function|module): (json_each|json_extract)/i.test(String(error))) throw error;
+          jsonAvailable = false;
+        }
+      }
+      const useJson = catalog && jsonAvailable;
+      const chunk = useJson ? 2048 : bindRows;
       const colList = cols.map(q).join(', ');
       const one = `(${cols.map(() => '?').join(', ')})`;
       const schema = await src.get<{ sql: string }>("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", [t]);
@@ -647,9 +660,22 @@ export class BackupService {
         const slice: Record<string, unknown>[] = await src.all(`SELECT ${keyCols.length === 1 && keyCols[0] === 'rowid' ? 'rowid AS __backup_rowid,' : ''}* FROM ${q(t)} ${last ? `WHERE (${keys}) > (${keyCols.map(() => '?').join(',')})` : ''} ORDER BY ${keys} LIMIT ?`, [...(last ?? []), chunk]);
         if (!slice.length) break;
         if (t === 'woodpecker_sets') for (const r of slice) if (r.locked_at != null) pendingLocks.push({ id: r.id, lockedAt: r.locked_at });
-        const params: unknown[] = [];
-        for (const r of slice) for (const c of cols) params.push(t === 'woodpecker_sets' && c === 'locked_at' ? null : (r[c] ?? null));
-        await target.run(`INSERT INTO ${q(t)} (${colList}) VALUES ${slice.map(() => one).join(', ')}`, params);
+        const values = slice.map(r => cols.map(c => t === 'woodpecker_sets' && c === 'locked_at' ? null : (r[c] ?? null)));
+        // SQLite JSON can truncate embedded NULs and change numeric precision. Route
+        // those pages, blobs and oversized messages through the original bind path.
+        const safe = useJson && values.every(row => row.every(v => v === null ||
+          (typeof v === 'string' && !/[\u0000\uD800-\uDFFF]/u.test(v)) ||
+          (typeof v === 'number' && Number.isSafeInteger(v) && !Object.is(v, -0))));
+        const payload = safe ? JSON.stringify(values) : undefined;
+        if (payload && new TextEncoder().encode(payload).length <= 512 * 1024) {
+          const fields = cols.map((_, i) => `json_extract(value, '$[${i}]')`).join(', ');
+          await target.run(`INSERT INTO ${q(t)} (${colList}) SELECT ${fields} FROM json_each(?)`, [payload]);
+        } else {
+          for (let i = 0; i < values.length; i += bindRows) {
+            const page = values.slice(i, i + bindRows);
+            await target.run(`INSERT INTO ${q(t)} (${colList}) VALUES ${page.map(() => one).join(', ')}`, page.flat());
+          }
+        }
         const tail = slice[slice.length - 1]!;
         last = keyCols.map((column) => column === 'rowid' ? tail.__backup_rowid : tail[column]);
         if (slice.length < chunk) break;

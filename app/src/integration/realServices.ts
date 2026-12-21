@@ -256,7 +256,10 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
   const nativeCrash = await deps.googleAuth?.consumeCrash?.();
   if (nativeCrash) await errors.report(nativeCrash);
   await errors.flush();
-  await pruneExpiredExplorerCache(db, time.nowIso());
+  // Cache reads enforce expiry themselves. Keep optional native work off the
+  // first screen, but never start it during a fresh account's Drive pull.
+  let deferBootTasks = !!(accounts && bootAllowed && deps.firstPaint);
+  if (!deferBootTasks) await pruneExpiredExplorerCache(db, time.nowIso());
   const gamesRepo = new GamesRepo(db);
   const movesRepo = new MovesRepo(db);
   const autopsiesRepo = new AutopsiesRepo(db);
@@ -358,7 +361,10 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
     await assertNoLiveGame('Showing opening practice analysis');
     return result;
   } } });
-  try { await training.readiness.seedDefaults(); } catch { /* KPI defaults are best-effort */ }
+  const seedTargets = async (): Promise<void> => {
+    try { await training.readiness.seedDefaults(); } catch { /* KPI defaults are best-effort */ }
+  };
+  if (bootAllowed) await seedTargets();
 
   // ---------------------------------------------------------------- background work tracking
   const pending = new Set<Promise<unknown>>();
@@ -861,7 +867,7 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
       await deps.reminders.apply(planReminders({ now: new Date(time.nowMs()), tournament: t ? { name: t.name, date: t.date } : null, backupWeekly: st.backupReminderWeekly }), { askPermission });
     } catch { /* reminders are best-effort and never block the app */ }
   };
-  void track(syncReminders(false));
+  if (!deferBootTasks) void track(syncReminders(false));
 
   // ---------------------------------------------------------------- monthly re-calibration + Day-30 proposals (H-11)
   const runMaintenance = async (): Promise<MaintenanceReport> => {
@@ -1986,16 +1992,19 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
       },
       async signIn(options = {}) {
         if (!(await deps.connectivity.isOnline())) throw new Error('Connect to the internet to sign in.');
+        deferBootTasks = false;
         await waitForBackground();
         await accounts.signIn(options);
         // Restore before starter sets are seeded, so an empty new phone never looks like a competing history.
         await syncCloud('MANUAL', true);
         await errors.flush();
         await seedEverything(db);
+        await seedTargets();
         await refreshOrchestrator();
         await saveProgress('ACCOUNT_READY');
       },
       async signOut() {
+        deferBootTasks = false;
         await waitForBackground();
         if (await accounts.current()) { await googleCloud.enqueueSave('SIGN_OUT'); await syncCloud('MANUAL'); }
         await accounts.signOut();
@@ -2009,12 +2018,18 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
       },
       subscribe(listener) { const a = accounts.subscribe(listener), c = googleCloud.subscribe(() => listener()); return () => { a(); c(); }; },
     };
-    if (await accounts.current()) {
+    if (bootAllowed) {
       if (!deps.firstPaint) queueCloud();
       else {
         awaitingInitialPaint = true;
+        const bootVersion = accountChangeVersion;
         // A manual sync, ordinary save or disposal supersedes this initial request.
         const afterPaint = () => {
+          if (deferBootTasks && !disposed && accountChangeVersion === bootVersion) {
+            deferBootTasks = false;
+            void track(pruneExpiredExplorerCache(db, time.nowIso()));
+            void track(syncReminders(false));
+          }
           if (awaitingInitialPaint) queueCloud();
           awaitingInitialPaint = false;
         };

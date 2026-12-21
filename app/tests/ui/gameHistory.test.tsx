@@ -1,9 +1,9 @@
-import { fireEvent, screen } from '@testing-library/react';
+import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { vi } from 'vitest';
 import { ReviewScreen } from '../../src/screens/Review/ReviewScreen';
 import { createDemoServices } from '../../src/ui/demoServices';
 import type { GameSummary } from '../../src/ui/services';
-import { resetUiStores } from '../../src/ui/stores';
+import { resetUiStores, useNav } from '../../src/ui/stores';
 import { renderUi } from './helpers';
 
 test('browses beyond 50 games and keeps history search and result filters when returning from review', async () => {
@@ -42,4 +42,15 @@ test('browses beyond 50 games and keeps history search and result filters when r
   expect(await screen.findByRole('button', { name: /Old rival/ })).toBeTruthy();
   expect((screen.getByRole('searchbox', { name: 'Search loaded games' }) as HTMLInputElement).value).toBe('OLD RIVAL');
   expect((screen.getByRole('combobox', { name: 'Result' }) as HTMLSelectElement).value).toBe('draw');
+});
+
+test('opening a specific game does not fetch the hidden history page', async () => {
+  resetUiStores();
+  const services = createDemoServices();
+  useNav.setState({params: {gameId: 'sample-1'}});
+  const list = vi.spyOn(services.gameService, 'listGames');
+  const review = vi.spyOn(services.gameService, 'getReview');
+  renderUi(<ReviewScreen />, { services });
+  await waitFor(() => expect(review).toHaveBeenCalled());
+  expect(list).not.toHaveBeenCalled();
 });

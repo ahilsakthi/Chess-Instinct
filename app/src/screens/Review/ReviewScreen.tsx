@@ -20,6 +20,11 @@ import { shouldJournal } from '../../domain/journal';
 
 const RESULT_FOR = (g: GameSummary) => g.result === '*' ? (g.status === 'COMPLETED' ? 'no result' : 'in progress') : g.result === '1/2-1/2' ? 'draw' : (g.result === '1-0') === (g.playerColor === 'WHITE') ? 'win' : 'loss';
 const HISTORY_PAGE_SIZE = 50;
+const historyDate = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+function formatHistoryDate(value: string): string {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? 'Unknown date' : historyDate.format(date);
+}
 type HistoryResult = 'all' | 'win' | 'draw' | 'loss';
 
 export function ReviewScreen() {
@@ -31,15 +36,17 @@ export function ReviewScreen() {
   const [search, setSearch] = useState('');
   const [result, setResult] = useState<HistoryResult>('all');
   const list = useAsync(async () => {
+    // A direct review opens without querying an invisible page of 51 games.
+    if (selected) return undefined;
     const games = await s.gameService.listGames(limit + 1);
     return { games: games.slice(0, limit), hasOlder: games.length > limit };
-  }, [limit]);
+  }, [limit, selected]);
   const shared = useUi((u) => u.sharedPgn);
   const query = search.trim().toLocaleLowerCase();
   const games = list.data?.games.filter((g) => (result === 'all' || RESULT_FOR(g) === result)
     && (!query || [displayOpponent(g.opponentName), g.openingName].some((text) => text?.toLocaleLowerCase().includes(query))));
 
-  if (selected) return <GameReview key={selected} gameId={selected} onBack={() => { setSelected(null); list.reload(); go('review', params.from ? { from: params.from } : {}); }} />;
+  if (selected) return <GameReview key={selected} gameId={selected} onBack={() => { setSelected(null); go('review', params.from ? { from: params.from } : {}); }} />;
   return (
     <Screen title="Game history">
       <details className="options hist-import" open={!!shared || params.import === 'true' || undefined}>
@@ -62,7 +69,7 @@ export function ReviewScreen() {
           <li key={g.id}>
             <button type="button" className="list-item" disabled={g.status !== 'COMPLETED'} onClick={() => setSelected(g.id)}>
               <span><strong>{displayOpponent(g.opponentName)}</strong> · {g.playerColor === 'WHITE' ? 'White' : 'Black'} · {RESULT_FOR(g)}</span>
-              <span className="small muted">{g.openingName ?? (g.mode ? g.mode.replace(/_/g, ' ').toLowerCase() : g.source === 'OTB_PGN_UPLOAD' ? 'played away from the app' : 'Lichess game')} · {new Date(g.startedAt).toLocaleDateString('en-GB',{ day: 'numeric',month: 'short',year: 'numeric' })}{g.status !== 'COMPLETED' ? ' · in progress' : g.analysisStatus === 'CANCELLED' ? ' · analysis stopped' : g.analysisStatus === 'FAILED' ? ' · analysis needs another try' : g.analysisStatus !== 'DONE' ? ' · analysing…' : ''}</span>
+              <span className="small muted">{g.openingName ?? (g.mode ? g.mode.replace(/_/g, ' ').toLowerCase() : g.source === 'OTB_PGN_UPLOAD' ? 'played away from the app' : 'Lichess game')} · {formatHistoryDate(g.startedAt)}{g.status !== 'COMPLETED' ? ' · in progress' : g.analysisStatus === 'CANCELLED' ? ' · analysis stopped' : g.analysisStatus === 'FAILED' ? ' · analysis needs another try' : g.analysisStatus !== 'DONE' ? ' · analysing…' : ''}</span>
             </button>
           </li>
         ))}
