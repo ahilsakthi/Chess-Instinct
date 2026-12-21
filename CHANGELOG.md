@@ -9,6 +9,13 @@ bullets; the updater reads it, the screen never shows it.
 
 Add a section as part of the work, not on release day: a tag with no section here cannot ship.
 
+## v1.0.18
+
+- Restore saved games from Google Drive faster on a new phone.
+- Keep games played before sign-in separate from your Google saves.
+- Open a game review without loading the full history first.
+- Resume a pending game log update after restarting the app.
+
 ## v1.0.17
 
 - The update screen shows a short list of what is new, and nothing else.

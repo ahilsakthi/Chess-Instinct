@@ -23,7 +23,7 @@ env:
   # Every image in the matrix runs the tap crawl (tools/qa/crawl.mjs) and the crawl is a failing gate: a screen whose
   # control swallows a tap fails the job by name. A cancelled or timed-out job fails too, so a run that never started
   # can never be mistaken for a pass.
-  QA_RELEASE_TAG: v1.0.17
+  QA_RELEASE_TAG: v1.0.18
   NODE_VERSION: '22.20.0'
   JAVA_VERSION: '21'
   ANDROID_PLATFORM: 'platforms;android-36'
