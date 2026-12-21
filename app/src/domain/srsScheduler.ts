@@ -255,25 +255,7 @@ export async function importRepertoirePgn(db: Db, ids: IdSource, time: TimeSourc
   const res: ImportResult = { games: games.length, nodesAdded: 0, nodesExisting: 0, skippedMoves: 0, version: rep.version };
   const createdIds=new Set<string>();
   await db.transaction(async (tx) => {
-    for (const game of games) {
-      const start = startingPosition(game.headers);
-      if (start.isErr) { res.skippedMoves++; continue; }
-      const eco = game.headers.get('ECO') ?? null;
-      const walk = async (node: PgnNode<PgnNodeData>, pos: Position, parentId: string | null): Promise<void> => {
-        for (const child of node.children) {
-          const p = pos.clone();
-          const mv = parseSan(p, child.data.san);
-          if (!mv) { res.skippedMoves++; continue; }
-          const uci = stdUci(p, mv);
-          const notes = (child.data.comments ?? []).map((c) => parseComment(c).text.trim()).filter(Boolean).join(' ') || null;
-          const r = await upsertNode(tx, ids, time, { repertoireId, parentId, fenBefore: fenOf(p), uci, playerColor: color, ecoCode: eco, notes });
-          if (r.created) {res.nodesAdded++;createdIds.add(r.id);} else res.nodesExisting++;
-          p.play(mv);
-          await walk(child, p, r.id);
-        }
-      };
-      await walk(game.moves, start.value, null);
-    }
+    await walkRepertoireGames(games, repertoireId, color, res, input => upsertNode(tx, ids, time, input), createdIds);
     // Manual entry must roll back legal prefixes too, so the player can correct and retry the full line.
     if (strict && res.skippedMoves) throw new Error('Illegal move or starting position. Check the PGN and try again. Nothing was added.');
     if (expectedMoves !== undefined && expectedMoves !== res.nodesAdded + res.nodesExisting) {
@@ -289,6 +271,64 @@ export async function importRepertoirePgn(db: Db, ids: IdSource, time: TimeSourc
   return res;
 }
 
+async function walkRepertoireGames(
+  games: ReturnType<typeof parsePgnGames>, repertoireId: string, color: Color,
+  res: Pick<ImportResult, 'nodesAdded' | 'nodesExisting' | 'skippedMoves'>,
+  add: (input: Parameters<typeof upsertNode>[3]) => ReturnType<typeof upsertNode>, createdIds?: Set<string>,
+): Promise<void> {
+  for (const game of games) {
+    const start = startingPosition(game.headers);
+    if (start.isErr) { res.skippedMoves++; continue; }
+    const eco = game.headers.get('ECO') ?? null;
+    const walk = async (node: PgnNode<PgnNodeData>, pos: Position, parentId: string | null): Promise<void> => {
+      for (const child of node.children) {
+        const p = pos.clone();
+        const mv = parseSan(p, child.data.san);
+        if (!mv) { res.skippedMoves++; continue; }
+        const uci = stdUci(p, mv);
+        const notes = (child.data.comments ?? []).map((c) => parseComment(c).text.trim()).filter(Boolean).join(' ') || null;
+        const r = await add({ repertoireId, parentId, fenBefore: fenOf(p), uci, playerColor: color, ecoCode: eco, notes });
+        if (r.created) {res.nodesAdded++;createdIds?.add(r.id);} else res.nodesExisting++;
+        p.play(mv);
+        await walk(child, p, r.id);
+      }
+    };
+    await walk(game.moves, start.value, null);
+  }
+}
+
+// A newly created set has no learned progress or stored aliases. Deduplicate
+// parent/move pairs in traversal order before crossing the native bridge.
+async function seedNewArsenal(tx: Db, ids: IdSource, time: TimeSource, d: typeof DEFAULT_ARSENALS[number]) {
+  const id = await createRepertoire(tx, ids, time, d);
+  const index = new Map<string, string>();
+  const rows: unknown[][] = [];
+  const result = { nodesAdded: 0, nodesExisting: 0, skippedMoves: 0 };
+  await walkRepertoireGames(parsePgnGames(d.pgn), id, d.color, result, async input => {
+    const key = JSON.stringify([input.parentId, input.uci]);
+    const found = index.get(key);
+    if (found) return { id: found, created: false };
+    const pos = positionFromFen(input.fenBefore);
+    const player = turnColor(pos) === input.playerColor;
+    const ply = plyOf(pos);
+    const played = playUci(pos, input.uci);
+    if (!played) throw new Error('Illegal starter move');
+    const node = ids.newId();
+    index.set(key, node);
+    rows.push([node, id, input.parentId, input.fenBefore, fenOf(pos), played.uci, played.san, ply,
+      input.ecoCode ?? null, player ? 1 : 0, input.notes ?? null, time.nowIso()]);
+    return { id: node, created: true };
+  });
+  // 12 parameters per row, below the 900-parameter compatibility budget.
+  for (let i = 0; i < rows.length; i += 75) {
+    const page = rows.slice(i, i + 75);
+    await tx.run('INSERT INTO repertoire_nodes (id, repertoire_id, parent_id, fen_before, fen_after, uci, san, ply, eco_code, is_player_move, notes, srs_next_review_at) VALUES ' +
+      page.map(() => '(?,?,?,?,?,?,?,?,?,?,?,?)').join(','), page.flat());
+  }
+  if (rows.length) await tx.run('UPDATE repertoires SET version = version + 1, updated_at = ? WHERE id = ?', [time.nowIso(), id]);
+  return result;
+}
+
 export interface DefaultArsenalReport { created: number; lines: number; skippedMoves: number }
 
 /**
@@ -302,10 +342,7 @@ export async function ensureDefaultArsenals(db: Db, ids: IdSource, time: TimeSou
   const existing = await listRepertoires(db);
   for (const d of DEFAULT_ARSENALS) {
     if (existing.some((r) => r.arsenal_type === d.arsenalType && r.color === d.color)) continue;
-    const id = await createRepertoire(db, ids, time, {
-      name: d.name, color: d.color, coverage: d.coverage, arsenalType: d.arsenalType, description: d.description,
-    });
-    const imported = await importRepertoirePgn(db, ids, time, id, d.pgn);
+    const imported = await db.transaction(tx => seedNewArsenal(tx, ids, time, d));
     report.created++;
     report.lines += imported.nodesAdded;
     report.skippedMoves += imported.skippedMoves;

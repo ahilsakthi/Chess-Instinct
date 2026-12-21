@@ -317,13 +317,28 @@ async function userVersion(db: Db): Promise<number> {
   return Number(r?.user_version ?? 0);
 }
 
-/**
- * Deletes every row of every table inside the caller's transaction. Parents are deleted first so
- * ON DELETE CASCADE removes children (deleting children of a locked Woodpecker set directly is blocked
- * by trg_wp_no_delete_locked); FK checks are deferred to COMMIT.
- */
+async function populatedTables(db: Db, tables: string[]): Promise<string[]> {
+  const populated: string[] = [];
+  for (let i = 0; i < tables.length; i += 64) {
+    const page = tables.slice(i, i + 64);
+    const rows = await db.all<{ idx: number; occupied: number }>(page.map((table, idx) =>
+      `SELECT ${idx} AS idx, EXISTS(SELECT 1 FROM ${q(table)}) AS occupied`).join(' UNION ALL '));
+    if (rows.length !== page.length) throw new Error('Incomplete restore table probe');
+    rows.forEach((row, idx) => {
+      if (Number(row.idx) !== idx || ![0, 1].includes(Number(row.occupied))) throw new Error('Invalid restore table probe');
+      if (Number(row.occupied)) populated.push(page[idx]!);
+    });
+  }
+  return populated;
+}
+
+/** Delete Woodpecker parents first so cascading deletes respect lock guards. */
 export async function wipeAllTables(db: Db, tables: string[]): Promise<void> {
+  // The caller holds the write lease. Probe all tables together instead of sending
+  // dozens of empty DELETE statements across the Android bridge on first login.
+  const populated = await populatedTables(db, tables);
   await db.exec('PRAGMA defer_foreign_keys = ON');
+  if (!populated.length) return;
   // Migration 005 forbids deleting a locked Woodpecker set row by row. The whole-database wipe is the one allowed exit, so the
   // guard is dropped and put back (same SQL, read from sqlite_master) inside the caller's transaction: a failure rolls both back.
   const guards = await db.all<{ name: string; sql: string }>("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_wp_no_delete_locked_set'");
@@ -331,9 +346,11 @@ export async function wipeAllTables(db: Db, tables: string[]): Promise<void> {
   // Clear the two catalog indexes in bulk before removing their parent puzzles.
   // Otherwise SQLite cascades into hundreds of thousands of child rows individually.
   const catalogChildren = new Set(['puzzle_themes', 'puzzle_openings']);
-  for (const t of tables) if (catalogChildren.has(t)) await db.run(`DELETE FROM ${q(t)}`);
-  for (const t of tables) if (!catalogChildren.has(t)) await db.run(`DELETE FROM ${q(t)}`);
+  for (const t of populated) if (catalogChildren.has(t)) await db.run(`DELETE FROM ${q(t)}`);
+  for (const t of populated) if (!catalogChildren.has(t)) await db.run(`DELETE FROM ${q(t)}`);
   for (const g of guards) await db.exec(g.sql);
+  // Abort the transaction if a trigger populated an initially empty table.
+  if ((await populatedTables(db, tables)).length) throw new Error('Incomplete restore cleanup');
 }
 
 // ------------------------------------------------------------------------------------------ service
@@ -544,7 +561,11 @@ export class BackupService {
         const bindPlayerId=cloudOptions.manualAccount?.playerId ?? cloudOptions.bindPlayerId;
         const copiedTables = preserveCloudTables ? liveTables.filter((table) => !table.startsWith('cloud_')) : liveTables;
         await wipeAllTables(tx, copiedTables);
-        await withRestoreInsertGuards(tx, () => this.copyAll(src, copiedTables, tx));
+        // Read the migrated source, never trust pre-migration counts for this decision.
+        // Keep the membership boundary even when empty so pending locks are reapplied.
+        const populated = new Set(await populatedTables(src, copiedTables));
+        const transfer = copiedTables.filter(t => populated.has(t) || t === 'woodpecker_set_puzzles');
+        await withRestoreInsertGuards(tx, () => this.copyAll(src, transfer, tx));
         if (bindPlayerId) {
           if (!preserveCloudTables || !(await tx.get('SELECT player_id FROM cloud_accounts WHERE player_id = ?', [bindPlayerId]))) throw new BackupError('BACKUP_INVALID', 'The account for this cloud save is missing');
           await tx.run('INSERT INTO cloud_session(id,player_id,signed_in) VALUES(1,?,1) ON CONFLICT(id) DO UPDATE SET player_id=excluded.player_id,signed_in=1', [bindPlayerId]);

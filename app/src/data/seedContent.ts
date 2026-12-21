@@ -212,13 +212,18 @@ export async function attachOpeningBriefings(db: Db): Promise<number> {
     done.add(nodeId);
     attached++;
   };
+  // Parse each existing briefing once, even with many published lessons.
+  // Keep occupied nodes in the ECO scan so the shallowest match still wins.
+  const empty = new Set(nodes.filter(n => isEmptyBriefing(n.concept_briefing)).map(n => n.id));
+  if (!empty.size) return 0;
+  const positions = nodes.filter(n => empty.has(n.id)).map(n => ({ node: n, fen: normFen(n.fen_before) }));
   // 1. exact position match
   for (const b of briefings) {
     const fens = new Set((b.body.positions ?? []).flatMap((p) => [p.fen, p.solve_fen ?? p.fen]).map(normFen));
-    for (const n of nodes) {
-      if (done.has(n.id) || !isEmptyBriefing(n.concept_briefing)) continue;
+    for (const {node: n, fen} of positions) {
+      if (done.has(n.id)) continue;
       if (b.body.player_side && n.color !== b.body.player_side) continue;
-      if (fens.has(normFen(n.fen_before))) await write(n.id, b);
+      if (fens.has(fen)) await write(n.id, b);
     }
   }
   // 2. ECO range: shallowest matching player node per repertoire, if that repertoire has no briefing from this item yet
@@ -230,7 +235,7 @@ export async function attachOpeningBriefings(db: Db): Promise<number> {
       if (b.body.player_side && n.color !== b.body.player_side) continue;
       if (!specs.some((s) => ecoInSpec(n.eco_code!, s))) continue;
       seenRep.add(n.repertoire_id);
-      if (!done.has(n.id) && isEmptyBriefing(n.concept_briefing)) await write(n.id, b);
+      if (!done.has(n.id) && empty.has(n.id)) await write(n.id, b);
     }
   }
   return attached;

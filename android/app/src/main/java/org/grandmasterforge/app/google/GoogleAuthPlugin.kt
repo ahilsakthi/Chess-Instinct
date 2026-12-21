@@ -37,6 +37,8 @@ import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import org.grandmasterforge.app.secure.SecureStore
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.util.zip.GZIPInputStream
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
@@ -362,7 +364,10 @@ class GoogleAuthPlugin : Plugin() {
             connection.requestMethod = method
             headers.forEach { (name, value) -> connection.setRequestProperty(name, value) }
             connection.setRequestProperty("Authorization", "Bearer $token")
-            connection.setRequestProperty("Accept-Encoding", "identity")
+            if (method == "GET") {
+                connection.setRequestProperty("Accept-Encoding", "gzip")
+                connection.setRequestProperty("User-Agent", "ChessBoy/Android (gzip)")
+            } else connection.setRequestProperty("Accept-Encoding", "identity")
             try {
                 if (transfer != null && transfer.uploadBytes > 0) {
                     connection.doOutput = true
@@ -379,11 +384,12 @@ class GoogleAuthPlugin : Plugin() {
                     url = GoogleUrlPolicy.resolveRedirect(url, connection.getHeaderField("Location") ?: "") ?: throw IllegalArgumentException("Redirect not allowed")
                     continue
                 }
-                val input = when {
+                val raw = when {
                     status == 304 || status == 204 -> null
                     status >= 400 -> connection.errorStream
                     else -> connection.inputStream
                 }
+                val input = googleResponseStream(raw, connection.contentEncoding)
                 val responseHeaders = JSObject()
                 for (name in listOf("ETag", "Content-Type", "Retry-After")) connection.getHeaderField(name)?.let { responseHeaders.put(name.lowercase(), it) }
                 return JSObject().apply {
@@ -421,6 +427,21 @@ class GoogleAuthPlugin : Plugin() {
         const val DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
         private const val ACCOUNT_KEY = "google_account"
         private const val INLINE_LIMIT = 1024L * 1024 // Older callers may still send small direct requests.
+    }
+}
+
+// Decode before the bounded copy so the archive ceiling applies to expanded data.
+internal fun googleResponseStream(raw: InputStream?, encoding: String?): InputStream? {
+    if (raw == null) return null
+    try {
+        return when (encoding?.trim()?.lowercase()) {
+            null, "", "identity" -> raw
+            "gzip" -> GZIPInputStream(raw)
+            else -> error("Unsupported Google response encoding")
+        }
+    } catch (failure: Exception) {
+        raw.close()
+        throw failure
     }
 }
 

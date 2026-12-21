@@ -115,3 +115,23 @@ it('rolls back interrupted reads and can retry inside an existing transaction', 
     expect(await db.transaction(tx => readSnapshotPayload(tx, owner)) === large).toBe(true);
   } finally { await db.close(); }
 });
+
+it('groups small ASCII pages into bounded calls while preserving the entire snapshot', async () => {
+  const db = await fixture();
+  const text = JSON.stringify({ data: 'x'.repeat(1024 * 1024) });
+  let writes = 0;
+  try {
+    const measured: Db = { ...db, transaction: <T>(fn: (tx: Db) => Promise<T>) => db.transaction(tx => fn({
+      ...tx, run: async (sql, args) => {
+        if (sql.startsWith('INSERT INTO temp.account_snapshot_parts')) {
+          writes++;
+          expect(new TextEncoder().encode(JSON.stringify(args)).length).toBeLessThan(256 * 1024);
+        }
+        return tx.run(sql, args);
+      },
+    })) };
+    await writeSnapshotPayload(measured, owner, text);
+    expect(await readSnapshotPayload(db, owner)).toBe(text);
+    expect(writes).toBeLessThanOrEqual(6);
+  } finally { await db.close(); }
+});

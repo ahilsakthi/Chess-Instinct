@@ -264,7 +264,12 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
   const movesRepo = new MovesRepo(db);
   const autopsiesRepo = new AutopsiesRepo(db);
   const profileRepo = new PlayerProfileRepo(db);
-  await cal.ensureProfile(db, time);
+  // Read the startup profile once. Later account changes fetch live values.
+  let bootProfile = await profileRepo.get();
+  if (!bootProfile) {
+    await profileRepo.ensure('Player', cal.SEED_LICHESS_RAPID, time.nowIso());
+    bootProfile = await profileRepo.get();
+  }
   // Shipped, build-verified content (FR-MID-08): idempotent, so this is cheap after the first launch.
   const seed = deps.seedContent ?? ((d: Db) => seedShippedContent(d, { time }));
   // FR-OPEN-01: the eight default opening sets, with lines, on a fresh install. Idempotent, so it never touches a set the
@@ -326,15 +331,15 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
   const studies = new LichessStudies({ queue, db, getToken, time, ids });
 
   // ---------------------------------------------------------------- engine + budgets
-  let budgets = validBudgets((await profileRepo.get())?.deviceBudgets);
+  let budgets = validBudgets(bootProfile?.deviceBudgets);
   if (budgets) {
     await engine.setOption('Threads', engine.impl === 'STOCKFISH_WASM' ? 1 : Math.max(1, Math.min(4, budgets.threads)));
     await engine.setOption('Hash', Math.max(1, Math.min(256, budgets.hashMb)));
   }
-  const buildOrchestrator = async () => new Orchestrator({
-    engine, explorer, tablebase, ...(budgets ? { budgets } : {}), config: { playerRating: await cal.currentRating(db) },
+  const buildOrchestrator = async (rating?: number) => new Orchestrator({
+    engine, explorer, tablebase, ...(budgets ? { budgets } : {}), config: { playerRating: rating ?? await cal.currentRating(db) },
   });
-  let orchestrator = await buildOrchestrator();
+  let orchestrator = await buildOrchestrator(bootProfile?.calibratedRating ?? bootProfile?.reportedLichessRapid ?? cal.SEED_LICHESS_RAPID);
   const refreshOrchestrator = async () => { orchestrator = await buildOrchestrator(); };
   const analysisLimits = () => budgets?.perMode.ANALYSIS ?? DEFAULT_ANALYSIS_BUDGET;
 

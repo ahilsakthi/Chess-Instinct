@@ -58,13 +58,29 @@ export async function writeSnapshotPayload(db: Db, playerId: string, payload: st
   // A rollback also undoes creation of the temporary table, leaving the prior snapshot intact.
   await db.transaction(async (tx) => {
     await tx.exec('CREATE TEMP TABLE account_snapshot_parts (seq INTEGER PRIMARY KEY, part TEXT NOT NULL)');
+    // Keep the serialized arguments under 256 KiB, including escaping and UTF-8.
+    // Leave space for the bridge envelope, offsets and separators.
+    const encoder = new TextEncoder();
+    const args: (string | number)[] = [];
+    let bytes = 0;
+    const flush = async () => {
+      if (!args.length) return;
+      const rows = Array(args.length / 2).fill('(?,?)').join(',');
+      await tx.run('INSERT INTO temp.account_snapshot_parts(seq,part) VALUES' + rows, args.splice(0));
+      bytes = 0;
+    };
     for (let start = 0; start < payload.length;) {
       let end = Math.min(start + PAGE, payload.length);
       const tail = payload.charCodeAt(end - 1);
       if (end < payload.length && tail >= 0xd800 && tail <= 0xdbff) end--;
-      await tx.run('INSERT INTO temp.account_snapshot_parts(seq,part) VALUES(?,?)', [start, payload.slice(start, end)]);
+      const part = payload.slice(start, end);
+      const size = encoder.encode(JSON.stringify(part)).length;
+      if (bytes + size > 240 * 1024) await flush();
+      args.push(start, part);
+      bytes += size;
       start = end;
     }
+    await flush();
     await tx.run(`${insert}(?,(SELECT group_concat(part,'') FROM
       (SELECT part FROM temp.account_snapshot_parts ORDER BY seq))) ${conflict}`, [playerId]);
     await tx.exec('DROP TABLE temp.account_snapshot_parts');

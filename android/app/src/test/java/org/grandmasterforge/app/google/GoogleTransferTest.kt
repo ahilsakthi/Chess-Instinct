@@ -8,6 +8,30 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class GoogleTransferTest {
+    @Test fun gzipAndIdentityPreserveExactBytesAndEnforceExpandedLimit() {
+        val original = "♟😀\n".repeat(8192).toByteArray()
+        val packed = ByteArrayOutputStream().apply {
+            java.util.zip.GZIPOutputStream(this).use { it.write(original) }
+        }.toByteArray()
+        assertTrue(packed.size < original.size)
+        for (encoding in listOf(null, "identity", "GZip")) {
+            val source = if (encoding == "GZip") packed else original
+            val output = ByteArrayOutputStream()
+            googleResponseStream(source.inputStream(), encoding).use {
+                GoogleTransfer.copyBounded(it, output, original.size.toLong())
+            }
+            assertArrayEquals(original, output.toByteArray())
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            googleResponseStream(packed.inputStream(), "gzip").use {
+                GoogleTransfer.copyBounded(it, ByteArrayOutputStream(), original.size - 1L)
+            }
+        }
+        assertThrows(java.io.IOException::class.java) { googleResponseStream(original.inputStream(), "gzip") }
+        assertThrows(IllegalStateException::class.java) { googleResponseStream(original.inputStream(), "br") }
+        assertNull(googleResponseStream(null, "gzip"))
+    }
+
     private fun withStore(test: (GoogleTransfers) -> Unit) {
         val directory = Files.createTempDirectory("google-bridge-test").toFile()
         GoogleTransfers(directory).use(test)
