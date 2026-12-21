@@ -825,10 +825,24 @@ async function playBlackMove() {
   const { makeSquare } = await import('chessops/util');
   const pos = Chess.fromSetup(parseFen(game.fen).unwrap()).unwrap();
   if (pos.turn !== 'black') return false;
-  // Use actual legal destinations so the test never taps a pinned or blocked piece.
+  // This fixture needs four Black turns and a live game for resignation.
+  // Avoid ending the game or allowing an immediate mate after the restart.
   for (const [from, dests] of pos.allDests()) {
     for (const to of dests) {
       if (pos.board.king.has(from) && pos.board.rook.has(to)) continue;
+      const next = pos.clone();
+      next.play({ from, to });
+      if (next.isEnd()) continue;
+      let terminalReply = false;
+      for (const [origin, targets] of next.allDests()) {
+        for (const target of targets) {
+          const reply = next.clone();
+          reply.play({ from: origin, to: target });
+          if (reply.isEnd()) { terminalReply = true; break; }
+        }
+        if (terminalReply) break;
+      }
+      if (terminalReply) continue;
       await sleep(500);
       await sendMove(makeSquare(from), makeSquare(to), false);
       return confirmedReply(game);
