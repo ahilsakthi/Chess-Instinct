@@ -8,6 +8,7 @@ import stockfishJsUrl from 'stockfish/bin/stockfish-19-lite-single.js?url';
 import stockfishWasmUrl from 'stockfish/bin/stockfish-19-lite-single.wasm?url';
 import { openCapacitorDb } from '../data/capacitorDb';
 import { migrate } from '../data/migrate';
+import { prepareRestoreDb } from '../data/prepareRestoreDb';
 import { EngineBridge } from '../engine/engineBridge';
 import { wasmEngineFactory, type WorkerLike } from '../engine/wasmEngine';
 import {
@@ -83,6 +84,7 @@ export async function createNativeServices(): Promise<{ services: AppServices & 
     wasm: wasmEngineFactory(() => new Worker(`${stockfishJsUrl}#${encodeURIComponent(stockfishWasmUrl)}`) as unknown as WorkerLike, { engineVersion: 'stockfish.js 19 lite-single' }),
   });
   const optionalPuzzlePackReader = createPuzzlePackReader();
+  const staging = prepareRestoreDb(openTemporaryDb);
   const handle = await createRealServices({
     db, engine, nativeEngineConfigured: nativeOk,
     updater, googleAuth, beginnerFeatures: true, firstPaint: firstPlayablePaint,
@@ -94,7 +96,8 @@ export async function createNativeServices(): Promise<{ services: AppServices & 
     buildNumber: `${installed.versionName} (${installed.versionCode})`,
     secrets: createSecretStore(), http: createCapacitorHttpClient(), connectivity: createConnectivity(),
     openBytes: openTemporaryDb,
-    createTempDb: openTemporaryDb,
+    createTempDb: staging.open,
+    warmRestoreEngine: staging.warm,
     watchLifecycle: (cb) => watchAppLifecycle(cb),
     drainStagedGames, resetBackgroundSync, configureBackgroundSync, setBackgroundSyncCursor,
     notifier: createBackgroundJobNotifier(), // permission request + Cancel / timeout aborts are wired inside createRealServices (H-5)

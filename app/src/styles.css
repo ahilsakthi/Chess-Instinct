@@ -320,3 +320,8 @@ button { -webkit-user-select: none; user-select: none; }
 /* Startup failure screen: readable, calm, and never a dead end (it offers a retry). */
 .start-failure { max-width: 34rem; margin: 0 auto; padding: 24px 16px; display: flex; flex-direction: column; gap: 12px; }
 .start-failure h1 { font-size: 1.25rem; margin: 0; }
+.restore-preview { max-width: 34rem; margin: auto; padding: var(--s3); overflow: auto; }
+.restore-preview ul { padding: 0; list-style: none; }
+.restore-preview li { display: flex; align-items: center; justify-content: space-between; gap: var(--s2); padding-block: var(--s3); border-bottom: 1px solid var(--border); }
+.restore-preview li > div { min-width: 0; overflow-wrap: anywhere; }
+.restore-preview small { display: block; margin-top: var(--s1); color: var(--muted); }

@@ -28,12 +28,27 @@ object GoogleIdTokenVerifier {
     private var cached: Map<String, PublicKey> = emptyMap()
     private var cacheUntil = 0L
 
-    @Synchronized private fun keys(nowMs: Long): Map<String, PublicKey> {
+    // Only public certificates are fetched while the account picker is open. Keep speculative
+    // network waits short because verification shares the same synchronized cache.
+    internal fun prefetch(executor: java.util.concurrent.Executor, fetch: () -> Unit = {
+        keys(System.currentTimeMillis(), timeoutMs = 1_000)
+    }) {
+        try {
+            executor.execute {
+                try { fetch() }
+                catch (_: Exception) { return@execute } // Verification retries with normal timeouts.
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            return // Plugin shutdown raced the picker.
+        }
+    }
+
+    @Synchronized private fun keys(nowMs: Long, timeoutMs: Int = 20_000): Map<String, PublicKey> {
         if (nowMs < cacheUntil && cached.isNotEmpty()) return cached
         val connection = URL(CERTIFICATES).openConnection() as HttpURLConnection
         connection.instanceFollowRedirects = false
-        connection.connectTimeout = 20_000
-        connection.readTimeout = 20_000
+        connection.connectTimeout = timeoutMs
+        connection.readTimeout = timeoutMs
         try {
             require(connection.responseCode == 200) { "Google sign-in keys are unavailable" }
             val output = ByteArrayOutputStream()

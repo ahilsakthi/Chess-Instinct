@@ -204,11 +204,16 @@ async function inconsistentResearch(src: Db): Promise<string | null> {
 }
 
 /** Only historical imports may bypass the two live-registration INSERT checks, inside a caller-owned transaction. */
-export async function withRestoreInsertGuards<T>(db: Db, work: () => Promise<T>): Promise<T> {
-  const guards = await db.all<{ name: string; sql: string }>("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND name IN ('trg_casual_register','trg_casual_branch_plan','trg_completed_local_no_append','trg_local_register')");
+export async function withRestoreInsertGuards<T>(db: Db, work: () => Promise<T>, inserting?: ReadonlySet<string>): Promise<T> {
+  // Keep unrelated guards active and avoid reparsing the schema for empty tables.
+  const guards = await db.all<{ name: string; sql: string; tbl_name: string }>("SELECT name,sql,tbl_name FROM sqlite_master WHERE type='trigger' AND name IN ('trg_casual_register','trg_casual_branch_plan','trg_completed_local_no_append','trg_local_register')");
   const removed: typeof guards = [];
   try {
-    for (const guard of guards) { await db.exec(`DROP TRIGGER ${q(guard.name)}`); removed.push(guard); }
+    for (const guard of guards) {
+      if (inserting && !inserting.has(guard.tbl_name)) continue;
+      await db.exec(`DROP TRIGGER ${q(guard.name)}`);
+      removed.push(guard);
+    }
     return await work();
   } finally { for (const guard of removed) await db.exec(guard.sql); }
 }
@@ -341,7 +346,9 @@ export async function wipeAllTables(db: Db, tables: string[]): Promise<void> {
   if (!populated.length) return;
   // Migration 005 forbids deleting a locked Woodpecker set row by row. The whole-database wipe is the one allowed exit, so the
   // guard is dropped and put back (same SQL, read from sqlite_master) inside the caller's transaction: a failure rolls both back.
-  const guards = await db.all<{ name: string; sql: string }>("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_wp_no_delete_locked_set'");
+  const guards = populated.includes('woodpecker_sets')
+    ? await db.all<{ name: string; sql: string }>("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_wp_no_delete_locked_set'")
+    : [];
   for (const g of guards) await db.exec(`DROP TRIGGER ${q(g.name)}`);
   // Clear the two catalog indexes in bulk before removing their parent puzzles.
   // Otherwise SQLite cascades into hundreds of thousands of child rows individually.
@@ -487,7 +494,8 @@ export class BackupService {
       }
       // An older backup is not refused: it is upgraded in this temporary copy (never in the live database), so a file made
       // by an earlier version can still be restored and a bad file cannot touch the data already on the phone.
-      if (found < SCHEMA_VERSION) {
+      const needsMigration = found < SCHEMA_VERSION;
+      if (needsMigration) {
         await migrate(src);
         found = await userVersion(src);
       }
@@ -549,6 +557,7 @@ export class BackupService {
         await this.reject('ACTIVE_GAME_IN_PROGRESS', { gameId: active.id });
         throw new BackupError('ACTIVE_GAME_IN_PROGRESS', 'Finish or resign the active game before restoring a backup');
       }
+      if (cloudOptions.bindPlayerId) performance.mark('restore:verified');
       await cloudOptions.beforeApply?.();
 
       return await this.db.transaction(async (tx) => {
@@ -561,11 +570,14 @@ export class BackupService {
         const bindPlayerId=cloudOptions.manualAccount?.playerId ?? cloudOptions.bindPlayerId;
         const copiedTables = preserveCloudTables ? liveTables.filter((table) => !table.startsWith('cloud_')) : liveTables;
         await wipeAllTables(tx, copiedTables);
-        // Read the migrated source, never trust pre-migration counts for this decision.
+        if (cloudOptions.bindPlayerId) performance.mark('restore:wiped');
+        // Reuse verified SQLite counts only when the source has not been migrated.
         // Keep the membership boundary even when empty so pending locks are reapplied.
-        const populated = new Set(await populatedTables(src, copiedTables));
+        const populated = new Set(!needsMigration
+          ? copiedTables.filter(table => originalCounts[table]! > 0)
+          : await populatedTables(src, copiedTables));
         const transfer = copiedTables.filter(t => populated.has(t) || t === 'woodpecker_set_puzzles');
-        await withRestoreInsertGuards(tx, () => this.copyAll(src, transfer, tx));
+        await withRestoreInsertGuards(tx, () => this.copyAll(src, transfer, tx), populated);
         if (bindPlayerId) {
           if (!preserveCloudTables || !(await tx.get('SELECT player_id FROM cloud_accounts WHERE player_id = ?', [bindPlayerId]))) throw new BackupError('BACKUP_INVALID', 'The account for this cloud save is missing');
           await tx.run('INSERT INTO cloud_session(id,player_id,signed_in) VALUES(1,?,1) ON CONFLICT(id) DO UPDATE SET player_id=excluded.player_id,signed_in=1', [bindPlayerId]);
@@ -592,6 +604,12 @@ export class BackupService {
         // Complete the receipt and dispose of the temporary database before committing.
         // If either fails the transaction must leave the player's existing data untouched.
         const counts = await tableCounts(tx);
+        // A trigger can silently ignore a row. Check the actual destination
+        // before committing, including labels that aren't derivable from themes.
+        const expected = needsMigration ? await tableCounts(src) : originalCounts;
+        for (const name of ['puzzles', 'puzzle_themes', 'puzzle_openings']) {
+          if (counts[name] !== expected[name]) throw new BackupError('BACKUP_INVALID', 'Incomplete puzzle restore');
+        }
         closeAttempted = true;
         await src.close();
         return { schemaVersion: found, tableCounts: counts, restoredActiveGameId: null };
@@ -644,6 +662,10 @@ export class BackupService {
    */
   private async copyAll(src: Db, tables: string[], target: Db): Promise<void> {
     let jsonAvailable: boolean | undefined;
+    // Read the table definitions together and reuse the column metadata for key order.
+    const schemas = new Map((await src.all<{ name: string; sql: string }>(
+      "SELECT name,sql FROM sqlite_master WHERE type='table'"
+    )).map(row => [row.name, row.sql]));
     const pendingLocks: Array<{ id: unknown; lockedAt: unknown }> = [];
     for (const t of tables) {
       if (t === 'cloud_snapshots') {
@@ -654,11 +676,14 @@ export class BackupService {
         }
         continue;
       }
-      const cols = (await columnsOf(src, t)).map((c) => c.name);
+      const started = performance.now();
+      const info = await src.all<{ name: string; pk: number }>(`PRAGMA table_info(${q(t)})`);
+      const cols = info.map(c => c.name);
       if (cols.length === 0) continue;
       const bindRows = Math.max(1, Math.floor(900 / cols.length));
       // One JSON parameter avoids thousands of bridge round trips for legacy catalogs.
-      const catalog = t === 'puzzles' || t === 'puzzle_themes' || t === 'puzzle_openings';
+      const catalog = t === 'puzzles' || t === 'puzzle_themes' || t === 'puzzle_openings' ||
+        t === 'content_items' || t === 'middlegame_exercises' || t === 'repertoire_nodes';
       if (catalog && jsonAvailable === undefined) {
         try {
           jsonAvailable = (await target.get<{ ok: number }>("SELECT json_extract(value,'$[0]') AS ok FROM json_each('[[1]]')"))?.ok === 1;
@@ -668,12 +693,13 @@ export class BackupService {
         }
       }
       const useJson = catalog && jsonAvailable;
-      const chunk = useJson ? 2048 : bindRows;
+      // Lesson text can be much wider than puzzle rows. Keep the existing byte
+      // limit and parameter fallback for large or non-JSON-safe pages.
+      const chunk = useJson ? (t === 'content_items' || t === 'middlegame_exercises' ? 128 : 2048) : bindRows;
       const colList = cols.map(q).join(', ');
       const one = `(${cols.map(() => '?').join(', ')})`;
-      const schema = await src.get<{ sql: string }>("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", [t]);
-      const keyCols = /\bWITHOUT\s+ROWID\b/i.test(schema?.sql ?? '')
-        ? (await src.all<{ name: string; pk: number }>(`PRAGMA table_info(${q(t)})`)).filter((column) => column.pk > 0).sort((a, b) => a.pk - b.pk).map((column) => column.name)
+      const keyCols = /\bWITHOUT\s+ROWID\b/i.test(schemas.get(t) ?? '')
+        ? info.filter((column) => column.pk > 0).sort((a, b) => a.pk - b.pk).map((column) => column.name)
         : ['rowid'];
       const keys = keyCols.map(q).join(',');
       let last: unknown[] | null = null;
@@ -701,6 +727,8 @@ export class BackupService {
         last = keyCols.map((column) => column === 'rowid' ? tail.__backup_rowid : tail[column]);
         if (slice.length < chunk) break;
       }
+      // Only report slow tables, never their contents.
+      if (performance.now() - started >= 250) performance.measure('copy:' + t, { start: started });
       if (t === 'woodpecker_set_puzzles') {
         for (const l of pendingLocks) await target.run('UPDATE woodpecker_sets SET locked_at = ? WHERE id = ?', [l.lockedAt, l.id]);
         pendingLocks.length = 0;

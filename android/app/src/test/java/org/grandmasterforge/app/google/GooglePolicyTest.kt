@@ -4,6 +4,24 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class GooglePolicyTest {
+    @Test fun publicCertificateWarmupIsDeferredAndFailureDoesNotBlockRetry() {
+        val tasks = mutableListOf<Runnable>()
+        val executor = java.util.concurrent.Executor { tasks.add(it) }
+        var attempts = 0
+        GoogleIdTokenVerifier.prefetch(executor) {
+            attempts++
+            throw java.net.SocketTimeoutException()
+        }
+        assertEquals(0, attempts)
+        tasks.single().run()
+        GoogleIdTokenVerifier.prefetch(executor) { attempts++ }
+        tasks.last().run()
+        assertEquals(2, attempts)
+        GoogleIdTokenVerifier.prefetch(java.util.concurrent.Executor {
+            throw java.util.concurrent.RejectedExecutionException()
+        }) { fail("No fetch after shutdown") }
+    }
+
     @Test fun onlyMissingCredentialsCanOpenAnAlternateGooglePicker() {
         assertTrue(needsGooglePicker(androidx.credentials.exceptions.NoCredentialException("missing")))
         assertFalse(needsGooglePicker(androidx.credentials.exceptions.NoCredentialException("Developer console is not set up correctly")))

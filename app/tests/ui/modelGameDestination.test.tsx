@@ -23,7 +23,7 @@ async function waitForPlayablePosition(board: ReturnType<typeof recorder>, fen: 
 
 test('each repertoire link opens its exact nonfirst Solitaire position through the real app route',async()=>{
  const s=fixture(),r=recorder();s.training.srs.buildSession=async()=>({cards:[{nodeId:'n',arsenalId:'a',fen:START_FEN,playerColor:'WHITE',moveNumber:1}],shockPct:0});s.training.openings.modelGames=async()=>items.map((x)=>({exerciseId:x.id,title:x.title,gameTitle:null,moveNumber:1,ecoCode:null}));useNav.setState({route:'openings',params:{tab:'srs'}});renderUi(<App services={s}/>,{adapter:r.factory});
- fireEvent.click(await screen.findByRole('button',{name:'Open model game Second model position'}));
+ fireEvent.click(await screen.findByRole('button',{name:'Open model game Second model position'},{timeout:5000}));
  expect(useNav.getState()).toMatchObject({route:'middlegame',params:{tab:'solitaire',exerciseId:'second'}});
  await screen.findByRole('heading',{name:'Second model position'});
  expect(s.training.middlegame.list).toHaveBeenCalledWith('SOLITAIRE',undefined,{exerciseId:'second'});

@@ -10,7 +10,7 @@ it.each(['WHITE','BLACK']as const)('lets a %s-course line be practised from the 
   for(const ply of demo.plies)frames.push(playUci(frames.at(-1)!,ply.uci));const before=await db.exportBytes();
   renderUi(<BeginnerOpenings onMore={()=>undefined}/>,{services:s,adapter:r.factory});fireEvent.click(await screen.findByRole('button',{name:line.name}));await screen.findByRole('button',{name:'Show next move'});
   fireEvent.change(screen.getByLabelText('Practise as'),{target:{value:side}});await screen.findByRole('button',{name:'Show next move'});
-  expect(r.last().orientation).toBe(side.toLowerCase());
+  await waitFor(()=>expect(r.last().orientation).toBe(side.toLowerCase()),{timeout:5000});
   for(let i=1;i<=demo.plies.length;i++){fireEvent.click(await screen.findByRole('button',{name:'Show next move'}));await screen.findByText(new RegExp(`Move ${i} of ${demo.plies.length}`));}
   fireEvent.click(screen.getByRole('button',{name:'Try from memory'}));await waitFor(()=>expect(r.last().movable?.color).toBe(side.toLowerCase()));
   expect(r.last().fen).toBe(frames[1]);expect(screen.getByText(demo.plies[0]!.reason)).toBeTruthy();

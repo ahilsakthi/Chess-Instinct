@@ -15,7 +15,10 @@ test.each(['SYNCING', 'CONFLICT'] as const)('initial sign-in gates game screens 
   services.account = {
     status: async () => ({
       player: signedIn ? { subject: 'test', playerId: 'test', name: 'Player' } : null,
-      cloud: { phase, pending: 1, savedAt: null, sheetUrl: null, conflict: phase === 'CONFLICT' ? {
+      cloud: { phase, pending: 1, savedAt: null, sheetUrl: null,
+        preview: { playerId: phase === 'SYNCING' ? 'test' : 'another', games: [
+          { opponent: 'Preview opponent', result: '1-0', color: 'BLACK', date: '2026-12-13' }
+        ] }, conflict: phase === 'CONFLICT' ? {
         phone: { gameCount: 2, savedAt: '2026-12-10' }, cloud: { gameCount: 3, savedAt: '2026-12-11' },
       } : undefined },
     }),
@@ -30,6 +33,10 @@ test.each(['SYNCING', 'CONFLICT'] as const)('initial sign-in gates game screens 
   expect(read).not.toHaveBeenCalled();
   expect(screen.queryByRole('navigation')).toBeNull();
   expect(screen.getByText(/Restoring your games/)).toBeTruthy();
+  if (phase === 'SYNCING') {
+    expect(screen.getByText('Preview opponent')).toBeTruthy();
+    expect(screen.getByText('Loss')).toBeTruthy();
+  } else expect(screen.queryByText('Preview opponent')).toBeNull();
   await act(async () => { complete(); });
   if (phase === 'CONFLICT') {
     const first = await screen.findByRole('button', { name: 'Keep this phone’s 2 games' });

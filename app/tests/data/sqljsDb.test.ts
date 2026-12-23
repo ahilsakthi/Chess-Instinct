@@ -1,5 +1,18 @@
 import { openSqlJsDb } from '../../src/data/sqljsDb';
 
+it('reads independent restore rows with aliases, nulls, Unicode and binary data', async () => {
+  const db = await openSqlJsDb();
+  try {
+    const rows = await db.all("SELECT ? AS label, NULL AS n, x'0001' AS data UNION ALL SELECT ?, 2.5, x'fe'", ['♟', '王']);
+    expect(rows).toEqual([
+      { label: '♟', n: null, data: new Uint8Array([0, 1]) },
+      { label: '王', n: 2.5, data: new Uint8Array([254]) },
+    ]);
+    expect(await db.all('SELECT 1 AS other WHERE 0')).toEqual([]);
+    expect(await db.get('SELECT 1 AS other')).toEqual({ other: 1 });
+  } finally { await db.close(); }
+});
+
 it('sql.js isolates an unrelated write from a transaction that rolls back', async () => {
   const db = await openSqlJsDb();
   try {

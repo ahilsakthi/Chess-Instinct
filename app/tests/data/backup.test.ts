@@ -42,6 +42,39 @@ async function tableDigest(db: Db, table: string): Promise<string> {
 }
 
 let instance = 0;
+it('rolls back if a destination trigger silently skips a puzzle label', async () => {
+  const src = await freshDb(), dst = await freshDb();
+  try {
+    await src.run("INSERT INTO puzzles(puzzle_id,fen,moves_uci,rating,rating_deviation,popularity,nb_plays,themes) VALUES('new','start','[]',1234,1,2,3,'[]')");
+    await src.run("INSERT INTO puzzle_themes VALUES ('new','fork')");
+    await dst.run("INSERT INTO puzzles(puzzle_id,fen,moves_uci,rating,rating_deviation,popularity,nb_plays,themes) VALUES('old','start','[]',1200,1,2,3,'[]')");
+    await dst.exec('CREATE TRIGGER skip_label BEFORE INSERT ON puzzle_themes BEGIN SELECT RAISE(IGNORE); END;');
+    const service = await makeService(dst);
+    await expect(service.restoreBackup(await forge(src))).rejects.toThrow('Incomplete puzzle restore');
+    expect(await dst.all('SELECT puzzle_id FROM puzzles')).toEqual([{puzzle_id:'old'}]);
+  } finally { await src.close(); await dst.close(); }
+});
+it('round-trips large puzzle pages, repeated themes and custom opening labels', async () => {
+  const src = await freshDb(), dst = await freshDb();
+  try {
+    await src.run(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4300)
+      INSERT INTO puzzles(puzzle_id,fen,moves_uci,rating,rating_deviation,popularity,nb_plays,themes)
+      SELECT printf('id%05d',i),printf('%0400d',i),'[]',1200,15,5,0,'[]' FROM n`);
+    await src.run("INSERT INTO puzzle_themes SELECT puzzle_id,? FROM puzzles", ['♞ "fork"']);
+    await src.run("INSERT INTO puzzle_themes SELECT puzzle_id,'extra' FROM puzzles");
+    await src.run("INSERT INTO puzzle_openings SELECT puzzle_id,? FROM puzzles", ["King's \\ gambit"]);
+    // An atypical numeric value after multiple normal pages forces a mid-copy
+    // fallback. Earlier IDs must neither be reinserted nor dropped.
+    await src.run("UPDATE puzzles SET rating=1234.25 WHERE puzzle_id='id04200'");
+    await src.run("UPDATE puzzles SET game_url=? WHERE puzzle_id='id00001'", ['♞ "line"']);
+    const file = await forge(src);
+    await (await makeService(dst)).restoreBackup(file);
+    for (const table of ['puzzles','puzzle_themes','puzzle_openings']) {
+      const sql = 'SELECT * FROM ' + table + ' ORDER BY 1,2';
+      expect(await dst.all(sql)).toEqual(await src.all(sql));
+    }
+  } finally { await src.close(); await dst.close(); }
+}, 60000);
 async function makeService(db: Db, secrets = new MemorySecretStore(), time = new FakeTime()) {
   // Distinct id prefix per instance (production uses UUIDs; restored audit rows must not collide).
   return new BackupService({ db, secretStore: secrets, time, ids: seqIds(`b${++instance}`), openBytes: (b) => openSqlJsDb(b) });

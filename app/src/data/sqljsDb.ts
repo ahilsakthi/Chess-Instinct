@@ -19,7 +19,18 @@ export async function openSqlJsDb(bytes?: Uint8Array, config?: Partial<SqlJsConf
       const st = db.prepare(sql);
       try {
         st.bind(params as never);
-        const rows: T[] = []; while (st.step()) rows.push(st.getAsObject() as T); return rows;
+        // Column names are constant for a result set. Avoid decoding the same
+        // strings across the WASM boundary for every lesson and puzzle row.
+        const rows: T[] = [];
+        if (!st.step()) return rows;
+        const names = st.getColumnNames();
+        do {
+          const values = st.get();
+          const row: Record<string, unknown> = {};
+          for (let i = 0; i < names.length; i++) row[names[i]!] = values[i];
+          rows.push(row as T);
+        } while (st.step());
+        return rows;
       } finally { st.free(); }
     },
     async get<T>(sql: string, params: unknown[] = []) { return (await api.all<T>(sql, params))[0]; },

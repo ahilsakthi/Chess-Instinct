@@ -108,7 +108,23 @@ export function AccountBoundary({ children }: { children: ReactNode }) {
   </main>;
   // Identity arrives before Drive recovery finishes. Mount readers only after
   // sign-in settles, without interrupting an existing game for ordinary saves.
-  if (operation === 'sign-in') return <main className="start-failure"><Loading what="Restoring your games" /></main>;
+  if (operation === 'sign-in') {
+    const { preview } = data.data.cloud;
+    const games = preview?.playerId === data.data.player.playerId ? preview.games : [];
+    if (!games.length) return <main className="start-failure"><Loading what="Restoring your games" /></main>;
+    return <main className="restore-preview">
+      <Screen title="Recent games">
+        <p role="status">Restoring your games…</p>
+        <ul>{games.map((game, i) => {
+          const white = game.color === 'WHITE';
+          const result = game.result === '*' ? 'No result' : game.result === '1/2-1/2' ? 'Draw'
+            : (game.result === '1-0') === white ? 'Win' : 'Loss';
+          return <li key={i}><div><strong><bdi>{game.opponent}</bdi></strong>
+            <small>{white ? 'White' : 'Black'} · {game.date}</small></div><span>{result}</span></li>;
+        })}</ul>
+      </Screen>
+    </main>;
+  }
   if (!connected) return <main className="start-failure"><Screen title="Connect to keep playing">
     <p>Your games and progress are safe on this phone.</p>
     <ErrorNote error={error} />
@@ -125,7 +141,7 @@ export function AccountBoundary({ children }: { children: ReactNode }) {
           style={{ order: 1, flexBasis: '100%', overflowWrap: 'anywhere', paddingBottom: '0.5em' }}>{saveError}</span>
         <button type="button" className="account-retry" aria-describedby="account-save-warning" title={saveError}
           disabled={busy || !online} onClick={() => void act(account.sync)}>Try saving again</button>
-      </> : <span className="small muted" role="status">{cloud.phase === 'SYNCING' ? 'Saving your games…' : cloud.phase === 'PENDING' ? 'Waiting to save' : cloud.savedAt ? '✓ Saved' : ''}</span>}
+      </> : <span className="small muted" role="status">{cloud.phase === 'CHECKING' ? 'Checking Drive…' : cloud.phase === 'SYNCING' ? 'Saving your games…' : cloud.phase === 'PENDING' ? 'Waiting to save' : cloud.savedAt ? '✓ Saved' : ''}</span>}
     </header>
     <div className="account-content" inert={cloud.phase === 'CONFLICT'}>{children}</div>
     {cloud.phase === 'CONFLICT' && cloud.conflict && <div className="account-conflict" ref={conflictDialog} role="dialog" aria-modal="true" aria-labelledby="conflict-title" onKeyDown={(e) => {

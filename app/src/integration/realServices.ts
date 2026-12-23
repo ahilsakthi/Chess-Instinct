@@ -109,6 +109,7 @@ export interface RealServicesDeps {
   /** Opens backup bytes as a temporary Db (sql.js). */
   openBytes: (bytes: Uint8Array) => Promise<Db>;
   createTempDb?: (bytes?: Uint8Array) => Promise<Db>;
+  warmRestoreEngine?: () => Promise<void>;
   googleAuth?: GoogleAuth;
   /** Let the native shell paint before the first automatic database snapshot. */
   firstPaint?: () => Promise<void>;
@@ -1999,14 +2000,20 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
         if (!(await deps.connectivity.isOnline())) throw new Error('Connect to the internet to sign in.');
         deferBootTasks = false;
         await waitForBackground();
+        // Prepare an empty schema while the picker is open, without reading user data.
+        void deps.warmRestoreEngine?.().catch(() => performance.mark('chess:restore-warmup-failed'));
         await accounts.signIn(options);
+        performance.mark('restore:bound');
         // Restore before starter sets are seeded, so an empty new phone never looks like a competing history.
         await syncCloud('MANUAL', true);
+        performance.mark('restore:synced');
         await errors.flush();
         await seedEverything(db);
+        performance.mark('restore:seeded');
         await seedTargets();
         await refreshOrchestrator();
         await saveProgress('ACCOUNT_READY');
+        performance.mark('restore:ready');
       },
       async signOut() {
         deferBootTasks = false;

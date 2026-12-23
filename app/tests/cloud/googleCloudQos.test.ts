@@ -171,6 +171,7 @@ it('checks unchanged pause checkpoints without a saving banner or rewriting Shee
     expect(await cloud.sync({trigger:'AUTO'})).toMatchObject({phase:'IDLE',pending:0});
     await cloud.sync({trigger:'AUTO'});
     expect({checks,sheets}).toEqual({checks:2,sheets:0});
+    expect(phases.filter(phase => phase === 'CHECKING')).toHaveLength(2);
     expect(phases).not.toContain('SYNCING');
     await f.db.run('UPDATE player_profile SET calibrated_rating=1777 WHERE id=1');
     await cloud.enqueueSave('APP_PAUSE');

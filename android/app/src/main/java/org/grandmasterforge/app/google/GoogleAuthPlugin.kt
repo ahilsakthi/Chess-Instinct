@@ -51,7 +51,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
-/** Google credentials stay inside Credential Manager/Play services. JS receives only profile data and API responses. */
+/** Credentials stay native. JS receives only profile data and API responses. */
 @CapacitorPlugin(name = "GoogleAuth")
 class GoogleAuthPlugin : Plugin() {
     @PluginMethod
@@ -63,6 +63,7 @@ class GoogleAuthPlugin : Plugin() {
     private val signingIn = AtomicBoolean(false)
     private val consentInFlight = AtomicBoolean(false)
     private val generation = AtomicInteger(0)
+    private val signInGrant = SignInGrant(android.os.SystemClock::elapsedRealtime, generation::get)
     private val connections = Collections.synchronizedSet(mutableSetOf<HttpURLConnection>())
     private val transfers by lazy { GoogleTransfers(context.cacheDir) }
     private var signal: CancellationSignal? = null
@@ -112,12 +113,14 @@ class GoogleAuthPlugin : Plugin() {
         if (consentInFlight.get() || !signingIn.compareAndSet(false, true)) { call.reject("Google sign-in is already open", "GOOGLE_BUSY"); return }
         signInCall = call
         val attempt = generation.incrementAndGet()
+        signInGrant.clear()
         transfers.close()
         signal = CancellationSignal()
         val random = ByteArray(32).also { SecureRandom().nextBytes(it) }
         val nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(random)
         val option = GetSignInWithGoogleOption.Builder(WEB_CLIENT_ID).setNonce(nonce).build()
         val request = GetCredentialRequest.Builder().addCredentialOption(option).build()
+        GoogleIdTokenVerifier.prefetch(executor)
         activity.runOnUiThread {
             credentialManager.getCredentialAsync(activity, request, signal, ContextCompat.getMainExecutor(context), object : CredentialManagerCallback<GetCredentialResponse, GetCredentialException> {
                 override fun onError(e: GetCredentialException) {
@@ -221,6 +224,10 @@ class GoogleAuthPlugin : Plugin() {
         }
         try {
             SecureStore.set(context, ACCOUNT_KEY, profile.toString()) // Profile metadata only, never any token.
+            signInGrant.remember(attempt, requireNotNull(profile.getString("subject")), requireNotNull(authorization.accessToken))
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+                { signInGrant.clear(attempt) }, SignInGrant.WINDOW_MS
+            )
             val call = signInCall
             signInCall = null; authorizationComplete = null; signingIn.set(false); signal = null
             call?.resolve(profile)
@@ -228,6 +235,7 @@ class GoogleAuthPlugin : Plugin() {
     }
 
     private fun finishSignInError(message: String, code: String) {
+        signInGrant.clear()
         val call = signInCall
         signInCall = null; authorizationComplete = null; signingIn.set(false); signal = null
         call?.reject(message, code) // Deliberately omit provider exceptions, which may contain private details.
@@ -259,7 +267,8 @@ class GoogleAuthPlugin : Plugin() {
     }
 
     private fun tokenFor(profile: JSObject, attempt: Int): String {
-        check(attempt == generation.get()) { "Account changed" }
+        check(!signingIn.get() && attempt == generation.get()) { "Account changed" }
+        signInGrant.get(attempt, requireNotNull(profile.getString("subject")))?.let { return it }
         val authorization = Tasks.await(authorizationClient.authorize(authorizationRequest(requireNotNull(profile.getString("email")))), 30, TimeUnit.SECONDS)
         check(!authorization.hasResolution() && authorization.grantedScopes.contains(DRIVE_FILE_SCOPE)) { "Sign in again to allow saving to Drive" }
         val token = authorization.accessToken
@@ -337,6 +346,7 @@ class GoogleAuthPlugin : Plugin() {
                 var token = tokenFor(profile, attempt)
                 var response = http(url, method, safeHeaders, body, token, attempt, transfer)
                 if (response.getInteger("status") == 401) {
+                    signInGrant.clear(attempt)
                     Tasks.await(authorizationClient.clearToken(ClearTokenRequest.builder().setToken(token).build()), 30, TimeUnit.SECONDS)
                     token = tokenFor(profile, attempt) // SDK refresh, once; no backend code or refresh token enters the app.
                     response = http(url, method, safeHeaders, body, token, attempt, transfer)

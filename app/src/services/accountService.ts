@@ -1,3 +1,5 @@
+import { splitSnapshot } from './essentialSnapshot';
+import { fillCatalogue } from './catalogueFill';
 import type { Db, IdSource, SecretStore, TimeSource } from '../shared/platform';
 import { cryptoIds, systemTime } from '../shared/platform';
 import type { CloudRow, CloudSnapshot, GoogleAccount, GoogleAuth, GooglePlayer } from '../shared/types';
@@ -69,6 +71,10 @@ export async function snapshotHash(snapshot: CloudSnapshot): Promise<string> {
   const tables:string[]=[];let encoded=0;
   for(const [name,rows] of Object.entries(snapshot.tables).filter(([name]) => !['fen_eval_cache','explorer_cache'].includes(name)).sort(([a],[b]) => a.localeCompare(b))) {
     const canonicalRows:string[]=[];
+    // SQL rows usually repeat a column layout. Reuse only the last layout per
+    // table, including input order for keys that compare equal under localeCompare.
+    let layout: string[] = [];
+    let fields: {key: string; prefix: string}[] = [];
     for(const row of rows) {
       if(name==='audit_log' && TECHNICAL_AUDIT_EVENTS.has(String(row.event))) continue;
       if (name === 'puzzles' && catalogIds.has(String(row.puzzle_id))) continue;
@@ -95,7 +101,17 @@ export async function snapshotHash(snapshot: CloudSnapshot): Promise<string> {
       }
       // Encode once, not on every O(n log n) comparison. Cooperative batches keep background hashing
       // from monopolising the WebView event loop, while preserving the existing canonical bytes exactly.
-      canonicalRows.push(canonicalJson(progress));
+      if (!progress || typeof progress !== 'object' || Array.isArray(progress)) {
+        canonicalRows.push(canonicalJson(progress));
+      } else {
+        const keys = Object.keys(progress);
+        if (keys.length !== layout.length || keys.some((key, i) => key !== layout[i])) {
+          layout = keys;
+          fields = keys.slice().sort((a,b) => a.localeCompare(b))
+            .map(key => ({key, prefix: JSON.stringify(key) + ':'}));
+        }
+        canonicalRows.push('{' + fields.map(({key, prefix}) => prefix + canonicalJson(progress[key])).join(',') + '}');
+      }
       if(++encoded%256===0) await yieldForCloudWork();
     }
     await sortCanonicalRows(canonicalRows);
@@ -141,7 +157,11 @@ export interface AccountServiceDeps {
   seedLocalCatalog?: (db: Db) => Promise<void>;
 }
 
+export class CataloguePendingError extends Error {}
+export interface RemoteCatalogue { id: string; checksum: string; baseHash: string }
+interface PendingDownload { format: 'catalogue-download/1'; essential: CloudSnapshot; ref: RemoteCatalogue }
 export class AccountService {
+  loadRemoteCatalogue?: (playerId: string, ref: RemoteCatalogue) => Promise<CloudSnapshot>;
   // A single-use witness for the empty profile created by the legacy separation
   // transaction. Any intervening write sends us back to ordinary conflict handling.
   private freshProfile?: { playerId: string; stamp: string };
@@ -161,7 +181,62 @@ export class AccountService {
     this.time = deps.time ?? systemTime; this.ids = deps.ids ?? cryptoIds;
     this.backup = new BackupService({ db: deps.db, secretStore: deps.secrets, time: this.time, ids: this.ids, openBytes: deps.createTempDb });
   }
-  private serial<T>(work: () => Promise<T>): Promise<T> { const run = this.queue.then(work, work); this.queue = run.catch(() => undefined); return run; }
+  // Account leases also cover exports, switching and manual restore. Resume a
+  // crashed fill before any of those paths can capture a partial database.
+  // A different native identity cannot download the previous player's private file.
+  private async requireCompletedCatalogue(playerId: string): Promise<void> {
+    if (await this.deps.db.get("SELECT 1 FROM cloud_outbox WHERE player_id=? AND operation_key='catalogue'", [playerId]))
+      throw new CataloguePendingError('Sign back into your previous account to finish restoring your puzzles.');
+  }
+  private async finishCatalogue(): Promise<void> {
+    const db = this.deps.db;
+    const marker = "SELECT o.player_id FROM cloud_outbox o JOIN cloud_session s ON s.player_id=o.player_id WHERE s.id=1 AND o.operation_key='catalogue'";
+    const pending = await db.get<{player_id:string}>(marker);
+    if (!pending) return;
+    const id = pending.player_id;
+    const payload = await readSnapshotPayload(db, id);
+    if (!payload) throw new Error('The complete puzzle backup is unavailable.');
+    const saved = JSON.parse(payload) as CloudSnapshot | PendingDownload;
+    const download = saved.format === 'catalogue-download/1' ? saved : undefined;
+    let snapshot: CloudSnapshot;
+    if (download) {
+      const { ref, essential } = download;
+      if (!this.loadRemoteCatalogue || essential.playerId !== id || (await this.current())?.playerId !== id ||
+          !/^[A-Za-z0-9_-]+$/.test(ref.id) || !/^[a-f0-9]{64}$/i.test(ref.checksum))
+        throw new LocalProgressChangedError();
+      snapshot = await this.loadRemoteCatalogue(id, ref);
+      if (snapshot.playerId !== id || await snapshotHash(snapshot) !== ref.baseHash)
+        throw new LocalProgressChangedError();
+      const token = await this.deps.secrets.get(LICHESS_TOKEN_KEY);
+      if (token && JSON.stringify(snapshot).includes(token))
+        throw new BackupError('TOKEN_IN_DATABASE', 'A sign-in secret was found in saved data. Nothing was restored.');
+    } else snapshot = saved as CloudSnapshot;
+    if (snapshot.playerId !== id) throw new LocalProgressChangedError();
+    const guard = async (tx: Db): Promise<void> => {
+      if ((await tx.get<{player_id:string}>(marker))?.player_id !== id) throw new LocalProgressChangedError();
+    };
+    const { catalogue, essential } = splitSnapshot(snapshot);
+    if (download && canonicalJson(essential) !== canonicalJson(download.essential)) throw new LocalProgressChangedError();
+    if (!catalogue.puzzles.length) throw new Error('Incomplete puzzle backup');
+    await fillCatalogue(db, catalogue, guard);
+    await db.transaction(async tx => {
+      await guard(tx);
+      if (download) await this.stash(snapshot, tx);
+      await tx.run("DELETE FROM cloud_outbox WHERE player_id=? AND operation_key='catalogue'", [id]);
+    });
+  }
+  private serial<T>(work: () => Promise<T>, resume = true): Promise<T> {
+    const start = async () => {
+      if (resume) {
+        try { await this.finishCatalogue(); }
+        catch (cause) { throw new CataloguePendingError('Puzzle restore is pending', { cause }); }
+      }
+      return work();
+    };
+    const run = this.queue.then(start, start);
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
   subscribe(listener: (account: GooglePlayer | null) => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
   // A view refresh must never make a committed switch look like an authentication failure.
   private notify(current: GooglePlayer | null): void { for (const listener of this.listeners) { try { listener(current); } catch { /* one view cannot break account state */ } } }
@@ -171,17 +246,17 @@ export class AccountService {
   }
   async current(): Promise<GooglePlayer | null> { const owner = await this.owner(); if (!owner?.signedIn) return null; const { signedIn: _, ...account } = owner; return account; }
   /** Keep native identity stable for the whole HTTP/restore operation; switching/sign-out waits for this lease. */
-  withAccount<T>(work: (session: { account: GooglePlayer; capture(): Promise<CloudSnapshot>; apply(snapshot: CloudSnapshot, expectedLocalHash?: string): Promise<void>; validate(snapshot: CloudSnapshot): Promise<void>; hasProgress(): Promise<boolean>; initialPull?(): Promise<((snapshot: CloudSnapshot) => Promise<void>) | undefined> }) => Promise<T>): Promise<T> {
+  withAccount<T>(work: (session: { account: GooglePlayer; capture(): Promise<CloudSnapshot>; apply(snapshot: CloudSnapshot, expectedLocalHash?: string): Promise<void>; validate(snapshot: CloudSnapshot): Promise<void>; hasProgress(): Promise<boolean>; initialPull?(deferCatalogue?: boolean): Promise<((snapshot: CloudSnapshot, remote?: RemoteCatalogue) => Promise<void>) | undefined> }) => Promise<T>): Promise<T> {
     return this.serial(async () => {
       const account = await this.current();
       if (!account) throw new Error('Sign in to save your games');
       return work({ account, capture: () => this.captureFor(account.playerId), apply: (snapshot, expectedLocalHash) => this.applyFor(snapshot, account.playerId, false, expectedLocalHash), validate: (snapshot) => this.applyFor(snapshot, account.playerId, true), hasProgress: () => this.hasProgress(),
-        initialPull: async () => {
+        initialPull: async (deferCatalogue = false) => {
           const fresh = this.freshProfile;
           this.freshProfile = undefined;
           if (fresh?.playerId !== account.playerId ||
               await this.deps.db.transaction(tx => this.writeStamp(tx)) !== fresh.stamp) return;
-          return snapshot => this.applyFor(snapshot, account.playerId, false, undefined, undefined, fresh.stamp);
+          return (snapshot, remote) => this.applyFor(snapshot, account.playerId, false, undefined, undefined, fresh.stamp, deferCatalogue, remote);
         },
       });
     });
@@ -217,16 +292,21 @@ export class AccountService {
   async signIn(options: { adoptLocalData?: boolean; expectedPlayerId?: string } = {}): Promise<GooglePlayer> {
     return this.serial(async () => {
       // A signed-out owner must be able to sign back into the same account to resume its saved live game.
-      if ((await this.owner())?.signedIn) await this.noActiveGame();
+      const previous = await this.owner();
+      if (previous?.signedIn) { await this.noActiveGame(); await this.finishCatalogue(); }
       const identity = await this.deps.auth.signIn();
-      try { const account = await this.bind(identity, options); this.notify(account); return account; }
+      performance.mark('restore:identity');
+      try {
+        if (previous && !previous.signedIn && previous.subject !== identity.subject) await this.requireCompletedCatalogue(previous.playerId);
+        const account = await this.bind(identity, options); this.notify(account); return account;
+      }
       catch (error) {
         // Never leave account A's local state usable with account B's newly selected native credential.
         await this.deps.auth.signOut().catch(() => undefined);
         await this.deps.db.run('UPDATE cloud_session SET signed_in = 0 WHERE id = 1');
         this.notify(null); throw error;
       }
-    });
+    }, false);
   }
   async restore(): Promise<GooglePlayer | null> {
     return this.serial(async () => {
@@ -236,9 +316,10 @@ export class AccountService {
       if (!owner || owner.subject !== identity.subject) {
         // Cold-start recovery may finish a known switch, but never silently adopt pre-account data.
         try {
+          if (owner) await this.requireCompletedCatalogue(owner.playerId);
           const account = await this.bind(identity, {}); this.notify(account); return account;
         } catch (error) {
-          if (!(error instanceof LegacyAccountChoiceError || error instanceof ActiveAccountGameError)) throw error;
+          if (!(error instanceof LegacyAccountChoiceError || error instanceof ActiveAccountGameError || error instanceof CataloguePendingError)) throw error;
           // Native identity can persist before consent or before a live game blocks a switch.
           // Keep the game's owner and let them sign back in without retrying the blocked switch.
           await this.deps.db.run('UPDATE cloud_session SET signed_in = 0 WHERE id = 1');
@@ -251,7 +332,7 @@ export class AccountService {
       await this.deps.db.run('UPDATE cloud_session SET signed_in = 1 WHERE id = 1');
       const account = { ...identity, playerId: owner.playerId };
       this.notify(account); return account;
-    });
+    }, false);
   }
   async signOut(): Promise<void> {
     return this.serial(async () => {
@@ -455,11 +536,12 @@ export class AccountService {
       const legacyId = 'legacy-' + account.playerId;
       const payload = await readSnapshotPayload(this.deps.db, legacyId);
       if (payload === undefined) throw new Error('No older games were found for this account.');
-      return this.prepareSnapshot(JSON.parse(payload) as CloudSnapshot,legacyId,false,account);
+      const { manifest, bytes } = await this.prepareSnapshot(JSON.parse(payload) as CloudSnapshot,legacyId,false,account);
+      return packBackup(manifest, bytes);
     });
   }
 
-  private async prepareSnapshot(snapshot: CloudSnapshot, playerId: string, validateOnly: boolean, legacyOwner?: GooglePlayer): Promise<Uint8Array> {
+  private async prepareSnapshot(snapshot: CloudSnapshot, playerId: string, validateOnly: boolean, legacyOwner?: GooglePlayer): Promise<{manifest: import('./backup').BackupManifest; bytes: Uint8Array}> {
     await this.noActiveGame();
     snapshot=compatibleCloudSnapshot(snapshot);
     if (snapshot?.format !== 'chess-instinct-state/1' || snapshot.playerId !== playerId) throw new Error('The cloud save belongs to a different account');
@@ -480,9 +562,11 @@ export class AccountService {
       await temp.transaction(async (temp) => withRestoreInsertGuards(temp, async () => {
         const locks: Array<{ id: unknown; lockedAt: unknown }> = [];
         for (const table of tables) {
-        const columns = new Set((await temp.all<{ name: string }>(`PRAGMA table_info(${ident(table)})`)).map((r) => r.name));
         const rows = snapshot.tables[table];
         if (!Array.isArray(rows)) throw new Error('The cloud save contains an invalid table');
+        // An empty membership table still has to finish any deferred set locks.
+        if (!rows.length && table !== 'woodpecker_set_puzzles') continue;
+        const columns = new Set((await temp.all<{ name: string }>(`PRAGMA table_info(${ident(table)})`)).map((r) => r.name));
         // Batch only adjacent rows with the same insert columns. Old schemas
         // may omit optional columns and must still receive SQLite defaults.
         let shape = '', placeholders = '';
@@ -508,7 +592,7 @@ export class AccountService {
         await flush();
         if (table === 'woodpecker_set_puzzles') { for (const lock of locks) await temp.run('UPDATE woodpecker_sets SET locked_at = ? WHERE id = ?', [lock.lockedAt, lock.id]); locks.length = 0; }
         }
-      }));
+      }, new Set(tables.filter(table => snapshot.tables[table]?.length))));
       if ((await temp.all('PRAGMA foreign_key_check')).length) throw new Error('The cloud save has broken links between games and progress');
       const profile = await temp.get<CloudRow>('SELECT * FROM player_profile WHERE id = 1');
       const rating = typeof profile?.calibrated_rating === 'number' ? profile.calibrated_rating : typeof profile?.reported_lichess_rapid === 'number' ? profile.reported_lichess_rapid : null;
@@ -525,14 +609,26 @@ export class AccountService {
       }
       const bytes = await temp.exportBytes();
       const manifest = { schemaVersion: SCHEMA_VERSION, createdAt: snapshot.savedAt, tableCounts: await tableCounts(temp), sha256: await sha256Hex(bytes) };
-      return packBackup(manifest, bytes);
+      return { manifest, bytes };
     } finally { await temp.close(); }
   }
 
-  private async applyFor(snapshot: CloudSnapshot, playerId: string, validateOnly = false, expectedLocalHash?: string, switchingFence?: { ownerId: string | null; snapshotPlayerId: string; hash: string; legacy?: CloudSnapshot }, freshStamp?: string): Promise<void> {
+  private async applyFor(snapshot: CloudSnapshot, playerId: string, validateOnly = false, expectedLocalHash?: string, switchingFence?: { ownerId: string | null; snapshotPlayerId: string; hash: string; legacy?: CloudSnapshot }, freshStamp?: string, deferCatalogue = false, remote?: RemoteCatalogue): Promise<void> {
     // Dispose of the staging database before the live transaction. A failed close
     // cannot turn an already committed replacement into a reported failure.
-    const file = await this.prepareSnapshot(snapshot, playerId, validateOnly);
+    const split = freshStamp && deferCatalogue ? splitSnapshot(compatibleCloudSnapshot(snapshot)) : undefined;
+    if (remote && (!freshStamp || !deferCatalogue || split?.catalogue.puzzles.length)) throw new LocalProgressChangedError();
+    const pending = !!remote || !!split?.catalogue.puzzles.length;
+    if (pending) {
+      const token = await this.deps.secrets.get(LICHESS_TOKEN_KEY);
+      if (token && JSON.stringify(snapshot).includes(token))
+        throw new BackupError('TOKEN_IN_DATABASE', 'A sign-in secret was found in saved data. Nothing was restored.');
+    }
+    const stage = await this.prepareSnapshot(split?.essential ?? snapshot, playerId, validateOnly);
+    if (freshStamp) performance.mark('restore:staged');
+    // The verifier accepts raw SQLite with a manifest. Avoid a second full-size
+    // buffer on fresh installs, keeping the same checksum and target guards.
+    const file = freshStamp ? stage.bytes : packBackup(stage.manifest, stage.bytes);
     if (validateOnly) {
       // Reuse the full legal-move, active-game, checksum and FK verifier against a disposable target.
       const target = await this.deps.createTempDb();
@@ -542,16 +638,21 @@ export class AccountService {
       } finally { await target.close(); }
       return;
     }
-    await this.backup.restoreBackup(file, undefined, {
+    await this.backup.restoreBackup(file, freshStamp ? stage.manifest : undefined, {
       preserveCloudTables: true, bindPlayerId: playerId,
       saveSnapshot: async (tx) => {
+        if (freshStamp) performance.mark('restore:copied');
         if (switchingFence?.legacy) {
           const legacy = switchingFence.legacy;
           await tx.run('INSERT INTO cloud_accounts(player_id,google_subject,name,last_seen_at) VALUES(?,?,?,?)',
             [legacy.playerId,'local:' + legacy.playerId,'Games before Google sign-in',this.time.nowIso()]);
           await this.stash(legacy,tx);
         }
-        await this.stash(compatibleCloudSnapshot(snapshot),tx);
+        if (remote) {
+          const download: PendingDownload = { format: 'catalogue-download/1', essential: snapshot, ref: remote };
+          await writeSnapshotPayload(tx, playerId, JSON.stringify(download));
+        } else await this.stash(compatibleCloudSnapshot(snapshot),tx);
+        if (pending) await tx.run("INSERT INTO cloud_outbox(player_id,operation_key,revision,created_at) VALUES(?,'catalogue',1,?)", [playerId, this.time.nowIso()]);
       },
       ...(expectedLocalHash || switchingFence || freshStamp ? { assertTargetUnchanged: async (tx: Db) => {
         const owner = await tx.get<{ player_id: string; signed_in: number }>('SELECT player_id,signed_in FROM cloud_session WHERE id=1');

@@ -9,6 +9,11 @@ bullets; the updater reads it, the screen never shows it.
 
 Add a section as part of the work, not on release day: a tag with no section here cannot ship.
 
+## v1.0.19
+
+- See recent games while Google Drive restores your backup when a preview is available.
+- See when Chess Boy is checking Drive, waiting to save or saving your games.
+
 ## v1.0.18
 
 - Restore saved games from Google Drive faster on a new phone.

@@ -228,8 +228,10 @@ export interface CloudConflict {
   phone: { gameCount: number; savedAt: string };
   cloud: { gameCount: number; savedAt: string };
 }
+export interface PreviewGame { opponent: string; result: string; color: string; date: string; }
 export interface GoogleCloudStatus {
-  phase: 'SIGNED_OUT' | 'IDLE' | 'OFFLINE' | 'SYNCING' | 'PENDING' | 'CONFLICT' | 'ERROR';
+  preview?: { playerId: string; games: PreviewGame[] };
+  phase: 'SIGNED_OUT' | 'IDLE' | 'OFFLINE' | 'CHECKING' | 'SYNCING' | 'PENDING' | 'CONFLICT' | 'ERROR';
   pending: number;
   savedAt: string | null;
   sheetUrl: string | null;

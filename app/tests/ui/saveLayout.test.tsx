@@ -24,6 +24,9 @@ test('save failure and retry keep the same header and game area without a footer
   const content = header.nextElementSibling;
   const nav = screen.getByRole('navigation');
   expect(within(header).getByText('Waiting to save')).toBeTruthy();
+  await act(async () => { cloud = { ...cloud, phase: 'CHECKING', pending: 0, savedAt: '2026-12-13' }; notify(); });
+  expect(within(header).getByText('Checking Drive…')).toBeTruthy();
+  expect(within(header).queryByText('Waiting to save')).toBeNull();
   const reason = 'Drive is missing your last save. Check Drive Trash, restore any missing save, then sync again.';
   await act(async () => { cloud = { ...cloud, phase: 'ERROR', message: reason }; notify(); });
   const retry = within(header).getByRole('button', { name: 'Try saving again', description: reason });
