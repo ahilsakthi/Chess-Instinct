@@ -66,6 +66,7 @@ test('cancelling a download and retrying an installer failure leave no way to st
   const cancel = vi.fn(async () => undefined);
   const { attempts } = renderUpdate({ cancel });
   fireEvent.click(await screen.findByRole('button', { name: 'Download update' }));
+  act(() => attempts[0]?.({ phase: 'DOWNLOADING', fraction: null }));
   fireEvent.click(screen.getByRole('button', { name: 'Cancel download' }));
   expect(cancel).toHaveBeenCalledOnce();
   act(() => attempts[0]?.({ phase: 'CANCELLED' }));
@@ -80,9 +81,12 @@ test('cancelling a download and retrying an installer failure leave no way to st
 test('a cancelled native backup stays required and success is shown only after confirmation', async () => {
   const { attempts } = renderUpdate({ check: async () => ({ ...OFFER, requiresBackup: true }) });
   fireEvent.click(await screen.findByRole('button', { name: 'Download update' }));
-  expect(screen.getByRole('status').textContent).toMatch(/save your backup/i);
+  expect(screen.getByRole('status').textContent).toMatch(/Checking update/);
+  act(() => attempts[0]?.({ phase: 'BACKING_UP' }));
+  expect(screen.getByRole('status').textContent).toMatch(/preparing your backup/i);
   expect(screen.queryByText('Backup saved.')).toBeNull();
-  expect(screen.queryByRole('progressbar')).toBeNull();
+  expect(screen.getByRole('progressbar').hasAttribute('value')).toBe(false);
+  expect(screen.queryByText(/Android window/)).toBeNull();
   act(() => attempts[0]?.({ phase: 'BACKUP_CANCELLED' }));
   expect(screen.getByRole('alert').textContent).toMatch(/backup cancelled/i);
   expect(document.querySelector('main')?.hasAttribute('inert')).toBe(true);
@@ -93,6 +97,55 @@ test('a cancelled native backup stays required and success is shown only after c
   act(() => attempts[1]?.({ phase: 'DOWNLOADING', fraction: 0.5 }));
   expect(screen.getByText('Backup saved.')).toBeTruthy();
   expect(screen.getByRole('progressbar').getAttribute('aria-valuenow')).toBe('50');
+});
+
+test('shows actual update steps, without inventing a percentage or restarting on picker return', async () => {
+  const { attempts, service } = renderUpdate({ check: vi.fn(async () => ({ ...OFFER, requiresBackup: true })) });
+  fireEvent.click(await screen.findByRole('button', { name: 'Download update' }));
+  const phase = (next: AppUpdatePhase) => act(() => attempts[0]?.(next));
+  const bar = () => screen.getByRole('progressbar');
+  expect(bar().getAttribute('aria-valuenow')).toBeNull();
+  phase({ phase: 'BACKING_UP', fraction: 0.31 });
+  expect(bar().getAttribute('aria-valuenow')).toBe('31');
+  phase({ phase: 'BACKING_UP', fraction: 0.999 });
+  expect(bar().getAttribute('aria-valuenow')).toBe('99');
+  phase({ phase: 'BACKING_UP', fraction: 1 });
+  expect(bar().getAttribute('aria-valuenow')).toBe('100');
+  phase({ phase: 'CHOOSING_BACKUP' });
+  expect(screen.getByRole('status').textContent).toMatch(/Save.*Android/i);
+  expect(bar().hasAttribute('value')).toBe(false);
+  await act(async () => { window.dispatchEvent(new Event('focus')); window.dispatchEvent(new Event('online')); });
+  expect(service.check).toHaveBeenCalledTimes(1);
+  phase({ phase: 'SAVING_BACKUP' });
+  expect(screen.getByRole('status').textContent).toMatch(/Saving your backup/);
+  expect(screen.queryByText('Backup saved.')).toBeNull();
+  phase({ phase: 'BACKUP_SAVED' });
+  phase({ phase: 'DOWNLOADING', fraction: null });
+  expect(bar().hasAttribute('value')).toBe(false);
+  expect(screen.getByRole('button', { name: 'Cancel download' })).toBeTruthy();
+  phase({ phase: 'VERIFYING' });
+  expect(bar().getAttribute('aria-label')).toMatch(/Checking/);
+  expect(within(screen.getByRole('alertdialog')).queryByRole('button')).toBeNull();
+  phase({ phase: 'PREPARING_INSTALL' });
+  expect(bar().getAttribute('aria-label')).toMatch(/installer/);
+  phase({ phase: 'CONFIRM' });
+  expect(screen.queryByRole('progressbar')).toBeNull();
+  expect(screen.getByRole('button', { name: 'Show it again' })).toBeTruthy();
+});
+
+test('slow preparation offers guidance that clears when Android asks for a folder', async () => {
+  const { attempts } = renderUpdate({ check: async () => ({ ...OFFER, requiresBackup: true }) });
+  const start = await screen.findByRole('button', { name: 'Download update' });
+  vi.useFakeTimers();
+  try {
+    fireEvent.click(start);
+    act(() => attempts[0]?.({ phase: 'BACKING_UP' }));
+    act(() => vi.advanceTimersByTime(12000));
+    expect(screen.getByText(/Keep Chess Boy open/)).toBeTruthy();
+    act(() => attempts[0]?.({ phase: 'CHOOSING_BACKUP' }));
+    expect(screen.queryByText(/Keep Chess Boy open/)).toBeNull();
+    expect(within(screen.getByRole('alertdialog')).queryByRole('button')).toBeNull();
+  } finally { vi.useRealTimers(); }
 });
 
 test('a replaced Android installer cannot change the latest attempt', async () => {
@@ -167,7 +220,7 @@ test('returning from Android settings enables the download without waiting on th
   expect(download.compareDocumentPosition(notes) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   fireEvent.click(download);
   expect(attempts).toHaveLength(1);
-  expect(screen.getByRole('status').textContent).toMatch(/save your backup/i);
+  expect(screen.getByRole('status').textContent).toMatch(/Checking update/i);
   await act(async () => { slow.resolve({ gate: 'NONE' }); });
   expect(screen.getByRole('alertdialog')).toBeTruthy();
 });

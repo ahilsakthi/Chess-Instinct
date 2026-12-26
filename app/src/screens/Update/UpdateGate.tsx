@@ -7,13 +7,52 @@ import { useServices } from '../../ui/ServicesContext';
 import { useNav } from '../../ui/stores';
 import type { AppUpdatePhase, AppUpdateStatus } from '../../ui/services';
 
-const preparingUpdate = (phase: AppUpdatePhase['phase'] | null) => phase === 'BACKING_UP' || phase === 'BACKUP_SAVED' || phase === 'DOWNLOADING';
+type DisplayPhase = AppUpdatePhase | { phase: 'PREFLIGHT' };
+const progressLabels = {
+  PREFLIGHT: 'Checking update',
+  BACKING_UP: 'Preparing your backup',
+  CHOOSING_BACKUP: 'Choose a folder and tap Save in Android',
+  SAVING_BACKUP: 'Saving your backup',
+  BACKUP_SAVED: 'Starting download',
+  DOWNLOADING: 'Downloading',
+  VERIFYING: 'Checking the download',
+  PREPARING_INSTALL: 'Opening the Android installer',
+} as const;
+const preparingUpdate = (phase: DisplayPhase['phase'] | null): phase is keyof typeof progressLabels =>
+  phase !== null && Object.hasOwn(progressLabels, phase);
+
+function Progress({ phase }: { phase: DisplayPhase }) {
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    // Show guidance after a noticeable wait without interrupting a large backup.
+    const timer = setTimeout(() => setSlow(true), 10_000);
+    return () => clearTimeout(timer);
+  }, []);
+  if (!preparingUpdate(phase.phase)) return null;
+  const fraction = phase.phase === 'DOWNLOADING' || phase.phase === 'BACKING_UP' ? phase.fraction : null;
+  const pct = typeof fraction === 'number' && Number.isFinite(fraction)
+    ? Math.floor(Math.max(0, Math.min(1, fraction)) * 100) : null;
+  const label = phase.phase === 'BACKING_UP' && pct !== null ? 'Sending backup to Android' : progressLabels[phase.phase];
+  return <>
+    <p role="status">{label}{phase.phase === 'CHOOSING_BACKUP' ? '.' : '…'}{pct !== null ? ` ${pct}%` : ''}</p>
+    {pct === null
+      ? <div className="update-progress-indeterminate" role="progressbar" aria-label={label} />
+      : <div className="update-progress" role="progressbar" aria-label={phase.phase === 'DOWNLOADING' ? 'Downloading update' : label}
+          aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+          <div className="update-progress-bar" style={{ width: `${pct}%` }} />
+        </div>}
+    {slow && <p className="small muted" role="status">{phase.phase === 'CHOOSING_BACKUP'
+      ? 'If you can’t see the save window, check your recent apps for Files.'
+      : phase.phase === 'DOWNLOADING' ? 'Check your internet connection if the download stops.'
+      : 'Keep Chess Boy open while this finishes.'}</p>}
+  </>;
+}
 
 export function UpdateGate() {
   const { appUpdate } = useServices();
   const locked = useNav((n) => n.locked);
   const [status, setStatus] = useState<AppUpdateStatus>({ gate: 'NONE' });
-  const [phase, setPhase] = useState<AppUpdatePhase | null>(null);
+  const [phase, setPhase] = useState<DisplayPhase | null>(null);
   const [backupSaved, setBackupSaved] = useState(false);
   const [permission, setPermission] = useState<'CHECKING' | 'NEEDED' | 'GRANTED' | 'FAILED'>('CHECKING');
   const [noticeDismissed, setNoticeDismissed] = useState(false);
@@ -22,7 +61,7 @@ export function UpdateGate() {
   const checkSequence = useRef(0);
   const permissionSequence = useRef(0);
   const attemptSequence = useRef(0);
-  const currentPhase = useRef<AppUpdatePhase['phase'] | null>(null);
+  const currentPhase = useRef<DisplayPhase['phase'] | null>(null);
   const dialog = useRef<HTMLDivElement>(null);
   const blocking = !!appUpdate && status.gate === 'BLOCK' && !locked;
   useEffect(() => {
@@ -57,6 +96,7 @@ export function UpdateGate() {
   useEffect(() => {
     const modal = dialog.current;
     if (!blocking || !modal) return;
+    modal.scrollTop = 0;
     const focused = document.activeElement;
     if (focused === modal || !modal.contains(focused)) (modal.querySelector<HTMLElement>('button:not(:disabled)') ?? modal).focus();
   }, [blocking, phase?.phase, permission]);
@@ -161,7 +201,7 @@ export function UpdateGate() {
     const attempt = ++attemptSequence.current;
     checkSequence.current += 1;
     permissionSequence.current += 1;
-    const first: AppUpdatePhase = status.requiresBackup ? { phase: 'BACKING_UP' } : { phase: 'DOWNLOADING', fraction: null };
+    const first: DisplayPhase = { phase: 'PREFLIGHT' };
     currentPhase.current = first.phase;
     setActionError(null);
     setBackupSaved(false);
@@ -201,7 +241,6 @@ export function UpdateGate() {
   const confirming = phase?.phase === 'CONFIRM';
   const installed = phase?.phase === 'DONE';
   const canStart = !preparingUpdate(phase?.phase ?? null) && !confirming && !installed;
-  const pct = phase?.phase === 'DOWNLOADING' && phase.fraction !== null ? Math.round(phase.fraction * 100) : null;
   const notes = plainNotes(status.notes);
 
   return (
@@ -209,16 +248,10 @@ export function UpdateGate() {
       <div className="update-gate-body">
         <h1 id="update-title">Update required</h1>
         <p id="update-requirement">Install this {APP_NAME} update before starting another game.</p>
-        <p className="muted">{status.versionName ? `Version ${status.versionName}` : 'A new version'}{status.sizeMb ? ` · ${status.sizeMb} MB` : ''}</p>
+        {(status.versionName || !!status.sizeMb) && <p className="muted">{[status.versionName && `Version ${status.versionName}`, status.sizeMb && `${status.sizeMb} MB`].filter(Boolean).join(' · ')}</p>}
         {status.requiresBackup && !phase && permission === 'GRANTED' && <p>Choose a folder for your backup. Select <strong>Save</strong> to start the download.</p>}
-        {phase?.phase === 'BACKING_UP' && <p role="status">Choose where to save your backup in the Android window.</p>}
+        {phase && preparingUpdate(phase.phase) && <Progress key={phase.phase} phase={phase} />}
         {backupSaved && <p role="status">Backup saved.</p>}
-        {downloading && (
-          <div className="update-progress" role="progressbar" aria-label="Downloading update" {...(pct !== null ? { 'aria-valuenow': pct, 'aria-valuemin': 0, 'aria-valuemax': 100 } : {})}>
-            <div className="update-progress-bar" style={{ width: `${pct ?? 8}%` }} />
-          </div>
-        )}
-        {downloading && <p className="muted">{pct !== null ? `Downloading… ${pct}%` : 'Downloading…'}</p>}
         {confirming && <p>Tap <strong>Update</strong> or <strong>Install</strong> in the Android window.</p>}
         {confirming && <button type="button" className="btn btn-block" onClick={start}>Show it again</button>}
         {installed && <>

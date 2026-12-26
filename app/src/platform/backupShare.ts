@@ -2,10 +2,15 @@
 // Native: BackupFilePlugin.kt (Storage Access Framework save/open + Android share sheet), so no extra npm
 // plugin is required. Off-device: browser download / <input type=file> fallbacks for desktop testing.
 // The caller (app/src/services/backup.ts, DATA) builds the bytes and guarantees the token is never included.
-import { BackupFile, hasNativePlugin } from './plugins';
+import { BackupFile, hasNativePlugin, type PluginListenerHandle } from './plugins';
 import { base64ToBytes, bytesToBase64 } from './base64';
 
 export type ExportVia = 'saveAs' | 'share';
+export interface BackupProgress {
+  onTransfer?: (fraction: number) => void;
+  onPicker?: () => void;
+  onSaving?: () => void;
+}
 /**
  * Outcome of exportFile. `ok` is true ONLY when the native layer (or the browser) confirmed the hand-off; callers show
  * "saved"/"shared" strictly from it. `cancelled` = the player dismissed the picker / share sheet (not an error).
@@ -37,7 +42,7 @@ export const nativeFileExportAvailable = (): boolean => hasNativePlugin('BackupF
 export async function exportFile(
   bytes: Uint8Array,
   fileName: string,
-  opts: { via?: ExportVia; mimeType?: string } = {},
+  opts: { via?: ExportVia; mimeType?: string } & BackupProgress = {},
 ): Promise<ExportResult> {
   const via = opts.via ?? 'saveAs';
   if (!SAFE_NAME.test(fileName)) return { ok: false, via, error: 'unsafe file name' };
@@ -49,17 +54,41 @@ export async function exportFile(
         const { id } = await BackupFile.beginTransfer!({ size: bytes.length });
         if (!id || typeof id !== 'string') throw new Error('Invalid native file transfer');
         try {
+          let percent = -1;
           for (let offset=0;offset<bytes.length;offset+=CHUNK_BYTES) {
             const chunk = bytes.subarray(offset,Math.min(bytes.length,offset+CHUNK_BYTES));
             const result = await BackupFile.appendTransfer!({ id,offset,data: bytesToBase64(chunk) });
             if (result.nextOffset !== offset+chunk.length) throw new Error('Invalid native chunk offset');
+            const fraction = result.nextOffset / bytes.length;
+            if (Math.floor(fraction * 100) > percent) {
+              percent = Math.floor(fraction * 100);
+              opts.onTransfer?.(fraction);
+            }
           }
           if (via === 'share') {
             const r = await BackupFile.share({ fileName,mimeType,transferId: id });
             return r.shared === true ? { ok: true,via } : { ok: false,via,cancelled: true };
           }
-          const r = await BackupFile.saveAs({ fileName,mimeType,transferId: id });
-          return r.saved === true ? { ok: true,via,...(r.uri ? { uri: r.uri } : {}) } : { ok: false,via,cancelled: true };
+          let listener: PluginListenerHandle | undefined;
+          if (opts.onSaving) {
+            try {
+              listener = await BackupFile.addListener?.('backupWriting', event => {
+                if (event.id === id) opts.onSaving?.();
+              });
+            } catch {
+              // Progress is optional. Android's save result remains authoritative.
+              performance.mark('backup:listener-registration-failed');
+            }
+          }
+          try {
+            opts.onPicker?.();
+            const r = await BackupFile.saveAs({ fileName,mimeType,transferId: id });
+            return r.saved === true ? { ok: true,via,...(r.uri ? { uri: r.uri } : {}) } : { ok: false,via,cancelled: true };
+          } finally {
+            // A diagnostic listener failure must not overturn a confirmed file save.
+            try { await listener?.remove(); }
+            catch { performance.mark('backup:listener-cleanup-failed'); }
+          }
         } finally { await BackupFile.releaseTransfer!({ id }); }
       }
       const data = bytesToBase64(bytes);
@@ -67,6 +96,7 @@ export async function exportFile(
         const r = await BackupFile.share({ fileName, mimeType, data });
         return r.shared === true ? { ok: true, via } : { ok: false, via, cancelled: true };
       }
+      opts.onPicker?.();
       const r = await BackupFile.saveAs({ fileName, mimeType, data });
       return r.saved === true ? { ok: true, via, ...(r.uri ? { uri: r.uri } : {}) } : { ok: false, via, cancelled: true };
     }

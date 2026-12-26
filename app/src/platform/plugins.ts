@@ -93,6 +93,7 @@ export interface KeepAwakePlugin {
 
 /** BackupFilePlugin.kt — SAF save/open + share sheet. `data` is Base64. */
 export interface BackupFilePlugin {
+  addListener?(event: 'backupWriting', fn: (e: { id: string }) => void): Promise<PluginListenerHandle>;
   saveAs(opts: { fileName: string; mimeType?: string; data?: string; transferId?: string }): Promise<{ saved: boolean; uri?: string }>;
   share(opts: { fileName: string; mimeType?: string; data?: string; transferId?: string }): Promise<{ shared: boolean }>;
   pick(opts?: { mimeTypes?: string[]; staged?: boolean }): Promise<{ cancelled: true } | { cancelled: false; name: string | null; size: number; data?: string; transferId?: string }>;

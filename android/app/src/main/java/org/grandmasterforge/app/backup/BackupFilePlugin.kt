@@ -171,6 +171,10 @@ class BackupFilePlugin : Plugin() {
             call.resolve(JSObject().apply { put("saved", false) })
             return
         }
+        // The user has chosen a destination. Only the final write confirms a backup.
+        call.getString("transferId")?.let { id ->
+            notifyListeners("backupWriting", JSObject().apply { put("id", id) })
+        }
         io.execute { try {
             val out = try {
                 context.contentResolver.openOutputStream(uri, "wt")

@@ -66,7 +66,7 @@ import { NoveltyJobs } from './noveltyJobs';
 import { importBundledPuzzlePack, type PackSource, type PuzzlePackStatus } from '../data/puzzlePack';
 import { planReminders } from '../platform/reminderPlan';
 import type { ReminderScheduler } from '../platform/reminders';
-import type { ExportResult } from '../platform/backupShare';
+import type { BackupProgress, ExportResult } from '../platform/backupShare';
 import { checkForUpdate, shouldBlockForUpdate, type AppUpdater, type UpdateCheckResult } from '../platform/appUpdate';
 import type { AppUpdatePhase, AppUpdateService, AppUpdateStatus } from '../ui/services';
 import type { Day30Pending, MaintenanceReport } from '../services/trainingServices';
@@ -155,7 +155,7 @@ export interface RealServicesDeps {
   /** Local notifications for tournament / weekly-backup reminders (H-10). Omitted ⇒ no reminders. */
   reminders?: ReminderScheduler;
   /** Saves / shares a file through the native layer (platform/backupShare.exportFile). Omitted ⇒ file exports report failure. */
-  exportFile?: (bytes: Uint8Array, fileName: string, opts?: { via?: 'saveAs' | 'share'; mimeType?: string }) => Promise<ExportResult>;
+  exportFile?: (bytes: Uint8Array, fileName: string, opts?: { via?: 'saveAs' | 'share'; mimeType?: string } & BackupProgress) => Promise<ExportResult>;
   /** Clears only this app's temporary backup bridge files before deleting personal data. */
   purgeBackupCache?: () => Promise<void>;
   /** Closes every native Lichess stream (platform/closeAllLichessStreams); called from dispose(). */
@@ -960,9 +960,9 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
 
   // ---------------------------------------------------------------- native file exports (C-1)
   const noExport: FileExportOutcome = { ok: false, via: 'saveAs', fileName: '', error: 'Saving files is not available on this device.' };
-  const handOff = async (bytes: Uint8Array, fileName: string, via: 'saveAs' | 'share', mimeType: string): Promise<FileExportOutcome> => {
+  const handOff = async (bytes: Uint8Array, fileName: string, via: 'saveAs' | 'share', mimeType: string, progress?: BackupProgress): Promise<FileExportOutcome> => {
     if (!deps.exportFile) return { ...noExport, via, fileName };
-    try { return { ...(await deps.exportFile(bytes, fileName, { via, mimeType })), fileName }; } catch (e) { return { ok: false, via, fileName, error: e instanceof Error ? e.message : 'file export failed' }; }
+    try { return { ...(await deps.exportFile(bytes, fileName, { via, mimeType, ...progress })), fileName }; } catch (e) { return { ok: false, via, fileName, error: e instanceof Error ? e.message : 'file export failed' }; }
   };
   const backupFileName = (createdAt: string) => `chessboom-${createdAt.slice(0, 10)}.gfbak`;
   // Keep the selected account fixed until Android acknowledges the save. Otherwise a
@@ -972,12 +972,12 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
       throw new BackupError('NATIVE_ACCOUNT_MISMATCH','Sign in again before saving a backup.');
     return save();
   });
-  const saveBackupFile = async (requireNativeSave = false): Promise<FileExportOutcome> => {
+  const saveBackupFile = async (requireNativeSave = false, progress?: BackupProgress): Promise<FileExportOutcome> => {
     if (requireNativeSave && !deps.exportFile) return noExport;
     try {
       return await withBackupOwner(async () => {
         const { bytes, manifest } = await backup.exportBackup();
-        const result = await handOff(bytes, backupFileName(manifest.createdAt), 'saveAs', 'application/octet-stream');
+        const result = await handOff(bytes, backupFileName(manifest.createdAt), 'saveAs', 'application/octet-stream', progress);
         if (result.ok !== true) return result;
         // Android returns a content URI only after the Storage Access Framework write finishes.
         if (requireNativeSave && (result.via !== 'saveAs' || !result.uri?.startsWith('content://'))) {
@@ -1962,11 +1962,24 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
         attempt.stage = 'backup';
         onPhase({ phase: 'BACKING_UP' });
         if (!current()) return;
-        const saved = await saveBackupFile(true);
+        let backupError = 'Could not prepare your backup. Check free space on your phone and try again.';
+        const saved = await saveBackupFile(true, {
+          onTransfer: fraction => {
+            if (current() && attempt.stage === 'backup') onPhase({ phase: 'BACKING_UP', fraction });
+          },
+          onPicker: () => {
+            backupError = 'Could not confirm the backup. Choose a writable folder and tap Save.';
+            if (current() && attempt.stage === 'backup') onPhase({ phase: 'CHOOSING_BACKUP' });
+          },
+          onSaving: () => {
+            backupError = 'Could not confirm the backup. Check free space or choose another folder.';
+            if (current() && attempt.stage === 'backup') onPhase({ phase: 'SAVING_BACKUP' });
+          },
+        });
         if (!verifyOffer()) return;
         if (saved.cancelled) return attempt.finish({ phase: 'BACKUP_CANCELLED' });
         if (saved.ok !== true) return fail(!deps.exportFile ? 'Android file saving is unavailable. Restore file access and try again.'
-          : 'The backup could not be confirmed. Choose a writable location and try again.');
+          : backupError);
         onPhase({ phase: 'BACKUP_SAVED' });
         if (!current()) return;
         attempt.stage = 'download';
@@ -1975,10 +1988,15 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
         await u.download({ apkUrl: offer.apkUrl, sha256: offer.sha256, size: offer.size }, (p) => {
           if (current() && attempt.stage === 'download') onPhase({ phase: 'DOWNLOADING', fraction: p.total > 0 ? Math.min(1, p.received / p.total) : null });
         });
+        if (!current()) return;
+        // Android has already checked the APK hash. Revalidate the offer and game state.
+        onPhase({ phase: 'VERIFYING' });
         if (!verifyOffer()) return;
         if (await gameBlocksInstallation()) return fail('Finish the game in progress before installing the update.');
         if (!verifyOffer()) return;
         attempt.stage = 'installing';
+        onPhase({ phase: 'PREPARING_INSTALL' });
+        if (!current()) return;
         const off = await u.install((r) => {
           if (!current() || r.status === 'pending_user_action') return;
           if (r.status === 'success') attempt.finish({ phase: 'DONE' });

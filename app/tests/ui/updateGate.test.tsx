@@ -145,7 +145,7 @@ const releaseJson = (tag: string) => JSON.stringify({
 
 async function realWith(opts: {
   online: boolean; installed: number; tag: string; latestStatus?: number; canInstall?: boolean; noFileExport?: boolean;
-  save?: () => Promise<ExportResult>; finishDownload?: Promise<void>;
+  save?: () => Promise<ExportResult>; finishDownload?: Promise<void>; reportProgress?: boolean;
 }, secrets = new MemorySecretStore()) {
   const db = await openSqlJsDb();
   await migrate(db);
@@ -171,7 +171,12 @@ async function realWith(opts: {
     openBytes: (b) => openSqlJsDb(b), timers: { setInterval: () => 1, clearInterval: () => undefined },
     benchmarkOptions: { nodes: 20_000, maxMs: 2000 }, analyseOnStart: false, maintenanceOnStart: false,
     exportFile: opts.noFileExport ? undefined : async (bytes, _name, options) => {
-      expect(options).toEqual({ via: 'saveAs', mimeType: 'application/octet-stream' });
+      expect(options).toMatchObject({ via: 'saveAs', mimeType: 'application/octet-stream' });
+      if (opts.reportProgress) {
+        options?.onTransfer?.(0.5);
+        options?.onPicker?.();
+        options?.onSaving?.();
+      }
       events.push('backup'); backups.push(bytes);
       return opts.save?.() ?? { ok: true, via: 'saveAs', uri: 'content://test/backup' };
     },
@@ -236,7 +241,7 @@ describe('real services: update policy wiring', () => {
   const offered = { online: true, installed: 1_000_000, tag: 'v1.1.0' };
 
   it('confirms a complete native backup before downloading and opening the installer', async () => {
-    const { H, db, events, plugin, backups } = await realWith(offered);
+    const { H, db, events, plugin, backups } = await realWith({ ...offered, reportProgress: true });
     try {
       const u = H.services.appUpdate!;
       await u.check();
@@ -248,7 +253,7 @@ describe('real services: update policy wiring', () => {
       expect(file.manifest.tableCounts).toMatchObject({ player_profile: 1, games: 0, puzzles: expect.any(Number) });
       expect(await db.get("SELECT json_extract(detail,'$.sha256') AS sha FROM audit_log WHERE event='BACKUP_EXPORTED'")).toEqual({ sha: file.manifest.sha256 });
       (plugin as unknown as { fn: (r: unknown) => void }).fn({ status: 'pending_user_action', code: 0, message: '' });
-      expect(seen).toEqual(expect.arrayContaining(['BACKING_UP', 'BACKUP_SAVED', 'DOWNLOADING', 'CONFIRM']));
+      expect(seen).toEqual(['BACKING_UP', 'BACKING_UP', 'CHOOSING_BACKUP', 'SAVING_BACKUP', 'BACKUP_SAVED', 'DOWNLOADING', 'VERIFYING', 'PREPARING_INSTALL', 'CONFIRM']);
     } finally { H.dispose(); await db.close(); }
   });
 

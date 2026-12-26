@@ -9,6 +9,12 @@ bullets; the updater reads it, the screen never shows it.
 
 Add a section as part of the work, not on release day: a tag with no section here cannot ship.
 
+## v1.0.21
+
+- See when your backup is ready to save and when to choose a folder.
+- Follow backup transfers and downloads with a progress bar.
+- Get help when an update takes longer than expected.
+
 ## v1.0.20
 
 - Find the download button above the update notes.

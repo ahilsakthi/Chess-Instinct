@@ -608,7 +608,11 @@ export interface AppUpdateStatus {
 }
 /** What the update screen shows while saving the backup, downloading or confirming the installer. */
 export type AppUpdatePhase =
-  | { phase: 'BACKING_UP' }
+  | { phase: 'BACKING_UP'; fraction?: number }
+  | { phase: 'CHOOSING_BACKUP' }
+  | { phase: 'SAVING_BACKUP' }
+  | { phase: 'VERIFYING' }
+  | { phase: 'PREPARING_INSTALL' }
   | { phase: 'BACKUP_SAVED' }
   | { phase: 'BACKUP_CANCELLED' }
   | { phase: 'DOWNLOADING'; fraction: number | null }

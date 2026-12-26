@@ -18,6 +18,48 @@ it('sends bounded base64 chunks and waits for real SAF confirmation before repor
   expect(plugin.saveAs).toHaveBeenCalledWith({ fileName: 'complete.gmfbackup',mimeType: 'application/octet-stream',transferId: 'transfer' });
   expect(plugin.releaseTransfer).toHaveBeenCalledWith({ id: 'transfer' });
 });
+it('requests a location only after Android has received every chunk, then confirms the write separately', async () => {
+  const stages: (string|number)[] = [];
+  let saving!: (event: {id: string}) => void;
+  const remove = vi.fn(async () => {});
+  const listen = vi.fn(async (_name: string, fn: typeof saving) => { saving = fn; return { remove }; });
+  Object.assign(plugin, { addListener: listen });
+  plugin.saveAs.mockImplementationOnce(async () => {
+    stages.push('picker opened');
+    saving({ id: 'other' });
+    saving({ id: 'transfer' });
+    return { saved: true, uri: 'content://saved' };
+  });
+  const size = 300000;
+  const result = await exportFile(new Uint8Array(size), 'complete.gmfbackup', {
+    onTransfer: fraction => stages.push(fraction),
+    onPicker: () => stages.push('choose'),
+    onSaving: () => stages.push('writing'),
+  });
+  expect(stages).toEqual([262144 / size, 1, 'choose', 'picker opened', 'writing']);
+  expect(result.ok).toBe(true);
+  expect(remove).toHaveBeenCalledOnce();
+});
+it.each(['registration', 'cleanup', 'synchronous cleanup'])('keeps a confirmed save when progress listener %s fails', async failure => {
+  const remove = vi.fn(() => {
+    if (failure === 'synchronous cleanup') throw new Error('listener error');
+    return Promise.reject(new Error('listener error'));
+  });
+  const addListener = vi.fn(async () => {
+    if (failure === 'registration') throw new Error('listener error');
+    return { remove };
+  });
+  Object.assign(plugin, { addListener });
+  plugin.saveAs.mockResolvedValueOnce({ saved: true, uri: 'content://saved' });
+  const onPicker = vi.fn();
+  const result = await exportFile(new Uint8Array(16), 'complete.gmfbackup', { onPicker, onSaving: vi.fn() });
+  expect(result).toMatchObject({ ok: true, via: 'saveAs', uri: 'content://saved' });
+  expect(addListener).toHaveBeenCalledOnce();
+  expect(onPicker).toHaveBeenCalledOnce();
+  expect(plugin.saveAs).toHaveBeenCalledOnce();
+  expect(remove).toHaveBeenCalledTimes(failure === 'registration' ? 0 : 1);
+  expect(plugin.releaseTransfer).toHaveBeenCalledOnce();
+});
 it('releases incomplete native copies when append fails and never opens the save picker', async () => {
   plugin.appendTransfer.mockRejectedValue(new Error('storage full'));
   expect(await exportFile(new Uint8Array(10),'complete.gmfbackup')).toMatchObject({ ok: false });
