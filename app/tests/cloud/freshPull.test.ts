@@ -5,7 +5,7 @@ import { GoogleCloudService } from '../../src/services/googleCloud';
 import { listTables, sha256Hex } from '../../src/services/backup';
 import { expect, it } from 'vitest';
 import { cloudFixture } from './helpers';
-import { AccountService } from '../../src/services/accountService';
+import { AccountService, LocalProgressChangedError } from '../../src/services/accountService';
 import { openSqlJsDb } from '../../src/data/sqljsDb';
 import { freshDb } from '../shared/testDb';
 import { MemorySecretStore } from '../data/helpers';
@@ -18,12 +18,33 @@ it.each(['empty','starter','changed','previous','settings'])('reserves initial d
     if (kind !== 'empty') await db.run("INSERT INTO player_profile(id,display_name,reported_lichess_rapid) VALUES(1,'Player',1608)");
     if (kind === 'settings') await db.run("UPDATE player_profile SET settings='{}'");
     if (kind === 'previous') await db.run("INSERT INTO cloud_accounts(player_id,google_subject,name,last_seen_at) VALUES('other','other','Other','2026-01-01')");
+    const progress = vi.spyOn(accounts, 'hasProgress');
     await accounts.signIn();
+    if (kind === 'empty' || kind === 'starter') expect(progress).toHaveBeenCalledTimes(1);
     if (kind === 'changed') await db.run("UPDATE player_profile SET calibrated_rating=1800");
     const pull = () => accounts.withAccount(async session => session.initialPull?.());
     if (kind === 'empty' || kind === 'starter') expect(await pull()).toBeTypeOf('function');
     else expect(await pull()).toBeUndefined();
     expect(await pull()).toBeUndefined();
+  } finally { await db.close(); await fixture.db.close(); }
+});
+
+it.each(['audit', 'calibration'])('blocks initial download when %s arrives during sign-in', async kind => {
+  const fixture = await cloudFixture();
+  const db = await freshDb();
+  try {
+    const accounts = new AccountService({ db, auth: fixture.auth, secrets: new MemorySecretStore(), createTempDb: bytes => openSqlJsDb(bytes) });
+    await db.run("INSERT INTO player_profile(id,display_name,reported_lichess_rapid) VALUES(1,'Player',1608)");
+    const check = accounts.hasProgress.bind(accounts);
+    vi.spyOn(accounts, 'hasProgress').mockImplementationOnce(async () => {
+      const progress = await check();
+      if (kind === 'audit') await db.run("INSERT INTO audit_log(id,event,detail,created_at) VALUES('learn','LEARNING_PROGRESS','{}',?)", [fixture.time.nowIso()]);
+      else await db.run('UPDATE player_profile SET calibrated_puzzle_rating=1400');
+      return progress;
+    });
+    await expect(accounts.signIn()).rejects.toBeInstanceOf(LocalProgressChangedError);
+    expect(await db.get('SELECT 1 FROM cloud_session')).toBeFalsy();
+    expect(await check()).toBe(true);
   } finally { await db.close(); await fixture.db.close(); }
 });
 

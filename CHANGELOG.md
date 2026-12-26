@@ -9,6 +9,12 @@ bullets; the updater reads it, the screen never shows it.
 
 Add a section as part of the work, not on release day: a tag with no section here cannot ship.
 
+## v1.0.22
+
+- Start signing in without waiting for extra puzzles to load.
+- Load your games from Drive with fewer checks on your phone.
+- Start background work after Home opens.
+
 ## v1.0.21
 
 - See when your backup is ready to save and when to choose a folder.

@@ -262,7 +262,10 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
   await errors.flush();
   // Cache reads enforce expiry themselves. Keep optional native work off the
   // first screen, but never start it during a fresh account's Drive pull.
-  let deferBootTasks = !!(accounts && bootAllowed && deps.firstPaint);
+  // Sign-in waits for background work. Keep the delayed pack import out of
+  // that queue until the player has a usable screen, including on fresh installs.
+  let deferBootTasks = !!(accounts && deps.firstPaint);
+  let bootGeneration = 0;
   if (!deferBootTasks) await pruneExpiredExplorerCache(db, time.nowIso());
   const gamesRepo = new GamesRepo(db);
   const movesRepo = new MovesRepo(db);
@@ -278,14 +281,17 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
   const seed = deps.seedContent ?? ((d: Db) => seedShippedContent(d, { time }));
   // FR-OPEN-01: the eight default opening sets, with lines, on a fresh install. Idempotent, so it never touches a set the
   // player already has. Runs after the content seed because the opening briefings are attached from it below.
-  const seedArsenals = async (d: Db) => {
+  const attachBriefings = async (d: Db) => {
+    try { await attachOpeningBriefings(d); } catch { performance.mark('chess:briefings-failed'); }
+  };
+  const seedArsenals = async (d: Db, deferBriefings: boolean) => {
     if (deps.seedDefaultSets === false) return;
     try { await ensureDefaultArsenals(d, ids, time); } catch { /* the Openings screen still works with whatever exists */ }
-    try { await attachOpeningBriefings(d); } catch { /* briefings are a nicety, never a start-up failure */ }
+    if (!deferBriefings) await attachBriefings(d);
   };
-  const seedEverything = async (d: Db) => {
+  const seedEverything = async (d: Db, deferBriefings = false) => {
     await seed(d);
-    await seedArsenals(d);
+    await seedArsenals(d, deferBriefings);
     if (deps.beginnerFeatures) await seedCompactPuzzleBank(d);
   };
   performance.mark('chess:profile');
@@ -297,7 +303,7 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
      ORDER BY s.rowid DESC`, [BOT_GAME_EVENT]);
   let deferredTrainingError: string | undefined;
   if (bootAllowed) {
-    try { await seedEverything(db); } catch (error) {
+    try { await seedEverything(db, deferBootTasks); } catch (error) {
       if (error instanceof TrainingContentLoadError) {
         // Game recovery must run before any reload prompt, even on an upgrade.
         if (!await gamesRepo.getActive() && !(await openBotStarts()).length) throw error;
@@ -874,7 +880,7 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
     }).finally(() => { packRun = null; });
     return track(packRun);
   };
-  void startPuzzlePackImport();
+  if (!deferBootTasks) void startPuzzlePackImport();
 
   // ---------------------------------------------------------------- reminders (H-10)
   const syncReminders = async (askPermission = false): Promise<void> => {
@@ -2044,6 +2050,19 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
       await oauth.signOut(); await deps.closeStreams?.(); await deps.resetBackgroundSync?.();
       botGame = null; persistedLock = null; remoteClearAtMs = -Infinity;
     };
+    const afterHomePaint = (version: number, generation: number) => {
+      const current = () => !disposed && version === accountChangeVersion && generation === bootGeneration;
+      if (!deferBootTasks || !current()) return;
+      deferBootTasks = false;
+      if (generation === 0) startImports();
+      startMaintenance();
+      void track(pruneExpiredExplorerCache(db, time.nowIso()));
+      void track(syncReminders(false));
+      void startPuzzlePackImport();
+      if (deps.seedDefaultSets !== false) void track(accounts.withAccount(async ({ account }) => {
+        if (account && current()) await attachBriefings(db);
+      }));
+    };
     services.account = {
       async status() {
         const [online, player] = await Promise.all([deps.connectivity.isOnline().catch(() => false), accounts.current()]);
@@ -2051,7 +2070,7 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
       },
       async signIn(options = {}) {
         if (!(await deps.connectivity.isOnline())) throw new Error('Connect to the internet to sign in.');
-        deferBootTasks = false;
+        const signInGeneration = ++bootGeneration;
         await waitForBackground();
         // Prepare an empty schema while the picker is open, without reading user data.
         void deps.warmRestoreEngine?.().catch(() => performance.mark('chess:restore-warmup-failed'));
@@ -2062,20 +2081,24 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
         performance.mark('restore:synced');
         prepareStartupLesson();
         await errors.flush();
-        await seedEverything(db);
+        await seedEverything(db, deferBootTasks);
         performance.mark('restore:seeded');
         await seedTargets();
         await refreshOrchestrator();
         await saveProgress('ACCOUNT_READY');
         if (deps.firstPaint) {
           const generation = lessonGeneration;
-          const clear = () => { if (generation === lessonGeneration) clearStartupLesson(); };
+          const version = accountChangeVersion;
+          const clear = () => {
+            if (generation === lessonGeneration) clearStartupLesson();
+            afterHomePaint(version, signInGeneration);
+          };
           void deps.firstPaint().then(clear, clear);
         }
         performance.mark('restore:ready');
       },
       async signOut() {
-        deferBootTasks = false;
+        ++bootGeneration;
         await waitForBackground();
         if (await accounts.current()) { await googleCloud.enqueueSave('SIGN_OUT'); await syncCloud('MANUAL'); }
         await accounts.signOut();
@@ -2100,13 +2123,7 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
         // A manual sync, ordinary save or disposal supersedes this initial request.
         const afterPaint = () => {
           if (lessonGeneration === bootLesson) clearStartupLesson();
-          if (deferBootTasks && !disposed && accountChangeVersion === bootVersion) {
-            deferBootTasks = false;
-            startImports();
-            startMaintenance();
-            void track(pruneExpiredExplorerCache(db, time.nowIso()));
-            void track(syncReminders(false));
-          }
+          afterHomePaint(bootVersion, 0);
           if (awaitingInitialPaint) queueCloud();
           awaitingInitialPaint = false;
         };

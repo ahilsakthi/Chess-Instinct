@@ -160,6 +160,35 @@ class MainActivity : BridgeActivity() {
     override fun onResume() {
         super.onResume()
         AppVisibility.isForeground = true
+        // Account selection resumes the activity. Sample after the restore, without
+        // polling the WebView or logging user data or time spent in the picker.
+        if (android.util.Log.isLoggable("ChessStartup", android.util.Log.DEBUG)) {
+            val web = bridge.webView
+            web.postDelayed({
+                if (!isFinishing && !isDestroyed && web.isAttachedToWindow) {
+                    web.evaluateJavascript(
+                        """(() => {
+                            const last = key => performance.getEntriesByName(key).slice(-1)[0]?.startTime;
+                            const start = last('restore:identity');
+                            // Marks are scoped to this document. A picker can resume
+                            // the same WebView several times during one sign-in.
+                            if (start == null || last('restore:sampled') >= start ||
+                                !(last('restore:ready') >= start) || !(last('chess:playable') >= start)) return null;
+                            performance.mark('restore:sampled');
+                            return ['bound','head','quick','staged','copied','applied','synced','seeded','ready','playable']
+                              .map(key => {
+                                const t = last((key === 'playable' ? 'chess:' : 'restore:') + key);
+                                return t >= start ? Math.round(t - start) : -1;
+                              });
+                        })()"""
+                    ) { sample ->
+                        if (sample != null && sample.matches(Regex("""\[-?\d+(,-?\d+){9}\]"""))) {
+                            android.util.Log.d("ChessStartup", "restoreFromIdentityMs=$sample")
+                        }
+                    }
+                }
+            }, 25000L)
+        }
     }
 
     override fun onPause() {
