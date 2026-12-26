@@ -37,7 +37,7 @@ test('no update service (browser demo): no update screen', async () => {
   expect(screen.queryByRole('alertdialog')).toBeNull();
 });
 
-test('newer version, online, idle: full-screen Update now that cannot be dismissed', async () => {
+test('newer version, online, idle: full-screen Download update that cannot be dismissed', async () => {
   const f = fake({ gate: 'BLOCK', versionName: 'v1.2.0', notes: '## New\n- faster', sizeMb: 70 });
   render(<App services={withUpdate(f.svc)} />);
   const dlg = await screen.findByRole('alertdialog');
@@ -45,14 +45,14 @@ test('newer version, online, idle: full-screen Update now that cannot be dismiss
   expect(dlg.textContent).not.toMatch(/[#*]/);
   // The gate itself offers no way out (the Today screen behind it has its own "Not now", so scope the check to the dialog).
   expect(within(dlg).queryByRole('button', { name: /later|skip|close|not now/i })).toBeNull();
-  fireEvent.click(screen.getByRole('button', { name: 'Update now' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Download update' }));
   await waitFor(() => expect(f.calls).toContain('start'));
   expect(await screen.findByText(/Downloading… 40%/)).toBeTruthy();
   act(() => f.emit({ phase: 'CONFIRM' }));
   expect(await screen.findByText('Install', { selector: 'strong', exact: true })).toBeTruthy();
   act(() => f.emit({ phase: 'FAILED', message: 'The download stopped.' }));
   expect((await screen.findByRole('alert')).textContent).toMatch(/stopped/);
-  expect(screen.getByRole('button', { name: 'Update now' })).toBeTruthy(); // try again; the gate stays
+  expect(screen.getByRole('button', { name: 'Download update' })).toBeTruthy(); // try again; the gate stays
 });
 
 test('the update screen shows the what-is-new bullets only: no sideload text, source link or checksums', async () => {
@@ -83,15 +83,15 @@ test('a release body with no bullets shows no list at all, and the dialog still 
   render(<App services={withUpdate(f.svc)} />);
   const dlg = await screen.findByRole('alertdialog');
   expect(dlg.querySelector('.update-notes')).toBeNull();
-  fireEvent.click(within(dlg).getByRole('button', { name: 'Update now' }));
+  fireEvent.click(within(dlg).getByRole('button', { name: 'Download update' }));
   await waitFor(() => expect(f.calls).toContain('start'));
 });
 
-test('first update asks for the one-time install permission before Update now', async () => {
+test('first update asks for the one-time install permission before Download update', async () => {
   const f = fake({ gate: 'BLOCK', versionName: 'v1.2.0' }, { permission: true });
   render(<App services={withUpdate(f.svc)} />);
-  expect(screen.queryByRole('button', { name: 'Update now' })).toBeNull();
-  fireEvent.click(await screen.findByRole('button', { name: 'Allow updates' }));
+  expect(screen.queryByRole('button', { name: 'Download update' })).toBeNull();
+  fireEvent.click(await screen.findByRole('button', { name: 'Allow update download' }));
   expect(f.calls).toContain('permission');
 });
 
@@ -124,7 +124,7 @@ test('a BLOCK result that arrives after a game started never covers the live gam
 test('the Android confirmation step has a way out', async () => {
   const f = fake({ gate: 'BLOCK', versionName: 'v1.2.0' });
   render(<App services={withUpdate(f.svc)} />);
-  fireEvent.click(await screen.findByRole('button', { name: 'Update now' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Download update' }));
   act(() => f.emit({ phase: 'CONFIRM' }));
   fireEvent.click(await screen.findByRole('button', { name: 'Show it again' }));
   await waitFor(() => expect(f.calls.filter((c) => c === 'start')).toHaveLength(2));

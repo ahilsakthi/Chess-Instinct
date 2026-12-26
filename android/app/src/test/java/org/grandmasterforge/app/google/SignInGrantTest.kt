@@ -8,6 +8,21 @@ class SignInGrantTest {
     private var generation = 1
     private val grant = SignInGrant({ now }, { generation })
 
+    @Test fun restoreIdentityNeverOutlivesItsVerifiedGrant() {
+        grant.remember(1, "a", "fake", "player@example.invalid")
+        assertEquals("a", grant.profile(1)?.subject)
+        assertEquals("player@example.invalid", grant.profile(1)?.email)
+        assertNull(grant.profile(2))
+        now = SignInGrant.WINDOW_MS
+        assertNull(grant.profile(1))
+        grant.remember(1, "a", "fake", "player@example.invalid")
+        generation++
+        assertNull(grant.profile(1))
+        grant.remember(2, "b", "second", "other@example.invalid")
+        grant.clear(2)
+        assertNull(grant.profile(2))
+    }
+
     @Test fun boundedReuseDoesNotExtendExpiry() {
         grant.remember(1, "a", "fake")
         now = SignInGrant.WINDOW_MS - 1

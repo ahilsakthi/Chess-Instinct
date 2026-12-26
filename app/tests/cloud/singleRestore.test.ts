@@ -4,7 +4,7 @@ import { MemorySecretStore } from '../data/helpers';
 import { GoogleCloudService } from '../../src/services/googleCloud';
 import { cloudFixture } from './helpers';
 
-it('shows restored games before Sheets and repairs the log on the next run after a restart', async () => {
+it('completes a Drive restore without scheduling a second log export after restart', async () => {
   const source = await cloudFixture();
   const target = await cloudFixture(source.server);
   try {
@@ -13,13 +13,13 @@ it('shows restored games before Sheets and repairs the log on the next run after
     const start = source.server.calls.length;
     const first = new GoogleCloudService({ ...target, buildNumber: 'v17' });
     const status = await first.sync({ trigger: 'MANUAL', afterSignIn: true });
-    expect(status.phase).toBe('PENDING');
+    expect(status.phase).toBe('IDLE');
     expect(await target.db.all('SELECT id FROM games')).toHaveLength(1);
     expect(source.server.calls.slice(start).some(c => c.url.includes('sheets.googleapis.com'))).toBe(false);
-    expect(await target.db.all('SELECT operation_key FROM cloud_outbox')).toHaveLength(1);
+    expect(await target.db.all('SELECT operation_key FROM cloud_outbox')).toHaveLength(0);
     const next = new GoogleCloudService({ ...target, buildNumber: 'v17' });
     expect((await next.sync({trigger:'AUTO'})).phase).toBe('IDLE');
-    expect(source.server.calls.slice(start).filter(c => c.url.includes(':batchUpdate'))).toHaveLength(1);
+    expect(source.server.calls.slice(start).filter(c => c.url.includes(':batchUpdate'))).toHaveLength(0);
     expect(await target.db.all('SELECT id FROM games')).toHaveLength(1);
     expect(await target.db.all('SELECT operation_key FROM cloud_outbox')).toHaveLength(0);
   } finally {

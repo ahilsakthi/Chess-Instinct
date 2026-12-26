@@ -14,7 +14,7 @@ export type SqliteConnectionLike = Pick<
 /** The subset of SQLiteDBConnection this adapter needs. */
 export type SqliteDbConnectionLike = Pick<
   ISQLiteDBConnection,
-  'open' | 'close' | 'execute' | 'query' | 'run' | 'beginTransaction' | 'commitTransaction' | 'rollbackTransaction' | 'getUrl'
+  'open' | 'close' | 'execute' | 'executeSet' | 'query' | 'run' | 'beginTransaction' | 'commitTransaction' | 'rollbackTransaction' | 'getUrl'
 >;
 
 export interface CapacitorDbOptions {
@@ -41,7 +41,7 @@ async function defaultReadFile(fileUrl: string): Promise<Uint8Array> {
  * Statements are sent with the plugin's per-call auto-transaction turned OFF (`transaction=false`)
  * because transactions are managed by serializeDb (only the callback's scoped handle joins a transaction).
  */
-export async function openCapacitorDb(opts: CapacitorDbOptions): Promise<Db> {
+export async function openCapacitorDb(opts: CapacitorDbOptions): Promise<Db & { readonly openedVersion?: number }> {
   const { sqlite, database } = opts;
   const readFile = opts.readFile ?? defaultReadFile;
 
@@ -53,25 +53,41 @@ export async function openCapacitorDb(opts: CapacitorDbOptions): Promise<Db> {
   await conn.open();
 
   // Must be set on every open, outside any transaction (BRD §4 header).
-  await conn.execute('PRAGMA foreign_keys = ON;', false);
-  await conn.execute('PRAGMA recursive_triggers = ON;', false); // REPLACE must fire the zero-takeback DELETE triggers (audit H1)
+  await conn.execute('PRAGMA foreign_keys = ON;\nPRAGMA recursive_triggers = ON;', false);
   await conn.query('PRAGMA journal_mode = WAL;'); // returns a row, so it goes through query()
-  const fk = await conn.query('PRAGMA foreign_keys;');
-  const fkRow = (fk.values ?? [])[0] as Record<string, unknown> | undefined;
-  if (!fkRow || Number(fkRow.foreign_keys) !== 1) throw new Error('capacitorDb: PRAGMA foreign_keys could not be enabled');
+  // One actual read from the just-opened connection, never a cached schema flag.
+  const check = await conn.query('SELECT foreign_keys, recursive_triggers, user_version FROM pragma_foreign_keys(), pragma_recursive_triggers(), pragma_user_version()');
+  const flags = check.values?.[0] as Record<string, unknown> | undefined;
+  if (!flags || Number(flags.foreign_keys) !== 1) throw new Error('capacitorDb: PRAGMA foreign_keys could not be enabled');
   // Read back, like foreign_keys: a silently ignored pragma would let INSERT OR REPLACE skip the zero-takeback DELETE triggers.
-  const rt = await conn.query('PRAGMA recursive_triggers;');
-  const rtRow = (rt.values ?? [])[0] as Record<string, unknown> | undefined;
-  if (!rtRow || Number(rtRow.recursive_triggers) !== 1) throw new Error('capacitorDb: PRAGMA recursive_triggers could not be enabled');
+  if (Number(flags.recursive_triggers) !== 1) throw new Error('capacitorDb: PRAGMA recursive_triggers could not be enabled');
 
   let closed = false;
   const ensureOpen = () => { if (closed) throw new Error('capacitorDb: connection is closed'); };
 
   const api: Db = {
     exclusive: (fn) => fn(api), // raw handle is private; serializeDb supplies the actual connection lease
-    // One cleaned statement per execute(): the plugin's own script splitter produces empty statements for our migrations
-    // ("Execute: not an error (code 0)" on a real phone). See sqlSplit.ts.
-    async exec(sql) { ensureOpen(); for (const stmt of splitSqlStatements(sql)) await conn.execute(stmt, false); },
+    async exec(sql) {
+      ensureOpen();
+      // Android's UtilsSQLite splits exactly on semicolon + LF. Group only
+      // simple, cleaned definitions, never triggers, comments or raw scripts.
+      const group: string[] = [];
+      const flush = async () => { if (group.length) await conn.execute(group.splice(0).join(';\n'), false); };
+      for (const stmt of splitSqlStatements(sql)) {
+        if (/^CREATE (?:TABLE|(?:UNIQUE )?INDEX) /i.test(stmt) && !/[;\r\n]|--/.test(stmt)) {
+          group.push(stmt);
+        } else {
+          await flush();
+          await conn.execute(stmt, false);
+        }
+      }
+      await flush();
+    },
+    async runBatch(statements) {
+      ensureOpen();
+      // The outer restore owns BEGIN/COMMIT and all rollback decisions.
+      await conn.executeSet(statements, false);
+    },
     async run(sql, params = []) {
       ensureOpen();
       const r = await conn.run(sql, params as unknown[], false);
@@ -110,5 +126,5 @@ export async function openCapacitorDb(opts: CapacitorDbOptions): Promise<Db> {
       await sqlite.closeConnection(database, false);
     },
   };
-  return serializeDb(api);
+  return Object.assign(serializeDb(api), { openedVersion: Number(flags.user_version) });
 }

@@ -1,13 +1,11 @@
 // Android (Capacitor) wiring for the real services. Loaded only when Capacitor.isNativePlatform() is true
 // (main.tsx imports this module dynamically, so the plain-browser demo never loads native adapters).
-import { CapacitorSQLite, SQLiteConnection } from '@capacitor-community/sqlite';
+import type { Db } from '../shared/platform';
 import { Browser } from '@capacitor/browser';
 import { Preferences } from '@capacitor/preferences';
 import sqlWasmUrl from 'sql.js/dist/sql-wasm-browser.wasm?url';
 import stockfishJsUrl from 'stockfish/bin/stockfish-19-lite-single.js?url';
 import stockfishWasmUrl from 'stockfish/bin/stockfish-19-lite-single.wasm?url';
-import { openCapacitorDb } from '../data/capacitorDb';
-import { migrate } from '../data/migrate';
 import { prepareRestoreDb } from '../data/prepareRestoreDb';
 import { EngineBridge } from '../engine/engineBridge';
 import { wasmEngineFactory, type WorkerLike } from '../engine/wasmEngine';
@@ -26,7 +24,6 @@ import { firstPlayablePaint } from '../ui/firstPlayablePaint';
 import { safeRenderErrorName } from '../components/common/ScreenGuard';
 import { useNav } from '../ui/stores';
 
-const DB_NAME = 'grandmaster_forge';
 const OAUTH_TIMEOUT_MS = 5 * 60_000;
 
 // The live database uses Capacitor SQLite. Load the bundled SQL.js adapter
@@ -66,14 +63,13 @@ function openAndWaitForRedirect(url: string): Promise<string> {
   });
 }
 
-export async function createNativeServices(): Promise<{ services: AppServices & NativeServiceExtras; handle: RealServicesHandle }> {
+export async function createNativeServices(database: Promise<Db>): Promise<{ services: AppServices & NativeServiceExtras; handle: RealServicesHandle }> {
   performance.mark('chess:native');
   const updater = createAppUpdater();
   // These device probes are independent. Keep service creation behind migration
   // and account setup, without serializing the bridge round trips.
   const [db, nativeOk, installed, googleAuth] = await Promise.all([
-    openCapacitorDb({ sqlite: new SQLiteConnection(CapacitorSQLite), database: DB_NAME })
-      .then(async (connection) => { await migrate(connection); return connection; }),
+    database,
     isNativeEngineAvailable('Stockfish'),
     updater.installedVersion().catch(() => ({ versionName: 'development', versionCode: 0 })),
     nativeGoogleAuth(),

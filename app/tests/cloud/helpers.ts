@@ -9,9 +9,7 @@ import { GameService } from '../../src/services/gameService';
 interface File { id: string; name: string; mimeType: string; appProperties: Record<string, string>; parents?: string[]; body?: string; revision: number; }
 export class GoogleServer {
   files = new Map<string, File>();
-  sheets = new Map<string, Map<string, { id: number; rows: unknown[][] }>>();
   calls: GoogleAuthorizedRequest[] = [];
-  failSheetOnce = false;
   loseWriteResponseOnce = false;
   beforePatch?: () => void;
   private sequence = 0;
@@ -24,7 +22,6 @@ export class GoogleServer {
       const query = url.searchParams.get('q') ?? '';
       const files = [...this.files.values()].filter((file) => {
         if (query.includes("mimeType = 'application/vnd.google-apps.folder'")) return file.mimeType === 'application/vnd.google-apps.folder';
-        if (query.includes("mimeType = 'application/vnd.google-apps.spreadsheet'")) return file.mimeType === 'application/vnd.google-apps.spreadsheet';
         const player = /key='playerId' and value='([^']+)'/.exec(query)?.[1];
         return file.mimeType === 'application/json' && (!player || file.appProperties.playerId === player);
       });
@@ -34,7 +31,6 @@ export class GoogleServer {
       const id = `file${++this.sequence}`;
       const file: File = { ...body, id, revision: 1 } as File;
       this.files.set(id, file);
-      if (file.mimeType === 'application/vnd.google-apps.spreadsheet') this.sheets.set(id, new Map());
       return this.json(200, { id });
     }
     if (url.pathname === '/upload/drive/v3/files' && req.method === 'POST') {
@@ -59,26 +55,9 @@ export class GoogleServer {
         return this.json(200, { id: fileId }, { etag: `"${file.revision}"` });
       }
     }
-    const sheetId = /^\/v4\/spreadsheets\/([^/:]+)(:batchUpdate)?$/.exec(url.pathname);
-    if (sheetId) {
-      const tabs = this.sheets.get(sheetId[1]!);
-      if (!tabs) return this.json(404, {});
-      if (req.method === 'GET') return this.json(200, { spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${sheetId[1]}`, sheets: [...tabs.entries()].map(([title, tab]) => ({ properties: { title, sheetId: tab.id, gridProperties: { rowCount: 1000, columnCount: 9 } } })) });
-      if (this.failSheetOnce) { this.failSheetOnce = false; throw new Error('sheet connection lost'); }
-      for (const request of body.requests ?? []) {
-        if (request.addSheet) { const p = request.addSheet.properties; if (tabs.has(p.title)) return this.json(400, {}); tabs.set(p.title, { id: p.sheetId, rows: [] }); }
-        if (request.updateCells) {
-          const update = request.updateCells;
-          const tab = [...tabs.values()].find((x) => x.id === update.range.sheetId)!;
-          tab.rows = update.rows.map((row: any) => row.values.map((cell: any) => cell.userEnteredValue?.numberValue ?? cell.userEnteredValue?.stringValue ?? ''));
-        }
-      }
-      return this.json(200, {});
-    }
     throw new Error(`Unexpected fake Google route: ${req.method} ${url.pathname}`);
   }
   save(): File | undefined { return [...this.files.values()].find((file) => file.mimeType === 'application/json'); }
-  rows(title: string): unknown[][] { return [...this.sheets.values()][0]?.get(title)?.rows ?? []; }
 }
 
 export async function cloudFixture(server = new GoogleServer()) {

@@ -78,8 +78,6 @@ const NAMESPACE_URLS = ['http://schemas.android.com', 'http://www.w3.org', 'http
 const RUNTIME_URLS = [
   'https://www.googleapis.com/drive/v3/files',
   'https://www.googleapis.com/upload/drive/v3/files',
-  'https://sheets.googleapis.com/v4/spreadsheets',
-  'https://docs.google.com/spreadsheets/d/',
   'https://www.googleapis.com/auth/drive.file',
   'https://www.googleapis.com/oauth2/v3/certs',
   'https://accounts.google.com',

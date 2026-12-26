@@ -54,10 +54,16 @@ class MainActivity : BridgeActivity() {
             web.postDelayed({
                 if (!isFinishing && !isDestroyed) {
                     web.evaluateJavascript(
-                        """['boot','native','database','identity','profile','catalogue','linked','recovery','services-ready','screen-ready','playable'].map(s=>Math.round(performance.getEntriesByName('chess:'+s)[0]?.startTime??-1))"""
+                        """['boot','native','database','identity','profile','catalogue','linked','recovery','services-ready','screen-ready','playable'].map(s=>Math.round(performance.getEntriesByName('chess:'+s)[0]?.startTime??-1)).concat(Math.round(performance.now()))"""
                     ) { sample ->
-                        if (sample != null && sample.matches(Regex("""\[-?\d+(,-?\d+){10}\]"""))) {
-                            android.util.Log.d("ChessStartup", sample)
+                        if (sample != null && sample.matches(Regex("""\[-?\d+(,-?\d+){11}\]"""))) {
+                            // Include the native launch and WebView creation in cold-start
+                            // samples. Callback latency makes this a conservative estimate.
+                            val elapsed = android.os.SystemClock.elapsedRealtime() - android.os.Process.getStartElapsedRealtime()
+                            val marks = sample.drop(1).dropLast(1).split(',')
+                            val playable = marks[10].toLong()
+                            val coldMs = if (playable < 0) -1L else elapsed - marks.last().toLong() + playable
+                            android.util.Log.d("ChessStartup", "${marks.take(11)} processToPlayableMs=$coldMs")
                         }
                     }
                 }

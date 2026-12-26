@@ -20,6 +20,7 @@ export function UpdateGate() {
   const [actionError, setActionError] = useState<string | null>(null);
   const checkedStatus = useRef<AppUpdateStatus>({ gate: 'NONE' });
   const checkSequence = useRef(0);
+  const permissionSequence = useRef(0);
   const attemptSequence = useRef(0);
   const currentPhase = useRef<AppUpdatePhase['phase'] | null>(null);
   const dialog = useRef<HTMLDivElement>(null);
@@ -60,6 +61,23 @@ export function UpdateGate() {
     if (focused === modal || !modal.contains(focused)) (modal.querySelector<HTMLElement>('button:not(:disabled)') ?? modal).focus();
   }, [blocking, phase?.phase, permission]);
 
+  // Android settings can return before the remote release check completes.
+  // Read the local permission independently, without starting an install.
+  const refreshPermission = useCallback(async () => {
+    if (!appUpdate || checkedStatus.current.gate !== 'BLOCK') return;
+    const mine = ++permissionSequence.current;
+    // This is a local package-manager lookup. Offer retry if Android never
+    // answers, without treating an unknown permission as permission to install.
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const needed = await Promise.race([
+      appUpdate.needsInstallPermission().catch(() => null),
+      new Promise<null>(resolve => { timeout = setTimeout(() => resolve(null), 5000); }),
+    ]).finally(() => clearTimeout(timeout));
+    if (mine !== permissionSequence.current || checkedStatus.current.gate !== 'BLOCK') return;
+    setPermission(needed === null ? 'FAILED' : needed ? 'NEEDED' : 'GRANTED');
+    if (needed === false) setActionError(null);
+  }, [appUpdate]);
+
   const applyStatus = useCallback(async (next: AppUpdateStatus, mine: number) => {
     if (!appUpdate || mine !== checkSequence.current) return;
     // An ambiguous response can describe a failed check. Only the service can confirm that play may resume.
@@ -77,9 +95,8 @@ export function UpdateGate() {
       }
       return;
     }
-    const needed = await appUpdate.needsInstallPermission().catch(() => null);
-    if (mine === checkSequence.current) setPermission(needed === null ? 'FAILED' : needed ? 'NEEDED' : 'GRANTED');
-  }, [appUpdate]);
+    await refreshPermission();
+  }, [appUpdate, refreshPermission]);
 
   const recheck = useCallback(async () => {
     if (!appUpdate || preparingUpdate(currentPhase.current) || currentPhase.current === 'CONFIRM') return;
@@ -93,6 +110,7 @@ export function UpdateGate() {
     return () => {
       unsubscribe?.();
       checkSequence.current += 1;
+      permissionSequence.current += 1;
       attemptSequence.current += 1;
     };
   }, [appUpdate, applyStatus]);
@@ -100,11 +118,19 @@ export function UpdateGate() {
   useEffect(() => { if (!locked) void recheck(); }, [locked, recheck]);
   useEffect(() => {
     const again = () => { if (!useNav.getState().locked) void recheck(); };
-    const onVisible = () => { if (document.visibilityState === 'visible') again(); };
+    const onFocus = () => {
+      if (!useNav.getState().locked && !preparingUpdate(currentPhase.current) && currentPhase.current !== 'CONFIRM') void refreshPermission();
+    };
+    const onVisible = () => { if (document.visibilityState === 'visible') { onFocus(); again(); } };
     globalThis.addEventListener?.('online', again);
+    globalThis.addEventListener?.('focus', onFocus);
     document.addEventListener('visibilitychange', onVisible);
-    return () => { globalThis.removeEventListener?.('online', again); document.removeEventListener('visibilitychange', onVisible); };
-  }, [recheck]);
+    return () => {
+      globalThis.removeEventListener?.('online', again);
+      globalThis.removeEventListener?.('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [recheck, refreshPermission]);
 
   if (!appUpdate || locked) return null;
 
@@ -134,6 +160,7 @@ export function UpdateGate() {
     if (useNav.getState().locked || preparingUpdate(currentPhase.current) || currentPhase.current === 'DONE') return;
     const attempt = ++attemptSequence.current;
     checkSequence.current += 1;
+    permissionSequence.current += 1;
     const first: AppUpdatePhase = status.requiresBackup ? { phase: 'BACKING_UP' } : { phase: 'DOWNLOADING', fraction: null };
     currentPhase.current = first.phase;
     setActionError(null);
@@ -146,6 +173,7 @@ export function UpdateGate() {
       currentPhase.current = next.phase;
       setActionError(null);
       setPhase(next);
+      if (next.phase === 'FAILED') void refreshPermission();
       if (next.phase === 'BACKUP_SAVED') setBackupSaved(true);
       if (next.phase === 'DONE') void recheck();
     };
@@ -154,7 +182,11 @@ export function UpdateGate() {
   const allow = () => {
     setActionError(null);
     const check = checkSequence.current;
-    void appUpdate.openInstallPermission().catch(() => {
+    const attempt = attemptSequence.current;
+    void appUpdate.openInstallPermission().then(() => {
+      // The native callback also covers phones that skip WebView focus events.
+      if (attempt === attemptSequence.current && !useNav.getState().locked) void refreshPermission();
+    }).catch(() => {
       if (check === checkSequence.current) setActionError('Could not open Android settings. Try again.');
     });
   };
@@ -178,8 +210,7 @@ export function UpdateGate() {
         <h1 id="update-title">Update required</h1>
         <p id="update-requirement">Install this {APP_NAME} update before starting another game.</p>
         <p className="muted">{status.versionName ? `Version ${status.versionName}` : 'A new version'}{status.sizeMb ? ` · ${status.sizeMb} MB` : ''}</p>
-        {notes.length > 0 && <ul className="update-notes">{notes.map((n) => <li key={n}>{n}</li>)}</ul>}
-        {status.requiresBackup && !phase && <p>Choose where to save a complete backup before installing.</p>}
+        {status.requiresBackup && !phase && permission === 'GRANTED' && <p>Choose a folder for your backup. Select <strong>Save</strong> to start the download.</p>}
         {phase?.phase === 'BACKING_UP' && <p role="status">Choose where to save your backup in the Android window.</p>}
         {backupSaved && <p role="status">Backup saved.</p>}
         {downloading && (
@@ -188,32 +219,33 @@ export function UpdateGate() {
           </div>
         )}
         {downloading && <p className="muted">{pct !== null ? `Downloading… ${pct}%` : 'Downloading…'}</p>}
-        {confirming && <p>Tap <strong>Install</strong> in the Android window.</p>}
+        {confirming && <p>Tap <strong>Update</strong> or <strong>Install</strong> in the Android window.</p>}
         {confirming && <button type="button" className="btn btn-block" onClick={start}>Show it again</button>}
         {installed && <>
           <p role="status">Checking that Android installed the update.</p>
           <button type="button" className="btn btn-block" onClick={() => void recheck()}>Check installation</button>
         </>}
         {phase?.phase === 'FAILED' && <p role="alert" className="update-error">{phase.message}</p>}
-        {phase?.phase === 'BACKUP_CANCELLED' && <p role="alert">Backup cancelled. Tap Update now to choose a save location and try again.</p>}
-        {phase?.phase === 'CANCELLED' && <p role="alert">The update was cancelled. Tap Update now to try again.</p>}
+        {phase?.phase === 'BACKUP_CANCELLED' && <p role="alert">Backup cancelled. Choose a folder and select Save to start the download.</p>}
+        {phase?.phase === 'CANCELLED' && <p role="alert">Update cancelled. Try again.</p>}
         {actionError && <p role="alert" className="update-error">{actionError}</p>}
         {canStart && permission === 'CHECKING' && <p role="status">Checking Android install permission.</p>}
         {canStart && permission === 'FAILED' && <>
           <p role="alert" className="update-error">Could not check Android install permission.</p>
-          <button type="button" className="btn btn-block" onClick={() => void recheck()}>Check permission again</button>
+          <button type="button" className="btn btn-block" onClick={() => void refreshPermission()}>Check permission again</button>
         </>}
         {canStart && permission === 'NEEDED' && (
           <>
-            <p>Allow {APP_NAME} to install updates in Android settings.</p>
-            <button type="button" className="btn btn-primary btn-big btn-block" onClick={allow}>Allow updates</button>
-            <button type="button" className="btn btn-block" onClick={() => void recheck()}>I have allowed it</button>
+            <p>To install updates, turn on <strong>Allow from this source</strong> for {APP_NAME} in Android settings, then come back.</p>
+            <button type="button" className="btn btn-primary btn-big btn-block" onClick={allow}>Allow update download</button>
+            <button type="button" className="btn btn-block" onClick={() => void refreshPermission()}>Check permission again</button>
           </>
         )}
         {canStart && permission === 'GRANTED' && (
-          <button type="button" className="btn btn-primary btn-big btn-block" onClick={start}>Update now</button>
+          <button type="button" className="btn btn-primary btn-big btn-block" onClick={start}>Download update</button>
         )}
         {downloading && <button type="button" className="btn btn-block" onClick={cancel}>Cancel download</button>}
+        {notes.length > 0 && <ul className="update-notes">{notes.map((n) => <li key={n}>{n}</li>)}</ul>}
       </div>
     </div>
   );

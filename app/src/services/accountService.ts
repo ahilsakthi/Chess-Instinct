@@ -4,7 +4,6 @@ import type { Db, IdSource, SecretStore, TimeSource } from '../shared/platform';
 import { cryptoIds, systemTime } from '../shared/platform';
 import type { CloudRow, CloudSnapshot, GoogleAccount, GoogleAuth, GooglePlayer } from '../shared/types';
 import { migrate, SCHEMA_VERSION } from '../data/migrate';
-import { isCompactCatalogRow, isCompactCatalogTheme } from '../data/compactPuzzleBank';
 import { readSnapshotPayload, writeSnapshotPayload } from './snapshotPayload';
 import { BackupError,BackupService, LICHESS_TOKEN_KEY, listTables, packBackup, sha256Hex, tableCounts, wipeAllTables, withRestoreInsertGuards,type RestoreResult } from './backup';
 
@@ -63,10 +62,11 @@ export function yieldForCloudWork():Promise<void> {
 }
 
 export async function snapshotHash(snapshot: CloudSnapshot): Promise<string> {
+  const catalog = snapshot.tables.puzzles?.length ? await import('../data/compactPuzzleBank') : undefined;
   // Audit contains real learning progress too. Ignore only known transport/seed bookkeeping, never the whole table.
   const catalogIds = new Set<string>();
   for (const row of snapshot.tables.puzzles ?? []) {
-    if (isCompactCatalogRow(row)) catalogIds.add(String(row.puzzle_id));
+    if (catalog?.isCompactCatalogRow(row)) catalogIds.add(String(row.puzzle_id));
   }
   const tables:string[]=[];let encoded=0;
   for(const [name,rows] of Object.entries(snapshot.tables).filter(([name]) => !['fen_eval_cache','explorer_cache'].includes(name)).sort(([a],[b]) => a.localeCompare(b))) {
@@ -78,7 +78,7 @@ export async function snapshotHash(snapshot: CloudSnapshot): Promise<string> {
     for(const row of rows) {
       if(name==='audit_log' && TECHNICAL_AUDIT_EVENTS.has(String(row.event))) continue;
       if (name === 'puzzles' && catalogIds.has(String(row.puzzle_id))) continue;
-      if (name === 'puzzle_themes' && typeof row.puzzle_id === 'string' && catalogIds.has(row.puzzle_id) && isCompactCatalogTheme(row.puzzle_id, row.theme)) continue;
+      if (name === 'puzzle_themes' && typeof row.puzzle_id === 'string' && catalogIds.has(row.puzzle_id) && catalog?.isCompactCatalogTheme(row.puzzle_id, row.theme)) continue;
       let progress=row;
       if(name==='player_profile') { const { device_budgets:_device,updated_at:_updated,...rest }=row;progress=rest; }
       if (name === 'game_moves' && row.player_reflection === null) {

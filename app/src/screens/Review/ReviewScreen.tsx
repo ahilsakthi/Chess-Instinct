@@ -37,23 +37,29 @@ export function ReviewScreen() {
   const [result, setResult] = useState<HistoryResult>('all');
   const list = useAsync(async () => {
     // A direct review opens without querying an invisible page of 51 games.
-    if (selected) return undefined;
+    if (params.gameId) return undefined;
     const games = await s.gameService.listGames(limit + 1);
     return { games: games.slice(0, limit), hasOlder: games.length > limit };
-  }, [limit, selected]);
+  }, [limit, params.gameId, s.gameService]);
   const shared = useUi((u) => u.sharedPgn);
   const query = search.trim().toLocaleLowerCase();
   const games = list.data?.games.filter((g) => (result === 'all' || RESULT_FOR(g) === result)
     && (!query || [displayOpponent(g.opponentName), g.openingName].some((text) => text?.toLocaleLowerCase().includes(query))));
 
-  if (selected) return <GameReview key={selected} gameId={selected} onBack={() => { setSelected(null); go('review', params.from ? { from: params.from } : {}); }} />;
+  if (selected) return <GameReview key={selected} gameId={selected} onBack={() => {
+    // Keep the previous page interactive while the refresh waits behind a backup.
+    // Direct links load their first page when the gameId route parameter clears.
+    setSelected(null);
+    if (!params.gameId) list.reload();
+    go('review', params.from ? { from: params.from } : {});
+  }} />;
   return (
     <Screen title="Game history">
       <details className="options hist-import" open={!!shared || params.import === 'true' || undefined}>
         <summary>Import a game</summary>
         <div className="options-body"><OtbImportCard onImported={list.reload} /></div>
       </details>
-      {list.loading && <Loading />}
+      {list.loading && !list.data && <Loading />}
       <ErrorNote error={list.error} />
       {list.error && <button type="button" className="btn" disabled={list.loading} onClick={list.reload}>Retry loading games</button>}
       {list.data?.games.length === 0 && <EmptyState title="No games yet"><p>Play or import a game to review it here.</p></EmptyState>}

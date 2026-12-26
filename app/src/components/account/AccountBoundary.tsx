@@ -141,7 +141,7 @@ export function AccountBoundary({ children }: { children: ReactNode }) {
           style={{ order: 1, flexBasis: '100%', overflowWrap: 'anywhere', paddingBottom: '0.5em' }}>{saveError}</span>
         <button type="button" className="account-retry" aria-describedby="account-save-warning" title={saveError}
           disabled={busy || !online} onClick={() => void act(account.sync)}>Try saving again</button>
-      </> : <span className="small muted" role="status">{cloud.phase === 'CHECKING' ? 'Checking Drive…' : cloud.phase === 'SYNCING' ? 'Saving your games…' : cloud.phase === 'PENDING' ? 'Waiting to save' : cloud.savedAt ? '✓ Saved' : ''}</span>}
+      </> : <span className="small muted" role="status">{cloud.phase === 'CHECKING' ? 'Checking Drive…' : cloud.phase === 'SYNCING' ? 'Saving your games…' : cloud.phase === 'PENDING' ? 'Waiting to save' : cloud.phase === 'CONFLICT' ? 'Sync paused' : cloud.phase === 'IDLE' && !cloud.pending && cloud.savedAt ? '✓ Saved' : ''}</span>}
     </header>
     <div className="account-content" inert={cloud.phase === 'CONFLICT'}>{children}</div>
     {cloud.phase === 'CONFLICT' && cloud.conflict && <div className="account-conflict" ref={conflictDialog} role="dialog" aria-modal="true" aria-labelledby="conflict-title" onKeyDown={(e) => {
@@ -176,7 +176,6 @@ export function AccountSettings() {
   return <Card title="Your account">
     {data.loading && <Loading />}
     {data.data?.player && <p>{data.data.player.name}</p>}
-    {data.data?.cloud.sheetUrl && <p><a href={data.data.cloud.sheetUrl} target="_blank" rel="noreferrer">Open your game log</a></p>}
     {data.data?.cloud.phase === 'ERROR' && <>
       <p className="error">Your last save did not finish. Your games are still on this phone.</p>
       {data.data.cloud.message && <p className="small">{data.data.cloud.message}</p>}

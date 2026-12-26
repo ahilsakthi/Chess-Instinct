@@ -45,7 +45,7 @@ class GooglePolicyTest {
     @Test fun onlyGoogleDataPathsCanReceiveCredentials() {
         assertNotNull(GoogleUrlPolicy.parseAllowed("https://www.googleapis.com/drive/v3/files?q=x"))
         assertNotNull(GoogleUrlPolicy.parseAllowed("https://www.googleapis.com/upload/drive/v3/files/id?uploadType=media"))
-        assertNotNull(GoogleUrlPolicy.parseAllowed("https://sheets.googleapis.com/v4/spreadsheets/id:batchUpdate"))
+        assertNull(GoogleUrlPolicy.parseAllowed("https://sheets.googleapis.com/v4/spreadsheets/id:batchUpdate"))
         for (url in listOf("http://www.googleapis.com/drive/v3/files", "https://www.googleapis.com.evil/drive/v3/files", "https://www.googleapis.com@evil/drive/v3/files", "https://www.googleapis.com:444/drive/v3/files", "https://www.googleapis.com/gmail/v1/users/me", "https://www.googleapis.com/drive/v3/files/../permissions", "https://sheets.googleapis.com/v4/spreadsheets/id%2f..%2fsecret")) assertNull(url, GoogleUrlPolicy.parseAllowed(url))
         assertNull(GoogleUrlPolicy.resolveRedirect(java.net.URL("https://www.googleapis.com/drive/v3/files/id"), "https://evil.example/steal"))
     }

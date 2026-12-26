@@ -12,7 +12,8 @@ it('allows only the explicit R21 casual action at its four owned integration bou
 });
 
 it('permits the approved narrow Google services without opening arbitrary Google APIs', () => {
-  for (const url of ['https://www.googleapis.com/drive/v3/files', 'https://www.googleapis.com/upload/drive/v3/files/id', 'https://sheets.googleapis.com/v4/spreadsheets/id:batchUpdate', 'https://www.googleapis.com/oauth2/v3/certs'])
+  for (const url of ['https://www.googleapis.com/drive/v3/files', 'https://www.googleapis.com/upload/drive/v3/files/id', 'https://www.googleapis.com/oauth2/v3/certs'])
     expect(guard.analyseSource('app/src/services/googleCloud.ts', `const url = '${url}';`)).toEqual([]);
+  expect(guard.analyseSource('app/src/services/googleCloud.ts', "const url = 'https://sheets.googleapis.com/v4/spreadsheets/id:batchUpdate';").join()).toMatch(/non-allowlisted/);
   expect(guard.analyseSource('app/src/services/googleCloud.ts', "const url = 'https://www.googleapis.com/gmail/v1/users/me';").join()).toMatch(/non-allowlisted/);
 });

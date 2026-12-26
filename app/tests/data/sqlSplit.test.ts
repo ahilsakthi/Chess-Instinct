@@ -1,5 +1,6 @@
 // The Android SQLite plugin re-splits every execute() string with its own naive splitter, which produces empty
-// statements (-> "Execute: not an error (code 0)" at app start). splitSqlStatements sends one clean statement per call.
+// statements (-> "Execute: not an error (code 0)" at app start). Only clean definitions may be grouped.
+import { openCapacitorDb, type SqliteConnectionLike } from '../../src/data/capacitorDb';
 import { splitSqlStatements } from '../../src/data/sqlSplit';
 import { openSqlJsDb } from '../../src/data/sqljsDb';
 import { migrate, SCHEMA_VERSION } from '../../src/data/migrate';
@@ -17,6 +18,44 @@ function pluginSplit(sql: string): string[] {
 }
 
 describe('splitSqlStatements', () => {
+  it('preserves all migrations through the native adapter and Android splitter', async () => {
+    const db = await openSqlJsDb();
+    const received: string[] = [];
+    let calls = 0;
+    const connection = {
+      open: async () => undefined,
+      execute: async (sql: string) => {
+        calls++;
+        for (const piece of pluginSplit(sql)) {
+          received.push(piece);
+          await db.exec(piece);
+        }
+      },
+      query: async (sql: string) => ({ values: await db.all(sql) }),
+      beginTransaction: () => db.exec('BEGIN'),
+      commitTransaction: () => db.exec('COMMIT'),
+      rollbackTransaction: () => db.exec('ROLLBACK'),
+    };
+    try {
+      const native = await openCapacitorDb({
+        database: 'test',
+        sqlite: {
+          checkConnectionsConsistency: async () => ({ result: true }),
+          isConnection: async () => ({ result: false }),
+          createConnection: async () => connection,
+        } as unknown as SqliteConnectionLike,
+      });
+      expect(native.openedVersion).toBe(0);
+      received.length = 0;
+      calls = 0;
+      expect(await migrate(native)).toBe(SCHEMA_VERSION);
+      expect(received).toEqual(migrations.flatMap((script, index) =>
+        [...splitSqlStatements(script).flatMap(pluginSplit), 'PRAGMA user_version = ' + (index + 1)]));
+      expect(calls).toBeLessThan(received.length);
+      expect(await native.get('PRAGMA user_version')).toEqual({ user_version: SCHEMA_VERSION });
+      expect(await native.all('PRAGMA foreign_key_check')).toEqual([]);
+    } finally { await db.close(); }
+  });
   it('splits plain statements and drops empties and comments', () => {
     expect(splitSqlStatements('-- hi\nCREATE TABLE a (x);\n\n;\n/* c; */ INSERT INTO a VALUES (1);')).toEqual(['CREATE TABLE a (x)', 'INSERT INTO a VALUES (1)']);
   });

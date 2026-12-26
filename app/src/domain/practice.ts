@@ -42,8 +42,6 @@ interface ThemeRating { rating: number; attempts: number }
 interface Attempt { theme: PracticeTheme | 'mistake' | 'custom'; phase: string; correct: boolean }
 interface State { rating: number; served: Record<string, Served>; reviews: Record<string, Review>; done: string[]; playedDates: string[]; sessions: Record<string, SessionData>; recent: Attempt[];
   survivals?: Record<string, SurvivalState>; themeRatings?: Partial<Record<PracticeTheme, ThemeRating>> }
-const contentFiles = import.meta.glob('../../../content/learn/practice.json', { eager: true, import: 'default' }) as Record<string, { puzzles: PracticeDefinition[] }>;
-const BUNDLED_PUZZLES = Object.values(contentFiles)[0]?.puzzles;
 const HINT_COST = [0, 30, 50, 100] as const;
 const INTERVALS = [1, 3, 7, 21] as const;
 const RATING_BAND = 200;
@@ -111,19 +109,29 @@ function rushView(run: RushData, now: number): PracticeRushSession {
 
 /** All state lives in the account-bound profile, so full DB backup/restore carries practice with it. */
 export class PracticeService {
-  private readonly puzzles: readonly PracticeDefinition[];
+  private puzzles: readonly PracticeDefinition[] = [];
+  private median = 0;
   constructor(private readonly d: { db: Db; time: TimeSource; ids: IdSource; puzzles?: readonly PracticeDefinition[]; assertAnalysisAllowed?: (what:string)=>Promise<void> }) {
-    const bank = d.puzzles ?? BUNDLED_PUZZLES;
+    if (d.puzzles) this.setBank(d.puzzles);
+  }
+  private setBank(bank: readonly PracticeDefinition[]): void {
     if (!bank?.length) throw new Error('The bundled practice puzzles are missing. Please install the complete app build.');
     this.puzzles = [...bank].sort((a, b) => a.id.localeCompare(b.id));
+    this.median = [...bank].sort((a, b) => a.rating - b.rating)[Math.floor(bank.length / 2)]!.rating;
+  }
+  private async loadBank(): Promise<void> {
+    if (this.puzzles.length) return;
+    const bank = (await import('../../../content/learn/practice.json')).default;
+    if (!this.puzzles.length) this.setBank(bank.puzzles as PracticeDefinition[]);
   }
   private async customAccess<T>(custom:boolean, fn:()=>Promise<T>):Promise<T> {
     const check=async()=>{if(custom){if(!this.d.assertAnalysisAllowed)throw new Error('Custom analysis exercises are unavailable until the live-game safety check is connected.');await this.d.assertAnalysisAllowed('Using a custom analysis exercise');}};
     await check();const value=await fn();await check();return value;
   }
   private async state(db = this.d.db): Promise<State> {
+    await this.loadBank();
     const p = await ensureProfile(db, this.d.time), settings = parseJson<Record<string, unknown>>(p.settings, {});
-    const median = [...this.puzzles].sort((a, b) => a.rating - b.rating)[Math.floor(this.puzzles.length / 2)]!.rating;
+    const median = this.median;
     return (settings.practice as State | undefined) ?? { rating: p.calibrated_puzzle_rating ?? median, served: {}, reviews: {}, done: [], playedDates: [], sessions: {}, recent: [] };
   }
   private async save(db: Db, state: State): Promise<void> {
@@ -132,6 +140,7 @@ export class PracticeService {
       [JSON.stringify({ ...settings, practice: state }), state.rating, this.d.time.nowIso()]);
   }
   private async rushProgress(db = this.d.db): Promise<{ settings: Record<string, unknown>; runs: RushRuns }> {
+    await this.loadBank();
     const profile = await ensureProfile(db, this.d.time);
     const settings = parseJson<Record<string, unknown>>(profile.settings, {});
     return { settings, runs: (settings.practiceRush as RushRuns | undefined) ?? {} };
@@ -142,6 +151,7 @@ export class PracticeService {
       [JSON.stringify({ ...settings, practiceRush: runs }), this.d.time.nowIso()]);
   }
   private async definitions(db = this.d.db): Promise<PracticeDefinition[]> {
+    await this.loadBank();
     const profile = await getProfile(db);
     const rows = await db.all<JournalRow & { game_id: string | null; san: string | null; player_reflection: string | null }>(
       `SELECT j.*,m.game_id,m.san,m.player_reflection FROM mistake_journal j LEFT JOIN game_moves m ON m.id=j.source_game_move_id WHERE j.is_mastered=0 AND ${ACTIVE_JOURNAL_GRADE}`,

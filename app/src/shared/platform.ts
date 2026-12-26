@@ -5,6 +5,8 @@
 export interface Db {
   exec(sql: string): Promise<void>;
   run(sql: string, params?: unknown[]): Promise<{ changes: number }>;
+  /** Optional native fast path, exposed only on the active transaction handle. */
+  runBatch?(statements: Array<{ statement: string; values: unknown[] }>): Promise<void>;
   all<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>;
   get<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T | undefined>;
   /**

@@ -662,6 +662,30 @@ export class BackupService {
    */
   private async copyAll(src: Db, tables: string[], target: Db): Promise<void> {
     let jsonAvailable: boolean | undefined;
+    // Avoid a native round trip per small table. The source is immutable and
+    // independent of the transaction. Flush before any dependent target work.
+    const batch: Array<{ statement: string; values: unknown[] }> = [];
+    let bytes = 0;
+    const flush = async (): Promise<void> => {
+      if (!batch.length) return;
+      await target.runBatch!(batch.splice(0));
+      bytes = 0;
+    };
+    const insert = async (statement: string, values: unknown[]): Promise<void> => {
+      if (!target.runBatch || values.some(v => v !== null && typeof v === 'object')) {
+        await flush();
+        await target.run(statement, values);
+        return;
+      }
+      const row = { statement, values };
+      const size = new TextEncoder().encode(JSON.stringify(row)).length + 1;
+      // Keep batches below the existing 512 KiB bridge budget, including JSON framing.
+      const limit = 512 * 1024 - 2;
+      if (bytes + size > limit) await flush();
+      if (size > limit) { await target.run(statement, values); return; }
+      batch.push(row);
+      bytes += size;
+    };
     // Read the table definitions together and reuse the column metadata for key order.
     const schemas = new Map((await src.all<{ name: string; sql: string }>(
       "SELECT name,sql FROM sqlite_master WHERE type='table'"
@@ -669,6 +693,7 @@ export class BackupService {
     const pendingLocks: Array<{ id: unknown; lockedAt: unknown }> = [];
     for (const t of tables) {
       if (t === 'cloud_snapshots') {
+        await flush();
         for (const { player_id } of await src.all<{ player_id: string }>('SELECT player_id FROM cloud_snapshots')) {
           const payload = await readSnapshotPayload(src, player_id);
           if (payload === undefined) throw new BackupError('BACKUP_INVALID', 'A saved account is missing.');
@@ -716,11 +741,11 @@ export class BackupService {
         const payload = safe ? JSON.stringify(values) : undefined;
         if (payload && new TextEncoder().encode(payload).length <= 512 * 1024) {
           const fields = cols.map((_, i) => `json_extract(value, '$[${i}]')`).join(', ');
-          await target.run(`INSERT INTO ${q(t)} (${colList}) SELECT ${fields} FROM json_each(?)`, [payload]);
+          await insert(`INSERT INTO ${q(t)} (${colList}) SELECT ${fields} FROM json_each(?)`, [payload]);
         } else {
           for (let i = 0; i < values.length; i += bindRows) {
             const page = values.slice(i, i + bindRows);
-            await target.run(`INSERT INTO ${q(t)} (${colList}) VALUES ${page.map(() => one).join(', ')}`, page.flat());
+            await insert(`INSERT INTO ${q(t)} (${colList}) VALUES ${page.map(() => one).join(', ')}`, page.flat());
           }
         }
         const tail = slice[slice.length - 1]!;
@@ -730,10 +755,12 @@ export class BackupService {
       // Only report slow tables, never their contents.
       if (performance.now() - started >= 250) performance.measure('copy:' + t, { start: started });
       if (t === 'woodpecker_set_puzzles') {
+        await flush();
         for (const l of pendingLocks) await target.run('UPDATE woodpecker_sets SET locked_at = ? WHERE id = ?', [l.lockedAt, l.id]);
         pendingLocks.length = 0;
       }
     }
+    await flush();
     for (const l of pendingLocks) await target.run('UPDATE woodpecker_sets SET locked_at = ? WHERE id = ?', [l.lockedAt, l.id]);
   }
 }

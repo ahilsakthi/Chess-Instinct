@@ -25,6 +25,9 @@ export function serializeDb(raw: Db): Db {
     const handle: Db = {
       exec: (sql) => within(() => raw.exec(sql)),
       run: (sql, params) => within(() => raw.run(sql, params)),
+      ...(insideTransaction && raw.runBatch ? {
+        runBatch: statements => within(() => raw.runBatch!(statements)),
+      } : {}),
       all: <R>(sql: string, params?: unknown[]) => within(() => raw.all<R>(sql, params)),
       get: <R>(sql: string, params?: unknown[]) => within(() => raw.get<R>(sql, params)),
       exclusive: <R>(nested: (locked: Db) => Promise<R>) => within(() => nested(handle)),

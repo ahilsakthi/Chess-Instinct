@@ -646,7 +646,9 @@ export interface AppServices {
     subscribe(listener: () => void): () => void;
   };
   learning?: Pick<import('../domain/learning').LearningService,
-    'levels' | 'lesson' | 'submitStep' | 'placement' | 'submitPlacement' | 'skipPlacement' | 'changeLevel' | 'status' | 'next'>;
+    'levels' | 'lesson' | 'submitStep' | 'placement' | 'submitPlacement' | 'skipPlacement' | 'changeLevel' | 'status' | 'next'> & {
+      startupNext?(): Awaited<ReturnType<import('../domain/learning').LearningService['next']>> | undefined;
+    };
   practice?: Pick<import('../domain/practice').PracticeService,
     'themes' | 'next' | 'hint' | 'submit' | 'reply' | 'due' | 'startTimed' | 'timed' | 'daily' | 'streak' | 'weaknesses' | 'rating' | 'mistakes' | 'openings' | 'openingReply' | 'endgameDrills' | 'endgameResult' | 'startSurvival' | 'survival' | 'checkmates' | 'customs' | 'completedPuzzleIds'> &
     Partial<Pick<import('../domain/practice').PracticeService, 'startRush' | 'rush' | 'rushStats' | 'nextRush' | 'replyRush' | 'submitRush' | 'openingDemo' | 'todaySummary'>>;

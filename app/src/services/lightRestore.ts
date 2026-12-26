@@ -5,11 +5,11 @@ import { splitSnapshot } from './essentialSnapshot';
 
 const digest = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 
-export async function encodeLight(snapshot: CloudSnapshot, checksum: string): Promise<string | undefined> {
+export async function encodeLight(snapshot: CloudSnapshot, checksum: string, acceptedHash?: string): Promise<string | undefined> {
   if (!digest(checksum) || snapshot.schemaVersion !== SCHEMA_VERSION) return undefined;
   const { essential, catalogue } = splitSnapshot(snapshot);
   if (!catalogue.puzzles.length) return undefined;
-  return JSON.stringify({ snapshot: essential, checksum, baseHash: await snapshotHash(snapshot) });
+  return JSON.stringify({ snapshot: essential, checksum, baseHash: acceptedHash ?? await snapshotHash(snapshot) });
 }
 
 /** The caller must verify the companion bytes against the complete head's metadata first.

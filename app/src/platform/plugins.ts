@@ -158,7 +158,7 @@ export interface GoogleAuthNativePlugin {
   appendTransfer?(part: { id: string; index: number; chunk: string }): Promise<void>;
   readTransfer?(part: { id: string; index: number }): Promise<{ chunk: string; done: boolean }>;
   closeTransfer?(part: { id: string }): Promise<void>;
-  request(request: GoogleAuthorizedRequest & { transferId?: string }): Promise<HttpResponse & { responseBytes?: number }>;
+  request(request: GoogleAuthorizedRequest & { transferId?: string; download?: boolean }): Promise<HttpResponse & { responseBytes?: number; transferId?: string }>;
   consumeCrash?(): Promise<{ crash: { id: string; time: string; build: string; message: string } | null }>;
 }
 export const GoogleAuthNative = registerPlugin<GoogleAuthNativePlugin>('GoogleAuth');

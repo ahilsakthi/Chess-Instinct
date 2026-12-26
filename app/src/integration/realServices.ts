@@ -24,7 +24,7 @@ import { ErrorReporter, problemReport } from '../services/errorReporter';
 import { PlayerStatsService } from '../services/playerStats';
 import { readStoredOpeningDebrief } from './openingDebrief';
 import { pruneExpiredExplorerCache } from '../data/maintenance';
-import { seedCompactPuzzleBank } from '../data/compactPuzzleBank';
+import { seedCompactPuzzleBank } from '../data/ensureCompactBank';
 import { createOptionalPuzzlePacks, type OptionalPuzzlePackReader } from '../data/optionalPuzzlePacks';
 import { fetchGamePgn } from '../lichess/gameUrl';
 import { GamesRepo, type GameRecord } from '../data/repositories/gamesRepo';
@@ -233,6 +233,9 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
   const ids = deps.ids ?? cryptoIds;
   let beforeAccountChange: (() => Promise<void>) | undefined;
   let accountChangeVersion = 0;
+  let startupLesson: Awaited<ReturnType<LearningService['next']>> | undefined;
+  let lessonGeneration = 0;
+  const clearStartupLesson = () => { lessonGeneration++; startupLesson = undefined; };
   if (deps.googleAuth && !deps.createTempDb) throw new Error('Google account storage needs a validated temporary database factory.');
   // Both local update-policy stores are installation-wide. Read them alongside
   // account restore and seeding, then wait for both before exposing services.
@@ -425,6 +428,7 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
     autoSave = setTimeout(() => { void track(syncCloud()); }, watchOnly ? 60_000 : 1500);
   };
   const syncCloud = async (trigger: 'AUTO' | 'MANUAL' = 'AUTO', afterSignIn = false): Promise<void> => {
+    clearStartupLesson();
     const drainWatch = finalWatchSave;
     clearAutoSave();
     if (!googleCloud || disposed) return;
@@ -596,14 +600,22 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
   const startActive = await games.getActiveGame();
   if (startActive) setLive(startActive.gameId);
   performance.mark('chess:recovery');
-  if (deps.drainStagedGames && bootAllowed) {
-    void track(deps.drainStagedGames(async (line) => { await gamesSync.ingestGameJson(line); }).catch(() => undefined)
-      .then(() => { if (deps.analyseOnStart !== false) return runPipeline(() => pipeline.analysePending()); }));
-  } else if (deps.analyseOnStart !== false && bootAllowed) {
-    void runPipeline(() => pipeline.analysePending());
-  }
+  // Keep game recovery on the critical path. Native import, analysis and
+  // maintenance share the serialized database with Home's first lesson.
+  const startImports = () => {
+    if (!bootAllowed) return;
+    if (deps.drainStagedGames) {
+      void track(deps.drainStagedGames(async (line) => { await gamesSync.ingestGameJson(line); }).catch(() => undefined)
+        .then(() => { if (deps.analyseOnStart !== false) return runPipeline(() => pipeline.analysePending()); }));
+    } else if (deps.analyseOnStart !== false) {
+      void runPipeline(() => pipeline.analysePending());
+    }
+  };
+  if (!deferBootTasks) startImports();
 
-  const summaryOf = (g: GameRecord, cancelled = false): GameSummary => ({
+  type HistoryRow = Pick<GameRecord, 'id' | 'source' | 'engineProfile' | 'playerColor' | 'opponentName' |
+    'result' | 'status' | 'startedAt' | 'completedAt' | 'openingName' | 'analysisStatus'>;
+  const summaryOf = (g: HistoryRow, cancelled = false): GameSummary => ({
     id: g.id, mode: SOURCE_TO_MODE.get(g.source) ?? null, source: g.source, engineProfile: g.engineProfile ?? 'HUMAN_OPPONENT',
     playerColor: g.playerColor, opponentName: g.opponentName, result: g.result, status: g.status, startedAt: g.startedAt,
     ...(g.completedAt ? { completedAt: g.completedAt } : {}), ...(g.openingName ? { openingName: g.openingName } : {}),
@@ -881,7 +893,10 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
     if (r.monthly.ran) await refreshOrchestrator(); // new rating → new ladder strengths
     return r;
   };
-  if (deps.maintenanceOnStart !== false) void track(runMaintenance().then(() => undefined, () => undefined));
+  const startMaintenance = () => {
+    if (deps.maintenanceOnStart !== false) void track(runMaintenance().then(() => undefined, () => undefined));
+  };
+  if (!deferBootTasks) startMaintenance();
 
   const requireLichessOnline = async () => {
     if (!(await deps.connectivity.isOnline())) throw new Error('Lichess features need internet');
@@ -1200,6 +1215,18 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
   };
   const plansSvc = createRealPlans({ db, time, ids, training, onTournamentChanged: () => syncReminders(true) });
   const learningCore = deps.beginnerFeatures ? new LearningService({ db, time, ids }) : undefined;
+  // Read a verified owner's recommendation while React and the account shell
+  // load. Never persist it or reuse it across a restore or a progress change.
+  const prepareStartupLesson = () => {
+    if (!learningCore || !deps.firstPaint || disposed) return;
+    const generation = ++lessonGeneration;
+    void track(learningCore.next().then(next => {
+      if (generation === lessonGeneration) startupLesson = next;
+    }, () => {
+      // The screen retries through learning.next() with its normal error UI.
+      performance.mark('chess:lesson-prefetch-failed');
+    }));
+  };
   const practiceCore = deps.beginnerFeatures ? new PracticeService({ db, time, ids,
     assertAnalysisAllowed: async (what) => { await requirePlayer(); await assertNoLiveGame(what); },
   }) : undefined;
@@ -1210,9 +1237,11 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
   };
   const learning = learningCore ? new Proxy(learningCore, {
     get(target, key) {
+      if (key === 'startupNext') return () => startupLesson;
       const value = Reflect.get(target, key);
       if (typeof value !== 'function') return value;
       if (['submitStep', 'submitPlacement', 'skipPlacement', 'changeLevel'].includes(String(key))) return async (...args: unknown[]) => {
+        clearStartupLesson();
         await requirePlayer();
         const result: unknown = await Reflect.apply(value, target, args);
         await saveProgress('LEARNING_PROGRESS');
@@ -1471,10 +1500,15 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
       },
       async cancelAnalysis(gameId) { await pipeline.cancel(gameId, editReviewAnalysis); },
       async listGames(limit = 50) {
-        const games = await gamesRepo.listRecent(limit);
-        const locals = new Set((await db.all<{ game_id: string }>('SELECT game_id FROM local_play WHERE game_id IN(SELECT value FROM json_each(?))', [JSON.stringify(games.map((g) => g.id))])).map((r) => r.game_id));
+        // One narrow bridge read instead of moving PGNs and querying local games separately.
+        const games = await db.all<HistoryRow & { localPlayerGame: number }>(
+          `SELECT g.id,g.source,g.engine_profile AS engineProfile,g.player_color AS playerColor,
+            g.opponent_name AS opponentName,g.result,g.status,g.started_at AS startedAt,
+            g.completed_at AS completedAt,g.opening_name AS openingName,g.analysis_status AS analysisStatus,
+            EXISTS(SELECT 1 FROM local_play p WHERE p.game_id=g.id) AS localPlayerGame
+           FROM games g ORDER BY g.started_at DESC LIMIT ?`, [limit]);
         const stopped = await pipeline.cancelledGames(games.filter((g) => g.analysisStatus === 'FAILED').map((g) => g.id));
-        return games.map((g) => ({ ...summaryOf(g, stopped.has(g.id)), ...(locals.has(g.id) ? { localPlayerGame: true } : {}) }));
+        return games.map((g) => ({ ...summaryOf(g, stopped.has(g.id)), ...(g.localPlayerGame === 1 ? { localPlayerGame: true } : {}) }));
       },
       analysePosition: (fen: string, ctx?: ReviewAnalysisContext) => analysePositionImpl(fen, ctx),
     },
@@ -1987,14 +2021,15 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
       const lock = await botLockReason();
       if (lock) throw new Error('Finish your Lichess game before changing accounts.');
       accountChangeVersion++;
+      clearStartupLesson();
       await pauseComputerWatch();
       await oauth.signOut(); await deps.closeStreams?.(); await deps.resetBackgroundSync?.();
       botGame = null; persistedLock = null; remoteClearAtMs = -Infinity;
     };
     services.account = {
       async status() {
-        const online = await deps.connectivity.isOnline().catch(() => false);
-        return { player: await accounts.current(), cloud: googleCloud.status(), online };
+        const [online, player] = await Promise.all([deps.connectivity.isOnline().catch(() => false), accounts.current()]);
+        return { player, cloud: googleCloud.status(), online };
       },
       async signIn(options = {}) {
         if (!(await deps.connectivity.isOnline())) throw new Error('Connect to the internet to sign in.');
@@ -2007,12 +2042,18 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
         // Restore before starter sets are seeded, so an empty new phone never looks like a competing history.
         await syncCloud('MANUAL', true);
         performance.mark('restore:synced');
+        prepareStartupLesson();
         await errors.flush();
         await seedEverything(db);
         performance.mark('restore:seeded');
         await seedTargets();
         await refreshOrchestrator();
         await saveProgress('ACCOUNT_READY');
+        if (deps.firstPaint) {
+          const generation = lessonGeneration;
+          const clear = () => { if (generation === lessonGeneration) clearStartupLesson(); };
+          void deps.firstPaint().then(clear, clear);
+        }
         performance.mark('restore:ready');
       },
       async signOut() {
@@ -2024,6 +2065,7 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
       },
       async sync() { await requirePlayer(); await syncCloud('MANUAL'); await seedEverything(db); await refreshOrchestrator(); },
       async resolveConflict(choice) {
+        clearStartupLesson();
         await requirePlayer();
         try { await googleCloud.resolveConflict(choice === 'LOCAL' ? 'PHONE' : 'CLOUD'); } finally { scheduleCloudRetry(); }
         await seedEverything(db); await refreshOrchestrator();
@@ -2034,11 +2076,16 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
       if (!deps.firstPaint) queueCloud();
       else {
         awaitingInitialPaint = true;
+        prepareStartupLesson();
+        const bootLesson = lessonGeneration;
         const bootVersion = accountChangeVersion;
         // A manual sync, ordinary save or disposal supersedes this initial request.
         const afterPaint = () => {
+          if (lessonGeneration === bootLesson) clearStartupLesson();
           if (deferBootTasks && !disposed && accountChangeVersion === bootVersion) {
             deferBootTasks = false;
+            startImports();
+            startMaintenance();
             void track(pruneExpiredExplorerCache(db, time.nowIso()));
             void track(syncReminders(false));
           }
@@ -2063,6 +2110,7 @@ export async function createRealServices(deps: RealServicesDeps): Promise<RealSe
     },
     idle: waitForBackground,
     dispose() {
+      clearStartupLesson();
       disposed = true; clearCloudRetry(); clearAutoSave();
       unsubscribeUpdate?.(); unsubscribeUpdate = null;
       updateListeners.clear();

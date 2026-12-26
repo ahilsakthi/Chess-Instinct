@@ -8,6 +8,8 @@ import android.content.pm.PackageInstaller
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.activity.result.ActivityResult
+import com.getcapacitor.annotation.ActivityCallback
 import androidx.core.content.ContextCompat
 import androidx.core.content.pm.PackageInfoCompat
 import com.getcapacitor.JSObject
@@ -92,13 +94,22 @@ class UpdatePlugin : Plugin() {
     @PluginMethod
     fun openInstallSettings(call: PluginCall) {
         try {
+            if (context.packageManager.canRequestPackageInstalls()) {
+                call.resolve()
+                return
+            }
             val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + context.packageName))
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(intent)
-            call.resolve()
+            startActivityForResult(call, intent, "onInstallSettingsResult")
         } catch (e: Exception) {
             call.reject("could not open the install settings", "SETTINGS_UNAVAILABLE", e)
         }
+    }
+
+    // Android may report cancellation even after a grant. Signal only that
+    // Settings returned, so the gate checks PackageManager for the actual state.
+    @ActivityCallback
+    fun onInstallSettingsResult(call: PluginCall?, @Suppress("UNUSED_PARAMETER") result: ActivityResult) {
+        call?.resolve()
     }
 
     // ---- download ------------------------------------------------------------------------------------

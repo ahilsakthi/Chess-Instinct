@@ -178,7 +178,7 @@ it('checks unchanged pause checkpoints without a saving banner or rewriting Shee
     expect((await cloud.sync({trigger:'AUTO'})).phase).toBe('IDLE');
     expect(JSON.parse(f.server.save()!.body!).snapshot.rating).toBe(1777);
     expect(phases).toContain('SYNCING');
-    expect(sheets).toBeGreaterThan(0);
+    expect(sheets).toBe(0);
   } finally { await f.db.close(); }
 });
 

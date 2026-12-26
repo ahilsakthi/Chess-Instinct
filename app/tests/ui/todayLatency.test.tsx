@@ -8,6 +8,36 @@ import { renderUi } from './helpers';
 
 beforeEach(() => resetUiStores());
 
+it('renders and opens the verified startup recommendation on the first render without another read', () => {
+  const services = createDemoServices();
+  const next = vi.fn(async () => new Promise(() => {}));
+  Object.assign(services, {
+    learning: { startupNext: () => ({ kind: 'LESSON', lessonId: 'pawn', title: 'Pawn steps' }), next },
+    practice: { todaySummary: () => new Promise(() => {}) },
+  });
+  renderUi(<TodayScreen />, { services });
+  fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+  expect(useNav.getState()).toMatchObject({ route: 'learn', params: { lessonId: 'pawn' } });
+  expect(next).not.toHaveBeenCalled();
+});
+
+it('does not compete for SQLite with the first lesson read', async () => {
+  const services = createDemoServices();
+  let ready!: () => void;
+  const gate = new Promise<void>(resolve => { ready = resolve; });
+  const todaySummary = vi.fn(async () => ({ streak: { count: 3 }, due: 2 }));
+  Object.assign(services, {
+    learning: { next: async () => { await gate; return { kind: 'LESSON', lessonId: 'pawn', title: 'Pawn steps' }; } },
+    practice: { todaySummary },
+  });
+  renderUi(<TodayScreen />, { services });
+  expect(todaySummary).not.toHaveBeenCalled();
+  ready();
+  await screen.findByRole('button', { name: 'Continue' });
+  await screen.findByRole('button', { name: 'Review 2 puzzles' });
+  expect(todaySummary).toHaveBeenCalledTimes(1);
+});
+
 function setup(due: () => Promise<unknown[]>) {
   const services = createDemoServices();
   const next = vi.fn(async () => ({kind: 'LESSON', lessonId:'pawn', title:'Pawn steps'}));

@@ -3,6 +3,22 @@ import { cloudFixture, GoogleServer } from './helpers';
 import { seqIds } from '../data/helpers';
 import { BackupService } from '../../src/services/backup';
 
+it('preserves legacy log metadata without reading or writing spreadsheets', async () => {
+  const f = await cloudFixture();
+  try {
+    const cloud = new GoogleCloudService({ ...f, buildNumber: '20' });
+    await cloud.enqueueGame(await f.addGame());
+    expect(await cloud.sync()).toMatchObject({ phase:'IDLE', pending:0, sheetUrl:null });
+    await f.db.run("UPDATE cloud_sync_state SET sheet_id='legacy',etag=NULL");
+    await cloud.enqueueGame(await f.addGame());
+    expect(await cloud.sync()).toMatchObject({ phase:'IDLE', pending:0, sheetUrl:null });
+    expect(await f.db.get('SELECT sheet_id FROM cloud_sync_state')).toEqual({sheet_id:'legacy'});
+    expect(JSON.parse(f.server.save()!.body!).snapshot.games).toHaveLength(2);
+    expect(f.server.calls.every(call => new URL(call.url).hostname === 'www.googleapis.com')).toBe(true);
+    expect([...f.server.files.values()].some(file => file.mimeType.includes('spreadsheet'))).toBe(false);
+  } finally { await f.db.close(); }
+});
+
 it('keeps a deduplicated outbox offline and replays after reopening the service', async () => {
   const f = await cloudFixture();
   try {
@@ -26,7 +42,7 @@ it('keeps a failed restore visible across account-ready and automatic cooldown u
   const f = await cloudFixture();
   try {
     const cloud = new GoogleCloudService({ ...f, buildNumber: 'v17' });
-    f.server.failSheetOnce = true;
+    f.server.loseWriteResponseOnce = true;
     const failed = await cloud.sync();
     expect(failed.phase).toBe('ERROR');
     await cloud.enqueueSave('ACCOUNT_READY');
@@ -36,7 +52,7 @@ it('keeps a failed restore visible across account-ready and automatic cooldown u
   } finally { await f.db.close(); }
 });
 
-it('writes nine game columns once per game after a lost Drive response and Sheet retry', async () => {
+it('preserves all five games once after a lost Drive response', async () => {
   const f = await cloudFixture();
   try {
     const cloud = new GoogleCloudService({ ...f, buildNumber: 'v17' });
@@ -45,15 +61,11 @@ it('writes nine game columns once per game after a lost Drive response and Sheet
     await cloud.sync();
     expect(cloud.status().phase).toBe('ERROR');
     expect(await f.db.all('SELECT * FROM cloud_outbox')).not.toHaveLength(0);
-    f.server.failSheetOnce = true;
-    await cloud.sync();
-    expect(cloud.status().phase).toBe('ERROR');
     await cloud.sync(); await cloud.sync();
     expect(cloud.status().phase).toBe('IDLE');
-    const rows = f.server.rows('2026-12');
-    expect(rows).toHaveLength(6);
-    expect(rows.every((row) => row.length === 9)).toBe(true);
-    expect(rows[0]).toEqual(['date', 'time', 'game type', 'opponent', 'result', 'moves', 'accuracy', 'minutes', 'rating after']);
+    const saved = JSON.parse(f.server.save()!.body!);
+    expect(saved.snapshot.games).toHaveLength(5);
+    expect(Object.keys(saved.gameRatings)).toHaveLength(5);
     expect([...f.server.files.values()].filter((file) => file.mimeType === 'application/json')).toHaveLength(1);
   } finally { await f.db.close(); }
 });
@@ -133,18 +145,17 @@ it('uses the cloud ETag so another phone cannot be overwritten between compariso
   } finally { await f.db.close(); }
 });
 
-it('deduplicates errors, redacts credentials and keeps only the last 500 visible error rows', async () => {
+it('deduplicates errors, redacts credentials and keeps only the last 500 error records on Drive', async () => {
   const f = await cloudFixture();
   try {
     const cloud = new GoogleCloudService({ ...f, buildNumber: 'v17' });
     for (let i = 0; i < 502; i++) { f.time.advance(1000); await cloud.recordError({ id: `error-${i}`, screen: 'Play', action: 'Save', message: 'Bearer secret-value' }); }
     await cloud.recordError({ id: 'error-501', screen: 'Play', action: 'Save', message: 'Bearer secret-value' });
     await cloud.sync(); await cloud.sync();
-    const rows = f.server.rows('Errors');
-    expect(rows).toHaveLength(501);
-    expect(rows[1]![0]).toBe('2026-12-10T12:00:03.000Z');
+    const rows = JSON.parse(f.server.save()!.body!).errors;
+    expect(rows).toHaveLength(500);
+    expect(rows[0].time).toBe('2026-12-10T12:00:03.000Z');
     expect(JSON.stringify(rows)).not.toContain('secret-value');
-    expect(rows.every((row) => row.length === 5)).toBe(true);
   } finally { await f.db.close(); }
 });
 

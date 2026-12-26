@@ -1,10 +1,10 @@
 import { createGoogleAuth, allowedGoogleRequest } from '../../src/platform/googleAuth';
 import type { GoogleAuthorizedRequest } from '../../src/shared/types';
 
-it('allows only the Drive-file and Sheets API paths before native authorization', () => {
-  const allowed = ['https://www.googleapis.com/drive/v3/files?q=x', 'https://www.googleapis.com/upload/drive/v3/files/id?uploadType=media', 'https://sheets.googleapis.com/v4/spreadsheets/id:batchUpdate'];
+it('allows only the Drive-file API paths before native authorization', () => {
+  const allowed = ['https://www.googleapis.com/drive/v3/files?q=x', 'https://www.googleapis.com/upload/drive/v3/files/id?uploadType=media'];
   for (const url of allowed) expect(allowedGoogleRequest({ method: 'GET', url })).toBe(true);
-  for (const url of ['http://www.googleapis.com/drive/v3/files', 'https://www.googleapis.com.evil/drive/v3/files', 'https://www.googleapis.com@evil/drive/v3/files', 'https://www.googleapis.com:444/drive/v3/files', 'https://www.googleapis.com/gmail/v1/users/me', 'https://www.googleapis.com/drive/v3/files/../permissions', 'https://sheets.googleapis.com/v4/spreadsheets/id%2f..%2fsecrets']) expect(allowedGoogleRequest({ method: 'GET', url })).toBe(false);
+  for (const url of ['https://sheets.googleapis.com/v4/spreadsheets/id:batchUpdate', 'http://www.googleapis.com/drive/v3/files', 'https://www.googleapis.com.evil/drive/v3/files', 'https://www.googleapis.com@evil/drive/v3/files', 'https://www.googleapis.com:444/drive/v3/files', 'https://www.googleapis.com/gmail/v1/users/me', 'https://www.googleapis.com/drive/v3/files/../permissions', 'https://sheets.googleapis.com/v4/spreadsheets/id%2f..%2fsecrets']) expect(allowedGoogleRequest({ method: 'GET', url })).toBe(false);
   expect(allowedGoogleRequest({ method: 'GET', url: allowed[0]!, headers: { Authorization: 'Bearer no' } })).toBe(false);
 });
 
@@ -73,4 +73,29 @@ it('bounds both bridge directions and always releases staged data', async () => 
   plugin.appendTransfer = async () => { throw new Error('staging failed'); };
   await expect(auth.request(req)).rejects.toThrow('staging failed');
   expect(closed).toEqual(['single', 'single', 'single']);
+});
+
+it('reads small Drive replies in one call and releases streamed replies even on malformed data', async () => {
+  const calls: string[] = [];
+  let reply: { body: string; responseBytes: number; transferId?: string } = {body:'♟',responseBytes:3};
+  const auth = createGoogleAuth({
+    async signIn() { return { subject:'player', name:'player' }; }, async restore() { return {account:null}; }, async signOut() {},
+    async beginTransfer() { throw new Error('unexpected setup'); }, async appendTransfer() { throw new Error('unexpected upload'); },
+    async request(req) { expect(req.download).toBe(true); calls.push('request'); return { status:200, headers:{}, ...reply }; },
+    async readTransfer({id}) { calls.push(id); return {chunk:'abc',done:true}; },
+    async closeTransfer({id}) { calls.push('close '+id); }
+  });
+  const get = () => auth.request({method:'GET',url:'https://www.googleapis.com/drive/v3/files?q=x'});
+  expect((await get()).body).toBe('♟');
+  expect(calls).toEqual(['request']);
+  reply={body:'',responseBytes:3,transferId:'test'};
+  expect((await get()).body).toBe('abc');
+  expect(calls.slice(-3)).toEqual(['request','test','close test']);
+  reply={body:'',responseBytes:4,transferId:'bad'};
+  await expect(get()).rejects.toThrow(/incomplete/i);
+  expect(calls.at(-1)).toBe('close bad');
+  reply={body:'♟',responseBytes:1};
+  await expect(get()).rejects.toThrow(/incomplete/i);
+  reply={body:'x'.repeat(65537),responseBytes:65537};
+  await expect(get()).rejects.toThrow(/incomplete/i);
 });

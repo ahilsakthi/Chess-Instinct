@@ -7,8 +7,7 @@ export function allowedGoogleRequest(request: GoogleAuthorizedRequest): boolean 
     if (!['GET', 'POST', 'PATCH', 'PUT'].includes(request.method) || request.url !== request.url.trim() || /(?:^|\/)\.{1,2}(?:\/|$)|%2f|%5c|%2e|\\/i.test(request.url.split('?')[0]!)) return false;
     const url = new URL(request.url);
     if (url.protocol !== 'https:' || url.username || url.password || (url.port && url.port !== '443') || url.hash) return false;
-    const allowed = url.hostname === 'www.googleapis.com' && /^\/(?:upload\/)?drive\/v3\/files(?:\/[A-Za-z0-9_-]+)?$/.test(url.pathname)
-      || url.hostname === 'sheets.googleapis.com' && /^\/v4\/spreadsheets\/[A-Za-z0-9_-]+(?::batchUpdate)?$/.test(url.pathname);
+    const allowed = url.hostname === 'www.googleapis.com' && /^\/(?:upload\/)?drive\/v3\/files(?:\/[A-Za-z0-9_-]+)?$/.test(url.pathname);
     return allowed && Object.entries(request.headers ?? {}).every(([key, value]) => ['accept', 'content-type', 'if-match', 'if-none-match'].includes(key.toLowerCase()) && !/[\r\n]/.test(value));
   } catch { return false; }
 }
@@ -24,7 +23,17 @@ async function transfer(native: GoogleAuthNativePlugin, request: GoogleAuthorize
     return native.request(request);
   }
   if (!native.appendTransfer || !native.readTransfer || !native.closeTransfer) throw new Error('Incomplete Google transfer support');
-  const { id } = await native.beginTransfer();
+  // Native validates the account once and can return a bounded GET directly.
+  // Keep conditional requests on the original transfer path for 304 handling.
+  const download = metadata.method === 'GET' && !body && !metadata.headers
+    ? await native.request({ ...metadata, download: true }) : undefined;
+  if (download && !download.transferId) {
+    if (typeof download.body !== 'string' || download.body.length > BRIDGE_CHARS ||
+        new TextEncoder().encode(download.body).length !== download.responseBytes)
+      throw new Error('Incomplete Google response');
+    return download;
+  }
+  const id = download?.transferId ?? (await native.beginTransfer()).id;
   try {
     for (let offset = 0, index = 0; offset < body.length; index++) {
       let end = Math.min(offset + BRIDGE_CHARS, body.length);
@@ -33,7 +42,7 @@ async function transfer(native: GoogleAuthNativePlugin, request: GoogleAuthorize
       await native.appendTransfer({ id, index, chunk: body.slice(offset, end) });
       offset = end;
     }
-    const response = await native.request({ ...metadata, transferId: id });
+    const response = download ?? await native.request({ ...metadata, transferId: id });
     const expected = response.responseBytes;
     if (expected === undefined || !Number.isSafeInteger(expected) || expected < 0 || expected > MAX_BYTES) {
       throw new Error('Invalid Google response size');

@@ -231,7 +231,7 @@ describe('every earlier feature is still reachable', () => {
 // ---- Widened scan: every screen, sub-tab and state must stay free of instruction-style wording (D-25) ----
 const INSTRUCTION = /\b(tap|press|tapping|pressing)\s|\byou can\b|\bhow to\b|\btips?\b|\btutorials?\b|\bguides?\b|\bstep 1\b(?!\s+of)|\bhint:|\bplease\b|\bclick\b/i;
 /** Documented allowlist: the update screen has to tell the player what to do in Android's own installer window (D-26). */
-const ALLOWED_INSTRUCTIONS = [/Tap Install in the Android window\./, /You can stop after any step\./];
+const ALLOWED_INSTRUCTIONS = [/Tap Update or Install in the Android window\./, /You can stop after any step\./];
 
 function stripAllowed(text: string): string {
   return ALLOWED_INSTRUCTIONS.reduce((t, re) => t.replace(re, ''), text);
@@ -302,9 +302,9 @@ describe('no instruction wording anywhere', () => {
     };
     render(<App services={{ ...createDemoServices(), appUpdate: svc }} />);
     const dlg = await screen.findByRole('alertdialog');
-    fireEvent.click(within(dlg).getByRole('button', { name: 'Update now' }));
+    fireEvent.click(within(dlg).getByRole('button', { name: 'Download update' }));
     await within(dlg).findByText('Install', { selector: 'strong', exact: true });
-    expect(dlg.textContent).toMatch(/Tap Install in the Android window\./);
+    expect(dlg.textContent).toMatch(/Tap Update or Install in the Android window\./);
     expect(stripAllowed(dlg.textContent ?? '')).not.toMatch(INSTRUCTION);
     cleanup();
   });

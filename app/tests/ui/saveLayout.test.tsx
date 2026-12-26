@@ -4,6 +4,19 @@ import { AccountBoundary, AccountSettings } from '../../src/components/account/A
 import { createDemoServices } from '../../src/ui/demoServices';
 import type { GoogleCloudStatus } from '../../src/shared/types';
 import { renderUi } from './helpers';
+test('account settings offer Drive backup without a spreadsheet export', async () => {
+  const services = createDemoServices();
+  const sync = vi.fn(async () => {});
+  services.account = {
+    status: async () => ({ player: { subject: 'id', playerId: 'settings', name: 'Alex' }, online:true,
+      cloud: { phase:'IDLE', pending:0, savedAt:null, sheetUrl:null } }),
+    subscribe: () => () => {}, sync, signIn: vi.fn(), signOut: vi.fn(), resolveConflict: vi.fn(),
+  };
+  renderUi(<AccountSettings />, { services });
+  expect(await screen.findByText('Save now')).toBeTruthy();
+  expect(screen.queryByText(/Google Sheets|Open your game log/)).toBeNull();
+  expect(sync).not.toHaveBeenCalled();
+});
 
 test('save failure and retry keep the same header and game area without a footer', async () => {
   const services = createDemoServices();
@@ -27,6 +40,9 @@ test('save failure and retry keep the same header and game area without a footer
   await act(async () => { cloud = { ...cloud, phase: 'CHECKING', pending: 0, savedAt: '2026-12-13' }; notify(); });
   expect(within(header).getByText('Checking Drive…')).toBeTruthy();
   expect(within(header).queryByText('Waiting to save')).toBeNull();
+  await act(async () => { cloud = { ...cloud, phase: 'CONFLICT', pending: 1 }; notify(); });
+  expect(within(header).getByText('Sync paused')).toBeTruthy();
+  expect(within(header).queryByText('✓ Saved')).toBeNull();
   const reason = 'Drive is missing your last save. Check Drive Trash, restore any missing save, then sync again.';
   await act(async () => { cloud = { ...cloud, phase: 'ERROR', message: reason }; notify(); });
   const retry = within(header).getByRole('button', { name: 'Try saving again', description: reason });

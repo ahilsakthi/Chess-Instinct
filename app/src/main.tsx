@@ -1,5 +1,5 @@
 import { StrictMode, useState } from 'react';
-import { createRoot } from 'react-dom/client';
+import type { Root } from 'react-dom/client';
 import { Capacitor } from '@capacitor/core';
 import '@lichess-org/chessground/assets/chessground.base.css';
 import './styles.css';
@@ -14,12 +14,20 @@ import { resolveServices } from './integration/resolveServices';
 const getServices = (): Promise<AppServices> => resolveServices({
   native: Capacitor.isNativePlatform(),
   injected: (globalThis as { __GF_SERVICES__?: AppServices }).__GF_SERVICES__,
-  createNative: async () => (await (await import('./integration/nativeBootstrap')).createNativeServices()).services,
+  createNative: async () => {
+    const database = import('./integration/nativeStartup').then(module => module.openStartupDatabase());
+    // Observe failures immediately, even if the larger module is still loading.
+    const [, native] = await Promise.all([
+      database,
+      import('./integration/nativeBootstrap').then(module => module.createNativeServices(database)),
+    ]);
+    return native.services;
+  },
   createDemo: async () => (await import('./ui/demoServices')).createDemoServices(),
 });
 
 const container = document.getElementById('root')!;
-const root = createRoot(container);
+let root: Root;
 let attempts = 0;
 
 /**
@@ -80,8 +88,22 @@ function boot() {
     servicesReady = undefined;
     throw error;
   });
-  void Promise.all([servicesReady, import('./App')]).then(
-    ([services, { App }]) => showApp(services, App), startFailed,
+  // Let SQLite start before parsing the renderer. A service failure still
+  // needs the renderer for its normal retry screen.
+  const renderer = import('react-dom/client').then(({ createRoot }) => {
+    root ??= createRoot(container);
+  });
+  void Promise.all([servicesReady, import('./App'), renderer]).then(
+    ([services, { App }]) => showApp(services, App),
+    error => renderer.then(() => startFailed(error), () => {
+      // A failed module import stays cached until the WebView reloads.
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'btn btn-primary btn-big';
+      retry.textContent = 'Could not open Chess Boy. Try again';
+      retry.onclick = () => window.location.reload();
+      container.replaceChildren(retry);
+    }),
   );
 }
 

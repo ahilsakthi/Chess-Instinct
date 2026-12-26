@@ -224,7 +224,8 @@ class GoogleAuthPlugin : Plugin() {
         }
         try {
             SecureStore.set(context, ACCOUNT_KEY, profile.toString()) // Profile metadata only, never any token.
-            signInGrant.remember(attempt, requireNotNull(profile.getString("subject")), requireNotNull(authorization.accessToken))
+            signInGrant.remember(attempt, requireNotNull(profile.getString("subject")),
+                requireNotNull(authorization.accessToken), requireNotNull(profile.getString("email")))
             android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
                 { signInGrant.clear(attempt) }, SignInGrant.WINDOW_MS
             )
@@ -331,12 +332,19 @@ class GoogleAuthPlugin : Plugin() {
         }
         if (url == null || method !in setOf("GET", "POST", "PATCH", "PUT") || signingIn.get()) { call.reject("This Google request is not allowed now", "BAD_ARGS"); return }
         val attempt = generation.get()
-        val profile = cachedProfile()
+        // Only the current, verified sign-in may reuse the profile it just
+        // persisted. Avoid a blocking Keystore decrypt per initial Drive GET.
+        val profile = signInGrant.profile(attempt)?.let { identity ->
+            JSObject().apply { put("subject", identity.subject); put("email", identity.email) }
+        } ?: cachedProfile()
         if (profile == null) { call.reject("Sign in to save your games", "GOOGLE_SIGNED_OUT"); return }
         val body = call.getString("body")
-        val id = call.getString("transferId")
+        val requested = call.getString("transferId")
+        val download = call.getBoolean("download") == true && method == "GET" && body == null && requested == null
         executor.execute {
+            var id = requested
             try {
+                if (download) id = transfers.begin(attempt)
                 val transfer = id?.let { transfers.get(it, attempt) }
                 if (transfer != null) {
                     require(body == null)
@@ -353,9 +361,20 @@ class GoogleAuthPlugin : Plugin() {
                 }
                 check(attempt == generation.get()) { "Account changed" }
                 transfer?.ready()
+                if (download && transfer != null) {
+                    // Keep the existing archive size and UTF-8 checks. Complete
+                    // small responses in one bridge call and stream larger ones.
+                    if (response.getLong("responseBytes")!! <= GoogleTransfer.CHUNK) {
+                        val (chunk, done) = transfer.read(0)
+                        check(done)
+                        response.put("body", chunk)
+                        transfers.release(requireNotNull(id))
+                    } else response.put("transferId", requireNotNull(id))
+                }
+                check(attempt == generation.get()) { "Account changed" }
                 call.resolve(response)
             } catch (_: Exception) {
-                if (id != null) transfers.release(id)
+                id?.let { transfers.release(it) }
                 call.reject("Google could not finish saving. Your games are still on this phone. Try again, or sign in again if permission changed.", "GOOGLE_REQUEST_FAILED")
             }
         }

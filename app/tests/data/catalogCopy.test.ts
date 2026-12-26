@@ -3,6 +3,25 @@ import { BackupService } from '../../src/services/backup';
 import { openSqlJsDb } from '../../src/data/sqljsDb';
 import { FakeTime, MemorySecretStore, seqIds } from './helpers';
 
+it('combines small inserts in order without escaping the restore transaction', async () => {
+  const src = await openSqlJsDb(), dst = await openSqlJsDb();
+  try {
+    for (const db of [src,dst]) await db.exec('CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE c(id INTEGER REFERENCES p(id), note TEXT);');
+    await src.exec("INSERT INTO p VALUES(1); INSERT INTO c VALUES(1,NULL),(1,'♟');");
+    const service = new BackupService({db:dst,time:new FakeTime(),ids:seqIds('copy'),secretStore:new MemorySecretStore(),openBytes:openSqlJsDb});
+    let calls = 0;
+    await dst.transaction(async tx => {
+      tx.runBatch = async statements => {
+        calls++;
+        for (const row of statements) await tx.run(row.statement, row.values);
+      };
+      await service['copyAll'](src,['p','c'],tx);
+    });
+    expect(calls).toBe(1);
+    expect(await dst.all('SELECT * FROM c')).toEqual(await src.all('SELECT * FROM c'));
+  } finally { await src.close(); await dst.close(); }
+});
+
 for (const json of [true,false]) it('copies large puzzle pages exactly with JSON support ' + json, async () => {
   const src = await openSqlJsDb(), dst = await openSqlJsDb();
   try {

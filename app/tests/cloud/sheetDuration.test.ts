@@ -3,7 +3,7 @@ import { GoogleCloudService } from '../../src/services/googleCloud';
 import { seqIds } from '../data/helpers';
 import { cloudFixture } from './helpers';
 
-it('writes game minutes only when every recorded move has a known duration', async () => {
+it('backs up all moves and preserves partial clock data in Drive', async () => {
   const f = await cloudFixture();
   try {
     const cloud = new GoogleCloudService({ ...f, buildNumber: 'v17' });
@@ -24,16 +24,10 @@ it('writes game minutes only when every recorded move has a known duration', asy
 
     await cloud.sync();
     expect(cloud.status().phase).toBe('IDLE');
-    const rows = f.server.rows('2026-12');
-    expect(rows).toHaveLength(6);
-    const games = rows.slice(1);
-    expect(games.find((row) => row[5] === 0)?.[7]).toBe('');
-    expect(Object.fromEntries(games.filter((row) => row[5] !== 0).map((row) => [row[3], row[7]]))).toEqual({
-      'Full clocks': 1.3,
-      'Partial clocks': '',
-      'No clocks': '',
-      'Zero recorded time': 0,
-    });
+    const snapshot = JSON.parse(f.server.save()!.body!).snapshot;
+    expect(snapshot.games).toHaveLength(5);
+    expect(snapshot.tables.game_moves).toEqual(expect.arrayContaining(await f.db.all('SELECT * FROM game_moves')));
+    expect(snapshot.tables.game_moves).toHaveLength(8);
   } finally {
     await f.db.close();
   }

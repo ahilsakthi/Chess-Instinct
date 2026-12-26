@@ -3,7 +3,7 @@
 // Why: @capacitor-community/sqlite (Android) splits scripts itself (UtilsSQLite.getStatementsArray: split on ";\n", glue trigger
 // pieces back on an "END" line, strip "--" comments per line). On our migrations that yields EMPTY statements, and executing
 // an empty statement fails with "Execute: not an error (code 0)" -> the app could not start on a real phone. So the adapter
-// sends ONE statement per execute() call, already cleaned, and the plugin's splitter then has nothing to get wrong.
+// cleans each statement here before grouping simple definitions. Trigger bodies still go one at a time.
 //
 // Handles: '...' strings ('' escape), "..." identifiers, `-- line` and `/* block */` comments, and
 // CREATE TRIGGER ... BEGIN ... END (a ';' inside the body does not end the statement; CASE ... END inside a body is tracked).

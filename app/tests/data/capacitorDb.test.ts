@@ -4,13 +4,15 @@ import { openCapacitorDb, type SqliteConnectionLike, type SqliteDbConnectionLike
 function mockPlugin(opts: { fkOn?: boolean; rtOn?: boolean; existing?: boolean } = {}) {
   const log: string[] = [];
   const conn = {
+    executeSet: vi.fn(async () => { log.push('SET'); return { changes: { changes: 2 } }; }),
     open: vi.fn(async () => { log.push('open'); }),
     close: vi.fn(async () => { log.push('close'); }),
     execute: vi.fn(async (sql: string, tx?: boolean) => { log.push(`execute:${sql}:${String(tx)}`); return { changes: { changes: 0 } }; }),
     query: vi.fn(async (sql: string, values?: unknown[]) => {
       log.push(`query:${sql}${values?.length ? `:${JSON.stringify(values)}` : ''}`);
-      if (sql.startsWith('PRAGMA foreign_keys;')) return { values: [{ foreign_keys: opts.fkOn === false ? 0 : 1 }] };
-      if (sql.startsWith('PRAGMA recursive_triggers;')) return { values: [{ recursive_triggers: opts.rtOn === false ? 0 : 1 }] };
+      if (sql.includes('pragma_foreign_keys()')) return { values: [{
+        foreign_keys: opts.fkOn === false ? 0 : 1, recursive_triggers: opts.rtOn === false ? 0 : 1, user_version: 17,
+      }] };
       if (sql.startsWith('SELECT')) return { values: [{ a: 1 }, { a: 2 }] };
       return { values: [] };
     }),
@@ -31,11 +33,25 @@ function mockPlugin(opts: { fkOn?: boolean; rtOn?: boolean; existing?: boolean }
 }
 
 describe('capacitorDb', () => {
+  it('runs restore batches only under a transaction lease and rolls back on a native failure', async () => {
+    const m = mockPlugin();
+    const db = await openCapacitorDb({ sqlite: m.sqlite, database: 'forge' });
+    expect(db.runBatch).toBeUndefined();
+    const batch = [{ statement: 'INSERT INTO t VALUES(?)', values: [null] }];
+    const expired = await db.transaction(async tx => { await tx.runBatch!(batch); return tx; });
+    expect(m.conn.executeSet).toHaveBeenCalledWith(batch, false);
+    await expect(expired.runBatch!(batch)).rejects.toThrow(/finished/);
+    m.conn.executeSet.mockRejectedValueOnce(new Error('constraint failed'));
+    await expect(db.transaction(tx => tx.runBatch!(batch))).rejects.toThrow('constraint failed');
+    expect(m.log.slice(-5)).toEqual(['BEGIN','SET','COMMIT','BEGIN','ROLLBACK']);
+  });
   it('opens a new connection and sets foreign_keys + recursive_triggers + WAL before anything else', async () => {
     const m = mockPlugin();
-    await openCapacitorDb({ sqlite: m.sqlite, database: 'forge' });
+    const db = await openCapacitorDb({ sqlite: m.sqlite, database: 'forge' });
     expect(m.raw.createConnection).toHaveBeenCalledWith('forge', false, 'no-encryption', 1, false);
-    expect(m.log.slice(0, 6)).toEqual(['open', 'execute:PRAGMA foreign_keys = ON;:false', 'execute:PRAGMA recursive_triggers = ON;:false', 'query:PRAGMA journal_mode = WAL;', 'query:PRAGMA foreign_keys;', 'query:PRAGMA recursive_triggers;']);
+    expect(m.log).toEqual(['open', 'execute:PRAGMA foreign_keys = ON;\nPRAGMA recursive_triggers = ON;:false', 'query:PRAGMA journal_mode = WAL;',
+      'query:SELECT foreign_keys, recursive_triggers, user_version FROM pragma_foreign_keys(), pragma_recursive_triggers(), pragma_user_version()']);
+    expect(db.openedVersion).toBe(17);
   });
 
   it('re-uses an existing connection', async () => {
@@ -141,6 +157,16 @@ describe('capacitorDb', () => {
 });
 
 describe('capacitorDb.exec statement splitting', () => {
+  it('batches only adjacent simple definitions, preserving Android statement boundaries', async () => {
+    const m = mockPlugin();
+    const db = await openCapacitorDb({ sqlite: m.sqlite, database: 'forge' });
+    m.conn.execute.mockClear();
+    await db.exec('CREATE TABLE a (x); -- comment\nCREATE INDEX i ON a(x);CREATE TRIGGER t BEFORE DELETE ON a BEGIN SELECT 1; END;');
+    expect(m.conn.execute.mock.calls).toEqual([
+      ['CREATE TABLE a (x);\nCREATE INDEX i ON a(x)', false],
+      ['CREATE TRIGGER t BEFORE DELETE ON a BEGIN SELECT 1; END', false],
+    ]);
+  });
   it('sends one cleaned, non-empty statement per execute() call', async () => {
     const m = mockPlugin();
     const db = await openCapacitorDb({ sqlite: m.sqlite, database: 'forge' });

@@ -11,11 +11,8 @@ import type { AppServices, RouteName } from './ui/services';
 import { PlayScreen } from './screens/Play/PlayScreen';
 import { TodayScreen } from './screens/Today/TodayScreen';
 import { TrainScreen } from './screens/Train/TrainScreen';
-import { LearnScreen } from './screens/Learn/LearnScreen';
 import { ProgressScreen } from './screens/Progress/ProgressScreen';
 import { WarRoomScreen } from './screens/WarRoom/WarRoomScreen';
-import { TacticsScreen } from './screens/Tactics/TacticsScreen';
-import { AboutScreen } from './screens/About/AboutScreen';
 import { UpdateGate } from './screens/Update/UpdateGate';
 import { Icon, type IconName } from './components/common/icons';
 import { onDeepLink, parseSharedPgnUrl } from './platform/deepLinks';
@@ -63,6 +60,9 @@ function onDemand(load: () => Promise<ScreenComponent>): ScreenComponent {
   };
 }
 
+const LearnScreen = onDemand(async () => (await import('./screens/Learn/LearnScreen')).LearnScreen);
+const TacticsScreen = onDemand(async () => (await import('./screens/Tactics/TacticsScreen')).TacticsScreen);
+const AboutScreen = onDemand(async () => (await import('./screens/About/AboutScreen')).AboutScreen);
 const SpecialGamesScreen = onDemand(async () => (await import('./screens/Play/SpecialGamesScreen')).SpecialGamesScreen);
 const OpeningsScreen = onDemand(async () => (await import('./screens/Openings/OpeningsScreen')).OpeningsScreen);
 const MiddlegameScreen = onDemand(async () => (await import('./screens/Middlegame/MiddlegameScreen')).MiddlegameScreen);

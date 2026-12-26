@@ -9,6 +9,13 @@ bullets; the updater reads it, the screen never shows it.
 
 Add a section as part of the work, not on release day: a tag with no section here cannot ship.
 
+## v1.0.20
+
+- Find the download button above the update notes.
+- Return to your game list while it refreshes.
+- Use less data when restoring games from Drive.
+- Keep complete backups in Drive without syncing to Google Sheets.
+
 ## v1.0.19
 
 - See recent games while Google Drive restores your backup when a preview is available.
